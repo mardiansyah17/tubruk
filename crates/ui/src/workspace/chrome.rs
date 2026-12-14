@@ -116,6 +116,39 @@ pub(super) fn item(
 }
 
 pub(super) fn key_label(k: &gpui::Keystroke) -> String {
+    if platform::MACOS { mac_key_label(k) } else { pc_key_label(k) }
+}
+
+/// `cmd-shift-p` → `⇧⌘P`, like VS Code's shortcut labels on macOS (⌃⌥⇧⌘ order).
+fn mac_key_label(k: &gpui::Keystroke) -> String {
+    let m = &k.modifiers;
+    let mut label: String = [(m.control, "⌃"), (m.alt, "⌥"), (m.shift, "⇧"), (m.platform, "⌘")]
+        .iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, glyph)| *glyph)
+        .collect();
+    let key = match k.key.as_str() {
+        "left" => "←".to_string(),
+        "right" => "→".into(),
+        "up" => "↑".into(),
+        "down" => "↓".into(),
+        "enter" => "↩".into(),
+        "backspace" => "⌫".into(),
+        "delete" => "⌦".into(),
+        "escape" => "⎋".into(),
+        "tab" => "⇥".into(),
+        "space" => "Space".into(),
+        "pageup" => "PageUp".into(),
+        "pagedown" => "PageDown".into(),
+        "home" => "Home".into(),
+        "end" => "End".into(),
+        other => other.to_uppercase(),
+    };
+    label.push_str(&key);
+    label
+}
+
+fn pc_key_label(k: &gpui::Keystroke) -> String {
     let m = &k.modifiers;
     let mut parts: Vec<String> = [(m.control, "Ctrl"), (m.alt, "Alt"), (m.shift, "Shift"), (m.platform, "Win")]
         .iter()
@@ -728,7 +761,10 @@ impl Workspace {
                                     .child(gpui::img(Icon::LogoAccent.path()).absolute().inset_0().size(px(18.))),
                             ),
                     )
-                    .map(|d| if compact { d.child(self.render_compact_menu(fg, window, cx)) } else { d.child(self.render_menu_bar(window, cx)) }),
+                    // macOS: the menu is in the system menu bar (`app_menu`).
+                    .when(!platform::MACOS, |d| {
+                        d.map(|d| if compact { d.child(self.render_compact_menu(fg, window, cx)) } else { d.child(self.render_menu_bar(window, cx)) })
+                    }),
             )
             .child(div().flex().flex_none().justify_center().when(self.settings.command_center, |d| d.child(command_center)))
             .child(
@@ -1694,7 +1730,7 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{badge_label, command_center_width, menus_fit};
+    use super::{badge_label, command_center_width, mac_key_label, menus_fit, pc_key_label};
 
     #[test]
     fn menus_collapse_when_titlebar_is_narrow() {
@@ -1711,5 +1747,14 @@ mod tests {
         assert_eq!(badge_label(1000), "1K");
         assert_eq!(badge_label(1500), "1K+");
         assert_eq!(badge_label(12345), "12K+");
+    }
+
+    #[test]
+    fn key_labels_per_os() {
+        let k = |s: &'static str| gpui::Keystroke::parse(s).unwrap();
+        assert_eq!(pc_key_label(&k("ctrl-shift-p")), "Ctrl+Shift+P");
+        assert_eq!(mac_key_label(&k("cmd-shift-p")), "⇧⌘P");
+        assert_eq!(mac_key_label(&k("ctrl-alt-cmd-left")), "⌃⌥⌘←");
+        assert_eq!(mac_key_label(&k("ctrl-`")), "⌃`");
     }
 }

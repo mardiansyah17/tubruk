@@ -4,7 +4,7 @@ A native code editor built with Rust and [GPUI](https://github.com/zed-industrie
 The goal is to stay as light as Zed while offering features close to VS Code, and to read
 VS Code-format settings, keybindings, and themes.
 
-Tubruk currently targets **Windows**. A macOS port is planned (see [ROADMAP.md](ROADMAP.md)).
+Tubruk primarily targets **Windows**. A macOS port is in progress (see [ROADMAP.md](ROADMAP.md)).
 
 > Status: early (0.x). Expect rough edges and breaking changes.
 

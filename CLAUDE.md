@@ -1,7 +1,7 @@
 # Tubruk
 
 Native code editor built on Rust + GPUI. The goal is to be as light as Zed with features close to
-VS Code. Currently focused on Windows; a macOS port follows (see `ROADMAP.md`).
+VS Code. Primarily for Windows; the macOS port is in progress (see Stage 9 in `ROADMAP.md`).
 
 ## Commands
 
@@ -19,10 +19,12 @@ cargo build --profile fast-release   # optimized but fast to rebuild (no LTO): f
 ./release.sh                   # dist/tubruk/ + installer dist/tubruk-setup.exe (Inno Setup 6, installer.iss)
 ./release.sh publish           # + GitHub Release v<version> (updater source; bump version in Cargo.toml first)
 git tag v<version> && git push origin v<version>   # same as publish, built by GitHub Actions (.github/workflows/release.yml)
+                               # macOS: dist/Tubruk.app + dist/Tubruk.dmg (Info.plist + tubruk.icns in crates/app/resources)
 ```
 
 The first build is slow because Cargo clones the Zed repo (GPUI) and compiles its dependencies.
 Windows prerequisites: the Rust MSVC toolchain and Visual Studio Build Tools (C++ + Windows SDK).
+macOS prerequisites: Xcode + Metal Toolchain (`xcodebuild -downloadComponent MetalToolchain`).
 
 ## Architecture
 

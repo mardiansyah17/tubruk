@@ -10,10 +10,53 @@
 #   ./release.sh publish    build + installer, then create GitHub Release v<version> containing
 #                           tubruk-setup.exe; the app's updater reads the latest release there.
 #                           Bump `version` in Cargo.toml (workspace.package) first.
+# On macOS: dist/Tubruk.app (binary in Contents/MacOS, node/ in Contents/Resources, Info.plist
+# and icon from crates/app/resources/) + dist/Tubruk.dmg. Ad-hoc signing: runs on this Mac,
+# but Gatekeeper rejects it on other Macs until it is signed with a Developer ID and notarized.
+# `publish` uploads Tubruk.dmg to release v<version> (created if missing).
 set -euo pipefail
 cd "$(dirname "$0")"
 
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+
+if [[ "$(uname)" == Darwin ]]; then
+    cargo build --release
+    [[ -d target/release/node ]] || cargo run -q -p xtask -- node target/release
+
+    app=dist/Tubruk.app
+    rm -rf "$app" dist/Tubruk.dmg
+    mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+    cp target/release/tubruk "$app/Contents/MacOS/"
+    cp -R target/release/node "$app/Contents/Resources/"
+    cp crates/app/resources/tubruk.icns "$app/Contents/Resources/"
+    sed "s/@VERSION@/$version/g" crates/app/resources/Info.plist > "$app/Contents/Info.plist"
+    # ponytail: ad-hoc (`-`). To distribute: `--sign "Developer ID Application: ..." --options
+    # runtime`, then `xcrun notarytool submit dist/Tubruk.dmg --wait` and `xcrun stapler staple`.
+    codesign --force --sign - "$app"
+    echo "Done: $app ($version)"
+
+    staging=$(mktemp -d)
+    cp -R "$app" "$staging/"
+    ln -s /Applications "$staging/Applications"
+    hdiutil create -quiet -volname Tubruk -srcfolder "$staging" -ov -format UDZO dist/Tubruk.dmg
+    rm -rf "$staging"
+    echo "DMG: dist/Tubruk.dmg"
+
+    case "${1:-}" in
+        run)
+            shift
+            open "$app" --args "$@"
+            ;;
+        publish)
+            if gh release view "v$version" >/dev/null 2>&1; then
+                gh release upload "v$version" dist/Tubruk.dmg --clobber
+            else
+                gh release create "v$version" dist/Tubruk.dmg --title "Tubruk $version" --generate-notes
+            fi
+            ;;
+    esac
+    exit 0
+fi
 
 cargo build --release
 [[ -d target/release/node ]] || cargo run -q -p xtask -- node target/release

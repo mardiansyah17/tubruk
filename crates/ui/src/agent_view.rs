@@ -235,6 +235,14 @@ fn flowing_border(p: Palette, id: impl Into<gpui::ElementId>, radius: f32, stren
 /// Ember heat on the composer border (0..1): out without focus, glowing slowly when focused/working,
 /// hottest while typing.
 const EMBER_IDLE: f32 = 0.55;
+
+/// The user is in the composer: the input is focused and its window is active. Input focus stays recorded
+/// when the user switches to another app, so without the active window condition the ember edge and mascot
+/// keep animating (±20% CPU) in a window nobody is looking at.
+fn attended(input_focused: bool, window_active: bool) -> bool {
+    input_focused && window_active
+}
+
 fn composer_border_speed(focused: bool, busy: bool, typing: bool) -> f32 {
     match (typing, focused || busy) {
         (true, _) => 1.,
@@ -5102,6 +5110,7 @@ impl AgentView {
                             cx.stop_propagation();
                             cx.notify();
                         }));
+                    let focused = attended(focused, window.is_window_active());
                     d.child(mascot::element(self.agent, self.mascot.clone(), mascot::Mood { focused, busy: self.busy, typing }, reduce)).child(hit)
                 })
                 // The glowing border follows its heat (focus, typing, working); without focus it becomes
@@ -5734,7 +5743,7 @@ impl Render for AgentView {
         }
         // The composer border color phase advances by speed, which glides smoothly to its target.
         let now = Instant::now();
-        let focused = self.input.focus_handle(cx).is_focused(window);
+        let focused = attended(self.input.focus_handle(cx).is_focused(window), window.is_window_active());
         let typing = self.typed.1.is_some_and(|t| now - t < Duration::from_millis(600));
         let target = if reduce { 0. } else { composer_border_speed(focused, self.busy, typing) };
         let dt = self.border_tick.map_or(0., |t| (now - t).as_secs_f32().min(0.1));
@@ -5756,7 +5765,10 @@ impl Render for AgentView {
         }
         let (moving, sleeping) = {
             let m = self.mascot.borrow();
-            (self.mascot_enabled() && m.moving(), m.sleeping())
+            // In an inactive window the sleeping mascot stays still, without frames; activating the window
+            // redraws every view (`Window::refresh`), which schedules it again.
+            let unseen = m.sleeping() && !self.busy && !window.is_window_active();
+            (self.mascot_enabled() && m.moving() && !unseen, m.sleeping())
         };
         match mascot::frame_interval(self.agent, moving, sleeping, glowing) {
             Some(mascot::CODEX_FRAME) => self.ambient.schedule_to_on_cadence(mascot::CODEX_FRAME, self.pulse.downgrade(), window, cx),
@@ -7087,6 +7099,8 @@ mod tests {
         assert!(idle > 0.);
         assert!(composer_border_speed(true, false, true) > idle, "typing is hotter");
         assert_eq!(composer_border_speed(false, true, false), idle, "working keeps flowing");
+        assert_eq!(composer_border_speed(attended(true, false), false, false), 0., "inactive window: goes out");
+        assert_eq!(composer_border_speed(attended(true, true), false, false), idle);
     }
 
     #[test]

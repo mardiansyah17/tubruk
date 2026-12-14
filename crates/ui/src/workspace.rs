@@ -1880,6 +1880,13 @@ impl Workspace {
         out
     }
 
+    /// Ask "save?" for unsaved changes before the app exits (macOS Quit);
+    /// `None` if there is nothing to ask.
+    pub(crate) fn confirm_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Task<bool>> {
+        let dirty = self.dirty_documents(cx);
+        (!dirty.is_empty()).then(|| self.confirm_save(dirty, window, cx))
+    }
+
     /// Ask "save?" for each view in turn. Resolves `false` if the user
     /// cancels or saving fails.
     fn confirm_save(&mut self, views: Vec<Entity<EditorView>>, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {

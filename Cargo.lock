@@ -3969,6 +3969,7 @@ dependencies = [
  "anyhow",
  "futures",
  "gpui",
+ "libc",
  "raw-window-handle",
  "serde_json",
  "smallvec",

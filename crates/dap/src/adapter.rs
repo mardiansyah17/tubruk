@@ -123,9 +123,11 @@ fn free_port() -> Result<u16> {
     Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
 }
 
-/// Program name without folder and extension, lowercased (`C:\x\Python.EXE` → `python`).
+/// Program name without folder and extension, lowercased (`C:\x\Python.EXE` → `python`). `\` also
+/// counts as a folder separator on every OS, so Windows paths in shared settings stay readable.
 fn program_stem(command: &str) -> String {
-    Path::new(command).file_stem().map_or_else(|| command.to_string(), |s| s.to_string_lossy().to_lowercase())
+    let name = command.rsplit(['/', '\\']).next().unwrap_or(command);
+    Path::new(name).file_stem().map_or_else(|| name.to_string(), |s| s.to_string_lossy().to_lowercase())
 }
 
 /// The program exists, per the same lookup rules as when the adapter is run

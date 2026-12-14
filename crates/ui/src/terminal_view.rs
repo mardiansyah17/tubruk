@@ -285,35 +285,33 @@ impl TerminalView {
     fn handle_key(&mut self, k: &Keystroke, cx: &mut Context<Self>) -> bool {
         let Some(terminal) = &self.terminal else { return false };
         let m = k.modifiers;
-        // Cmd on macOS stays for application shortcuts.
-        if m.platform {
-            return false;
-        }
-        match (m.control, m.shift, k.key.as_str()) {
-            // Ctrl+C copies if there's a selection (otherwise ^C to the shell); Ctrl+Shift+C always copies.
-            (true, shift, "c") if shift || terminal.selected_text().is_some() => {
+        match clipboard_key(&m, &k.key, terminal.selected_text().is_some(), platform::MACOS) {
+            Some(Clip::Copy) => {
                 if let Some(text) = terminal.selected_text() {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                     terminal.clear_selection();
                     cx.notify();
                 }
-                true
+                return true;
             }
-            (true, _, "v") => {
+            Some(Clip::Paste) => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
                     terminal.paste(&text);
                 }
-                true
+                return true;
             }
-            _ => {
-                let key = Key { key: &k.key, text: k.key_char.as_deref(), ctrl: m.control, alt: m.alt, shift: m.shift };
-                let sent = terminal.key(&key);
-                if sent {
-                    terminal.clear_selection();
-                }
-                sent
-            }
+            None => {}
         }
+        // Cmd on macOS (and Win) stays for application shortcuts.
+        if m.platform {
+            return false;
+        }
+        let key = Key { key: &k.key, text: k.key_char.as_deref(), ctrl: m.control, alt: m.alt, shift: m.shift };
+        let sent = terminal.key(&key);
+        if sent {
+            terminal.clear_selection();
+        }
+        sent
     }
 
     /// Cell under `position`: (row, column, in the right half of the cell).
@@ -374,6 +372,25 @@ impl TerminalView {
             terminal.scroll(lines);
         }
         cx.notify();
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Clip {
+    Copy,
+    Paste,
+}
+
+/// Terminal clipboard keys. Windows/Linux: Ctrl+C copies if there's a selection (otherwise ^C to the
+/// shell), Ctrl+Shift+C always copies, Ctrl+V pastes. macOS: Cmd+C / Cmd+V, while Ctrl
+/// always reaches the shell (^C, ^V) like Terminal.app.
+fn clipboard_key(m: &gpui::Modifiers, key: &str, has_selection: bool, mac: bool) -> Option<Clip> {
+    let held = if mac { m.platform && !m.control } else { m.control && !m.platform };
+    match key {
+        _ if !held => None,
+        "c" if mac || m.shift || has_selection => Some(Clip::Copy),
+        "v" => Some(Clip::Paste),
+        _ => None,
     }
 }
 
@@ -617,6 +634,25 @@ mod tests {
         for name in SKIP_SHELL {
             assert!(crate::command_action(name).is_some(), "{name} missing from COMMANDS");
         }
+    }
+
+    #[test]
+    fn clipboard_keys_follow_os() {
+        let ctrl = gpui::Modifiers { control: true, ..Default::default() };
+        let ctrl_shift = gpui::Modifiers { control: true, shift: true, ..Default::default() };
+        let cmd = gpui::Modifiers { platform: true, ..Default::default() };
+        // Windows/Linux.
+        assert_eq!(clipboard_key(&ctrl, "c", false, false), None, "^C to the shell without a selection");
+        assert_eq!(clipboard_key(&ctrl, "c", true, false), Some(Clip::Copy));
+        assert_eq!(clipboard_key(&ctrl_shift, "c", false, false), Some(Clip::Copy));
+        assert_eq!(clipboard_key(&ctrl, "v", false, false), Some(Clip::Paste));
+        assert_eq!(clipboard_key(&cmd, "c", true, false), None, "the Win key isn't copy");
+        // macOS.
+        assert_eq!(clipboard_key(&ctrl, "c", true, true), None, "^C always to the shell");
+        assert_eq!(clipboard_key(&ctrl, "v", false, true), None);
+        assert_eq!(clipboard_key(&cmd, "c", false, true), Some(Clip::Copy));
+        assert_eq!(clipboard_key(&cmd, "v", false, true), Some(Clip::Paste));
+        assert_eq!(clipboard_key(&cmd, "k", false, true), None);
     }
 
     #[test]

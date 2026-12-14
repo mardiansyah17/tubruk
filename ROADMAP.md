@@ -574,8 +574,19 @@
 - Not yet: raw HTML, math/mermaid, selection inside table cells (tables get copied when they are
   in the middle of a selection), renumbering ordered lists, the https image cache is never cleaned.
 
-## Stage 9 — macOS port (postponed)
+## Stage 9 — macOS port (in progress)
 
-- Complete `platform` for macOS (partly there already: config folder, fonts, shell).
-- `cmd` keybindings alongside `ctrl`, native application menu, `.app` bundle and signing.
-- CI builds for Windows and macOS.
+- Build and all tests run on macOS (Apple Silicon). Needs Xcode + Metal Toolchain
+  (`xcodebuild -downloadComponent MetalToolchain`); GPUI with the `font-kit` feature (without it
+  macOS uses an empty text system).
+- macOS keymap: Ctrl → Cmd automatically, with VS Code macOS-style exceptions in `MAC_KEYS`
+  (⌥←/→ per word, ⌘←/→ line start/end, ⌘⇧Z, ⌃G, ⌘G, ⌃Space, ⌃\`); shortcut labels like ⇧⌘P;
+  terminal Cmd+C/V, Ctrl always goes to the shell.
+- Native menu bar (`ui/src/app_menu.rs`): Tubruk menu (Settings, Services, Hide, Quit), the contents of
+  `MENUS`, Window, Help; Cmd+Q asks to save per window.
+- `dist/Tubruk.app` + `dist/Tubruk.dmg` bundle through `./release.sh` (Node.js in
+  `Contents/Resources`, ad-hoc signing); PATH comes from the login shell when opened from Finder.
+- Not yet: Developer ID signing + notarization, macOS updater (`installer_asset` is still `None`),
+  universal build (x86_64), app staying alive without windows (`on_reopen`), opening files from Finder
+  (`CFBundleDocumentTypes` + `on_open_urls`), pets/Now Playing/spectrum/video (stubs in
+  `platform`: NSWindow, MediaRemote, Core Audio tap, AVFoundation), CI for Windows + macOS.

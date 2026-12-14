@@ -1010,11 +1010,11 @@ impl Workspace {
             None,
         ]);
         if path.is_some() {
-            entries.push(item("Cut", Some("Ctrl+X".into()), |this, _, cx| this.explorer_copy(true, cx)));
-            entries.push(item("Copy", Some("Ctrl+C".into()), |this, _, cx| this.explorer_copy(false, cx)));
+            entries.push(item("Cut", Some(format!("{}X", crate::secondary_prefix())), |this, _, cx| this.explorer_copy(true, cx)));
+            entries.push(item("Copy", Some(format!("{}C", crate::secondary_prefix())), |this, _, cx| this.explorer_copy(false, cx)));
         }
         if self.explorer.clipboard.is_some() {
-            entries.push(item("Paste", Some("Ctrl+V".into()), move |this, window, cx| this.paste_paths(d4.clone(), window, cx)));
+            entries.push(item("Paste", Some(format!("{}V", crate::secondary_prefix())), move |this, window, cx| this.paste_paths(d4.clone(), window, cx)));
         }
         entries.push(None);
         entries.extend(self.path_items(&target));
@@ -1155,11 +1155,11 @@ impl Workspace {
             [] => return,
             [path] => (
                 format!("Are you sure you want to delete '{}'?", name(path)),
-                format!("You can restore this {} with Undo (Ctrl+Z) in the Explorer until the folder is closed.", if path.is_dir() { "folder" } else { "file" }),
+                format!("You can restore this {} with Undo ({}Z) in the Explorer until the folder is closed.", if path.is_dir() { "folder" } else { "file" }, crate::secondary_prefix()),
             ),
             many => (
                 format!("Are you sure you want to delete the following {}?", plural(many.len(), "item")),
-                format!("{}\n\nYou can restore them with Undo (Ctrl+Z) in the Explorer until the folder is closed.", many.iter().map(|p| name(p)).collect::<Vec<_>>().join("\n")),
+                format!("{}\n\nYou can restore them with Undo ({}Z) in the Explorer until the folder is closed.", many.iter().map(|p| name(p)).collect::<Vec<_>>().join("\n"), crate::secondary_prefix()),
             ),
         };
         let answer = window.prompt(PromptLevel::Warning, &message, Some(&detail), &["Delete", "Cancel"], cx);

@@ -64,6 +64,93 @@ pub fn default_shell() -> String {
     return std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
 }
 
+/// Folder of the data shipped with releases (Node.js, grammars): `Contents/Resources` if the exe is in a
+/// macOS `.app` bundle (Apple wants `Contents/MacOS` to hold only code), otherwise the exe's folder.
+pub fn resources_dir() -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    Some(bundle_resources(&exe_dir).unwrap_or(exe_dir))
+}
+
+/// `X.app/Contents/MacOS` → `X.app/Contents/Resources`.
+fn bundle_resources(exe_dir: &Path) -> Option<PathBuf> {
+    let contents = exe_dir.parent()?;
+    (exe_dir.file_name()? == "MacOS" && contents.file_name()? == "Contents").then(|| contents.join("Resources"))
+}
+
+/// macOS: an app opened from Finder/Dock only gets the system PATH (`/usr/bin:/bin:...`), so
+/// `node`, `claude`, `cargo`, and Homebrew tools aren't found. PATH is taken from the user's login shell
+/// (`-l -i`: `.zprofile` and `.zshrc`). Called at the very start of `main`, before any other thread exists.
+/// Does nothing on other OSes or when launched from a terminal (`TERM` is set, PATH is already
+/// complete).
+///
+/// An interactive shell takes ±0.6 s (more with zsh plugins), so the result is stored in
+/// `<config>/login-path`: later starts use the stored value right away, and the shell runs
+/// on a background thread only to refresh it.
+// ponytail: a PATH change in the shell rc only takes effect on the second start after it. If it must be
+// immediate, the new PATH has to be passed to every child process (shared env, not `set_var`).
+pub fn import_login_shell_path() {
+    if !MACOS || std::env::var_os("TERM").is_some() {
+        return;
+    }
+    let cache = config_dir().map(|d| d.join("login-path"));
+    let cached = cache.as_ref().and_then(|c| std::fs::read_to_string(c).ok()).filter(|p| !p.is_empty());
+    match cached {
+        Some(path) => {
+            // SAFETY: called at the start of `main`, no other thread reads the environment yet.
+            unsafe { std::env::set_var("PATH", &path) };
+            std::thread::spawn(move || {
+                if let (Some(fresh), Some(cache)) = (login_shell_path(), cache)
+                    && fresh != path
+                {
+                    let _ = write_atomic(&cache, fresh.as_bytes());
+                }
+            });
+        }
+        None => {
+            if let Some(fresh) = login_shell_path() {
+                if let Some(cache) = &cache {
+                    let _ = write_atomic(cache, fresh.as_bytes());
+                }
+                // SAFETY: as above, there is no background thread in this branch.
+                unsafe { std::env::set_var("PATH", fresh) };
+            }
+        }
+    }
+}
+
+/// PATH according to the user's interactive login shell, or `None` if the shell fails / takes over 5 s.
+fn login_shell_path() -> Option<String> {
+    const MARK: &str = "__TUBRUK_PATH__";
+    let mut child = std::process::Command::new(default_shell())
+        .args(["-l", "-i", "-c", &format!("printf '{MARK}%s{MARK}' \"$PATH\"")])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    // A shell waiting for something in its rc must not hold up the app's launch.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while matches!(child.try_wait(), Ok(None)) {
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let output = child.wait_with_output().ok()?;
+    between_marks(&String::from_utf8_lossy(&output.stdout), MARK).map(str::to_string)
+}
+
+/// Text between two `mark`s (interactive shell output may start with an rc greeting/warning).
+fn between_marks<'a>(text: &'a str, mark: &str) -> Option<&'a str> {
+    let rest = &text[text.find(mark)? + mark.len()..];
+    Some(&rest[..rest.find(mark)?]).filter(|s| !s.is_empty())
+}
+
+/// Running on macOS: Cmd keymap, ⌘ shortcut labels, Cmd+C/V in the terminal.
+pub const MACOS: bool = cfg!(target_os = "macos");
+
 /// Per-OS settings key suffix like VS Code (`terminal.integrated.defaultProfile.windows`).
 pub const SETTINGS_OS: &str = if cfg!(windows) {
     "windows"
@@ -401,25 +488,20 @@ pub fn utc_offset_seconds() -> i64 {
         };
         -(bias as i64) * 60
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        // ponytail: `date +%z` once per call; replace with localtime_r if called often.
-        let out = std::process::Command::new("date").arg("+%z").output().ok();
-        let text = out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-        parse_utc_offset(&text).unwrap_or(0)
+        // `localtime_r` reads the time zone once and caches it; cheap to call while
+        // rendering (it used to be `date +%z` = one new process, ±3 ms, per call).
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) as libc::time_t;
+        // SAFETY: `tm` is fully filled in by `localtime_r` on success (not null).
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        if unsafe { libc::localtime_r(&now, &mut tm) }.is_null() {
+            return 0;
+        }
+        tm.tm_gmtoff as i64
     }
-}
-
-/// `+0700` / `-0330` to seconds.
-#[cfg_attr(windows, allow(dead_code))]
-fn parse_utc_offset(text: &str) -> Option<i64> {
-    let sign = match text.get(..1)? {
-        "+" => 1,
-        "-" => -1,
-        _ => return None,
-    };
-    let (h, m) = (text.get(1..3)?.parse::<i64>().ok()?, text.get(3..5)?.parse::<i64>().ok()?);
-    Some(sign * (h * 3600 + m * 60))
+    #[cfg(not(any(windows, unix)))]
+    return 0;
 }
 
 #[cfg(test)]
@@ -436,6 +518,20 @@ mod tests {
     }
 
     #[test]
+    fn bundle_resources_only_inside_app_bundle() {
+        assert_eq!(bundle_resources(Path::new("/Applications/Tubruk.app/Contents/MacOS")), Some(PathBuf::from("/Applications/Tubruk.app/Contents/Resources")));
+        assert_eq!(bundle_resources(Path::new("/x/target/release")), None);
+        assert_eq!(bundle_resources(Path::new("/x/MacOS")), None);
+    }
+
+    #[test]
+    fn login_path_between_marks() {
+        assert_eq!(between_marks("Welcome\nMMa:/bMM", "MM"), Some("a:/b"));
+        assert_eq!(between_marks("MMMM", "MM"), None);
+        assert_eq!(between_marks("no marks", "MM"), None);
+    }
+
+    #[test]
     fn reap_kills_process_that_keeps_running() {
         // A shell with stdin open waits for input forever: it must be killed after a delay.
         let child = background_command(&default_shell()).stdin(std::process::Stdio::piped()).spawn().unwrap();
@@ -445,11 +541,16 @@ mod tests {
     }
 
     #[test]
-    fn utc_offsets_parse_and_stay_in_range() {
-        assert_eq!(parse_utc_offset("+0700"), Some(25200));
-        assert_eq!(parse_utc_offset("-0330"), Some(-12600));
-        assert_eq!(parse_utc_offset("UTC"), None);
-        assert!(utc_offset_seconds().abs() <= 14 * 3600);
+    fn utc_offset_in_range_and_matches_date() {
+        let offset = utc_offset_seconds();
+        assert!(offset.abs() <= 14 * 3600 && offset % 900 == 0, "{offset}");
+        // Compare with `date +%z` (`+0700` / `-0330`) on Unix.
+        if cfg!(unix) {
+            let out = std::process::Command::new("date").arg("+%z").output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            let (sign, h, m) = (if text.starts_with('-') { -1 } else { 1 }, &text[1..3], &text[3..5]);
+            assert_eq!(offset, sign * (h.parse::<i64>().unwrap() * 3600 + m.parse::<i64>().unwrap() * 60));
+        }
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! with syntax highlighting and folding, status bar, and the command tables.
 
 mod anim;
+mod app_menu;
 mod asset_view;
 mod bookmarks;
 mod agent_view;
@@ -17,6 +18,7 @@ mod scrollbar;
 mod terminal_view;
 mod workspace;
 
+pub use app_menu::install as install_app_menu;
 pub use editor_view::EditorView;
 pub use icons::Assets;
 use editor_view::*;
@@ -931,13 +933,90 @@ pub(crate) fn command_context(name: &str) -> Option<&'static str> {
     COMMANDS.iter().find(|(n, ..)| *n == name).and_then(|(.., context)| *context)
 }
 
+/// Default macOS keybindings that aren't just Ctrl → Cmd from [`DEFAULT_KEYS`], following VS Code on
+/// macOS: commands here use this list instead of all their Windows keys. An empty list =
+/// no default shortcut (Ctrl+↑/↓ belong to Mission Control).
+const MAC_KEYS: &[(&str, &[&str])] = &[
+    ("workbench.action.openRecent", &["ctrl+r"]),
+    ("workbench.action.quickOpen", &["cmd+p"]),
+    ("workbench.action.gotoLine", &["ctrl+g"]),
+    ("workbench.view.scm", &["ctrl+shift+g"]),
+    ("workbench.action.terminal.toggleTerminal", &["ctrl+`"]),
+    ("workbench.action.terminal.new", &["ctrl+shift+`"]),
+    // Cmd+Shift+5 = the macOS screenshot tool.
+    ("workbench.action.terminal.split", &["ctrl+shift+5"]),
+    ("editor.action.nextMatchFindAction", &["cmd+g", "f3"]),
+    ("editor.action.previousMatchFindAction", &["cmd+shift+g", "shift+f3"]),
+    ("editor.action.startFindReplaceAction", &["cmd+alt+f"]),
+    ("toggleFindCaseSensitive", &["cmd+alt+c"]),
+    ("toggleFindWholeWord", &["cmd+alt+w"]),
+    ("toggleFindRegex", &["cmd+alt+r"]),
+    ("workbench.action.closeActiveEditor", &["cmd+w"]),
+    ("workbench.action.nextEditorInGroup", &["ctrl+tab", "cmd+alt+right", "cmd+shift+]"]),
+    ("workbench.action.previousEditorInGroup", &["ctrl+shift+tab", "cmd+alt+left", "cmd+shift+["]),
+    ("cursorWordLeft", &["alt+left"]),
+    ("cursorWordRight", &["alt+right"]),
+    ("cursorWordLeftSelect", &["shift+alt+left"]),
+    ("cursorWordRightSelect", &["shift+alt+right"]),
+    ("cursorHome", &["home", "cmd+left"]),
+    ("cursorEnd", &["end", "cmd+right"]),
+    ("cursorHomeSelect", &["shift+home", "shift+cmd+left"]),
+    ("cursorEndSelect", &["shift+end", "shift+cmd+right"]),
+    ("cursorTop", &["cmd+up", "cmd+home"]),
+    ("cursorBottom", &["cmd+down", "cmd+end"]),
+    ("cursorTopSelect", &["shift+cmd+up", "shift+cmd+home"]),
+    ("cursorBottomSelect", &["shift+cmd+down", "shift+cmd+end"]),
+    ("scrollLineUp", &[]),
+    ("scrollLineDown", &[]),
+    ("deleteWordLeft", &["alt+backspace"]),
+    ("deleteWordRight", &["alt+delete"]),
+    ("redo", &["cmd+shift+z"]),
+    ("editor.fold", &["cmd+alt+["]),
+    ("editor.unfold", &["cmd+alt+]"]),
+    ("editor.action.smartSelect.expand", &["ctrl+shift+cmd+right"]),
+    ("editor.action.smartSelect.shrink", &["ctrl+shift+cmd+left"]),
+    // Cmd+Space = Spotlight.
+    ("editor.action.triggerSuggest", &["ctrl+space"]),
+];
+
+/// Primary modifier prefix in UI text: `Ctrl+` (Windows/Linux) or `⌘` (macOS), e.g. "⌘Enter".
+pub(crate) fn secondary_prefix() -> &'static str {
+    if platform::MACOS { "⌘" } else { "Ctrl+" }
+}
+
 pub fn default_keybindings() -> Vec<Keybinding> {
-    let plain = DEFAULT_KEYS.iter().map(|(key, command)| (key, command, None));
-    let contextual = CONTEXT_KEYS.iter().map(|(key, command, when)| (key, command, Some(when.to_string())));
-    plain
-        .chain(contextual)
-        .map(|(key, command, when)| Keybinding { key: key.to_string(), command: command.to_string(), when })
-        .collect()
+    keybindings_for(platform::MACOS)
+}
+
+/// Default keybindings for Windows/Linux, or macOS (`mac`): Ctrl → Cmd except [`MAC_KEYS`].
+fn keybindings_for(mac: bool) -> Vec<Keybinding> {
+    let plain = DEFAULT_KEYS.iter().map(|(key, command)| (*key, *command, None));
+    let contextual = CONTEXT_KEYS.iter().map(|(key, command, when)| (*key, *command, Some(*when)));
+    let mut out = Vec::new();
+    let mut overridden: Vec<&str> = Vec::new();
+    for (key, command, when) in plain.chain(contextual) {
+        let binding = |key: String| Keybinding { key, command: command.to_string(), when: when.map(str::to_string) };
+        if !mac {
+            out.push(binding(key.to_string()));
+        } else if let Some((_, keys)) = MAC_KEYS.iter().find(|(c, _)| *c == command) {
+            // Commands with several Windows keys: their macOS keys are added only once.
+            if !overridden.contains(&command) {
+                overridden.push(command);
+                out.extend(keys.iter().map(|k| binding(k.to_string())));
+            }
+        } else {
+            out.push(binding(ctrl_to_cmd(key)));
+        }
+    }
+    out
+}
+
+/// `ctrl+k ctrl+s` → `cmd+k cmd+s`.
+fn ctrl_to_cmd(key: &str) -> String {
+    key.split(' ')
+        .map(|chord| chord.split('+').map(|part| if part == "ctrl" { "cmd" } else { part }).collect::<Vec<_>>().join("+"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Convert VS Code-format keybindings to GPUI. Unknown commands are skipped and
@@ -983,5 +1062,23 @@ mod tests {
                 assert!(command_action(command).is_some(), "menu {menu}: {command} is not in COMMANDS");
             }
         }
+        for (command, _) in MAC_KEYS {
+            assert!(DEFAULT_KEYS.iter().any(|(_, c)| c == command), "MAC_KEYS: {command} is not in DEFAULT_KEYS");
+        }
+    }
+
+    #[test]
+    fn mac_keymap_uses_cmd() {
+        let keys = |mac: bool, command: &str, when: Option<&str>| -> Vec<String> {
+            keybindings_for(mac).into_iter().filter(|b| b.command == command && b.when.as_deref() == when).map(|b| b.key).collect()
+        };
+        assert_eq!(keys(false, "workbench.action.files.save", None), ["ctrl+s"]);
+        assert_eq!(keys(true, "workbench.action.files.save", None), ["cmd+s"]);
+        assert_eq!(keys(true, "workbench.action.openGlobalKeybindingsFile", None), ["cmd+k cmd+s"], "chord");
+        assert_eq!(keys(true, "redo", None), ["cmd+shift+z"], "two Windows keys → one macOS key");
+        assert_eq!(keys(true, "cursorWordLeft", None), ["alt+left"]);
+        assert!(keys(true, "scrollLineUp", None).is_empty());
+        assert_eq!(keys(true, "editor.action.clipboardCopyAction", Some("MarkdownPreview")), ["cmd+c"], "context is kept");
+        assert!(keybindings_for(true).iter().all(|b| !b.key.contains("ctrl+") || MAC_KEYS.iter().any(|(c, k)| *c == b.command && k.contains(&b.key.as_str()))));
     }
 }

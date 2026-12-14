@@ -710,9 +710,9 @@ impl AssetView {
         let dock = self.dock(
             false,
             vec![
-                self.icon_button("asset-zoom-out", Icon::Minus, "Zoom Out (Ctrl+Scroll)").on_click(cx.listener(|this, _, w, cx| this.zoom_by(1. / 1.25, w, cx))).into_any_element(),
+                self.icon_button("asset-zoom-out", Icon::Minus, &format!("Zoom Out ({}Scroll)", crate::secondary_prefix())).on_click(cx.listener(|this, _, w, cx| this.zoom_by(1. / 1.25, w, cx))).into_any_element(),
                 self.readout(scale.map_or_else(String::new, |s| format!("{:.0}%", s * 100.)), 44., false).into_any_element(),
-                self.icon_button("asset-zoom-in", Icon::Plus, "Zoom In (Ctrl+Scroll)").on_click(cx.listener(|this, _, w, cx| this.zoom_by(1.25, w, cx))).into_any_element(),
+                self.icon_button("asset-zoom-in", Icon::Plus, &format!("Zoom In ({}Scroll)", crate::secondary_prefix())).on_click(cx.listener(|this, _, w, cx| this.zoom_by(1.25, w, cx))).into_any_element(),
                 self.divider(),
                 fit.into_any_element(),
                 actual.into_any_element(),
@@ -732,7 +732,7 @@ impl AssetView {
                         .size_full()
                         .overflow_scroll()
                         .on_scroll(cx.listener(move |this, e: &ScrollEvent, window, cx| {
-                            if !e.modifiers.control {
+                            if !e.modifiers.secondary(cx) {
                                 return;
                             }
                             let dy: f32 = e.delta.pixel_delta(px(20.)).y.into();

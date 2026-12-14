@@ -67,13 +67,16 @@ fn main() {
     if let Ok(exe) = std::env::current_exe() {
         ui::set_lottie_worker(exe, &["--lottie-worker"]);
     }
+    // macOS: opened from Finder/Dock → PATH from the login shell, so git/node/claude are found.
+    platform::import_login_shell_path();
     // `tubruk [path...]`: files open as tabs, folders as the project. Arguments starting
     // with `-` (e.g. the `--` left over from `cargo run -- --`) aren't paths; there are no command line options yet.
     let paths: Vec<PathBuf> =
         std::env::args_os().skip(1).filter(|a| !a.to_string_lossy().starts_with('-')).map(PathBuf::from).collect();
-    // Dynamic grammars: `grammars/` next to the exe (shipped with releases, and the output of `cargo grammars` during
-    // development), then `grammars/` in the config folder for user-installed ones.
-    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("grammars")));
+    // Dynamic grammars: `grammars/` next to the exe or in `Contents/Resources` of the macOS bundle (shipped with
+    // releases, and the output of `cargo grammars` during development), then `grammars/` in the config folder for
+    // user-installed ones.
+    let exe_dir = platform::resources_dir().map(|d| d.join("grammars"));
     let user_dir = platform::config_dir().map(|d| d.join("grammars"));
     syntax::set_grammar_dirs(exe_dir.into_iter().chain(user_dir).collect());
 
@@ -86,6 +89,8 @@ fn main() {
         let mut problems = Vec::new();
         let config = platform::config_dir().unwrap_or_default();
 
+        // Native macOS menu (Cmd+Q/H/M) first, so the default and user keymaps can override it.
+        ui::install_app_menu(cx);
         // User keybindings are bound after the defaults so they win.
         let mut keys = ui::default_keybindings();
         match settings::load::<Vec<Keybinding>>(&config.join("keybindings.json")) {

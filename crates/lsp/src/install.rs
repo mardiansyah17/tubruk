@@ -347,12 +347,12 @@ const NODE_DIR: &str = "node";
 /// temporary folder.
 static NODE_LOCK: Mutex<()> = Mutex::new(());
 
-/// The editor's `node`: the one bundled next to the exe, then the one downloaded to `root` (the servers
-/// folder). Windows: `node/node-vX-win-x64/node.exe`; macOS/Linux: `node/node-vX-.../bin/node`.
-/// Also used to run the project's Prettier.
+/// The editor's `node`: the one bundled next to the exe (`Contents/Resources` in the macOS bundle), then the
+/// one downloaded to `root` (the servers folder). Windows: `node/node-vX-win-x64/node.exe`; macOS/Linux:
+/// `node/node-vX-.../bin/node`. Also used to run the project's Prettier.
 pub fn node(root: &Path) -> Option<PathBuf> {
-    let exe_dir = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
-    exe_dir.iter().map(PathBuf::as_path).chain([root]).find_map(|dir| find_recursive(&dir.join(NODE_DIR), "node", 2))
+    let bundled = platform::resources_dir();
+    bundled.iter().map(PathBuf::as_path).chain([root]).find_map(|dir| find_recursive(&dir.join(NODE_DIR), "node", 2))
 }
 
 /// The editor's `node`; downloaded to `root` first if the release doesn't bundle it.

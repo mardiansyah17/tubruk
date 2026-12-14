@@ -780,7 +780,7 @@ impl Workspace {
             }
         }
         let branch = self.git.status().branch.clone().unwrap_or_default();
-        self.git.message.update(cx, |m, cx| m.set_placeholder(format!("Message (Ctrl+Enter to commit on \"{branch}\")"), cx));
+        self.git.message.update(cx, |m, cx| m.set_placeholder(format!("Message ({}Enter to commit on \"{branch}\")", crate::secondary_prefix()), cx));
         if let Some(message) = self.git.status().merge_message.clone()
             && self.git.merge_prefill.as_ref() != Some(&message)
             && self.git.message.read(cx).text().trim().is_empty()
@@ -898,7 +898,7 @@ impl Workspace {
         self.git.graph.clear();
         self.git.log_key = None;
         let branch = self.git.status().branch.clone().unwrap_or_default();
-        self.git.message.update(cx, |m, cx| m.set_placeholder(format!("Message (Ctrl+Enter to commit on \"{branch}\")"), cx));
+        self.git.message.update(cx, |m, cx| m.set_placeholder(format!("Message ({}Enter to commit on \"{branch}\")", crate::secondary_prefix()), cx));
         self.refresh_git(Duration::ZERO, cx);
         cx.notify();
     }

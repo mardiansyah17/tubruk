@@ -14,7 +14,9 @@ embed-resource.workspace = true
 
 [dependencies]
 gpui.workspace = true
-gpui_platform.workspace = true
+# `font-kit`: the CoreText text system on macOS; without it GPUI uses NoopTextSystem and
+# no text is drawn. No effect on Windows/Linux.
+gpui_platform = { workspace = true, features = ["font-kit"] }
 ui.workspace = true
 settings.workspace = true
 theme.workspace = true
