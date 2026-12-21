@@ -222,6 +222,7 @@ const COMMANDS: &[(&str, ActionFn, Option<&str>)] = &[
     ("markdown.extension.editing.toggleStrikethrough", || Box::new(ToggleStrikethrough), Some("Editor && markdown")),
     ("workbench.action.localHistory.restoreViaPicker", || Box::new(ShowLocalHistory), None),
     ("update.checkForUpdates", || Box::new(CheckForUpdates), None),
+    ("workbench.action.showAboutDialog", || Box::new(ShowAbout), None),
     ("update.restartToUpdate", || Box::new(RestartToUpdate), None),
     ("workbench.action.openSnippets", || Box::new(ConfigureSnippets), None),
     ("tubruk.pets.manage", || Box::new(ManagePets), None),
@@ -665,6 +666,7 @@ pub(crate) const PALETTE: &[(&str, &str)] = &[
     ("markdown.extension.editing.toggleItalic", "Markdown: Toggle Italic"),
     ("markdown.extension.editing.toggleStrikethrough", "Markdown: Toggle Strikethrough"),
     ("update.checkForUpdates", "Update: Check for Updates…"),
+    ("workbench.action.showAboutDialog", "Help: About"),
     ("update.restartToUpdate", "Update: Restart to Update"),
     ("workbench.action.openSnippets", "Snippets: Configure Snippets"),
     ("tubruk.pets.manage", "Pets: Manage Pets"),
@@ -917,6 +919,8 @@ pub(crate) const MENUS: &[(&str, &[MenuItem])] = &[
         &[
             Some(("Check for Updates…", "update.checkForUpdates")),
             Some(("Restart to Update", "update.restartToUpdate")),
+            None,
+            Some(("About Tubruk", "workbench.action.showAboutDialog")),
         ],
     ),
 ];

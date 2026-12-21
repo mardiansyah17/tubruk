@@ -251,6 +251,7 @@ actions!(
         SendTerminalOutput,
         ToggleAuxiliaryBar,
         CheckForUpdates,
+        ShowAbout,
         RestartToUpdate,
     ]
 );
@@ -2781,6 +2782,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ShowMarkdownPreviewToSide, window, cx| this.open_markdown_preview(true, window, cx)))
             .on_action(cx.listener(|this, _: &ShowMarkdownSource, window, cx| this.show_markdown_source(window, cx)))
             .on_action(cx.listener(|this, _: &CheckForUpdates, _, cx| this.check_for_updates(true, cx)))
+            .on_action(cx.listener(|this, _: &ShowAbout, window, cx| this.show_about(window, cx)))
             .on_action(cx.listener(|this, _: &RestartToUpdate, window, cx| this.restart_to_update(window, cx)))
             .on_action(cx.listener(|this, _: &ConfigureSnippets, window, cx| {
                 // Snippets of the active file's language; without an active file, snippets of all languages.

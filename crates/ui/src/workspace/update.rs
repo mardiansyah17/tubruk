@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use gpui::{Context, Task, Window};
+use gpui::{ClipboardItem, Context, PromptLevel, Task, Window};
 
 use super::Workspace;
 
@@ -56,7 +56,24 @@ fn fetch_update(asset: &str) -> Result<Option<(String, PathBuf)>, String> {
     Ok(Some((tag, installer)))
 }
 
+/// Version and platform for the About dialog, in a form that can be pasted into a bug report.
+fn about_details() -> String {
+    format!("Version: {}\nOS: {} {}", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH)
+}
+
 impl Workspace {
+    /// Help > About: the running version, with a button to copy it.
+    pub(super) fn show_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let details = about_details();
+        let answer = window.prompt(PromptLevel::Info, crate::APP_NAME, Some(&details), &["OK", "Copy"], cx);
+        cx.spawn(async move |_, cx| {
+            if answer.await == Ok(1) {
+                cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(format!("{}\n{details}", crate::APP_NAME))));
+            }
+        })
+        .detach();
+    }
+
     /// Check now and then every [`CHECK_INTERVAL`] while the window is open (editors stay open for days).
     pub(super) fn check_updates_periodically(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
@@ -141,6 +158,11 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn about_shows_the_version() {
+        assert!(about_details().starts_with(&format!("Version: {}\n", env!("CARGO_PKG_VERSION"))));
+    }
 
     #[test]
     fn only_newer_tags_are_updates() {
