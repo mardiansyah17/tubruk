@@ -1,0 +1,8 @@
+[alias]
+# Build all dynamic grammars into target/<profile>/grammars/: `cargo grammars [--release] [name...]`.
+grammars = "run -q -p xtask -- grammars"
+
+[env]
+# ThorVG is compiled from the source shipped in its crate, not a prebuilt .lib downloaded from a
+# third-party GitHub release (the sk-thorvg-sys default).
+SK_THORVG_FROM_SOURCE = "1"

@@ -1,0 +1,3 @@
+// Exe icon. GPUI loads the window/taskbar icon from resource ID 1 (LoadImageW in gpui_windows).
+// tubruk.ico is made from branding/tubruk-mark.svg (rendered at 1024px, scaled down to 16-256px).
+1 ICON "tubruk.ico"

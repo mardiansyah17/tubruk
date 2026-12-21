@@ -1,0 +1,26 @@
+[package]
+name = "lottie"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+# ThorVG worker process without a console window (`worker.rs`).
+platform.workspace = true
+# ThorVG (C++, MIT): the Lottie engine also used by the official LottieFiles player. FFI declarations are
+# ready-made (no bindgen/libclang); compiled from source with cc, see `.cargo/config.toml`.
+sk-thorvg-sys = "0.12"
+# Both are already compiled for GPUI; no new dependencies added.
+flate2 = "1"
+base64 = "0.22"
+
+# Worker for real-process tests (`tests/worker.rs`); in the editor the worker is `tubruk.exe --lottie-worker`.
+[[bin]]
+name = "lottie-worker"
+path = "src/bin/lottie-worker.rs"
+test = false
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }

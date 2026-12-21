@@ -1,0 +1,186 @@
+[package]
+name = "grammars"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# tree-sitter grammars as dynamic libraries, loaded by `syntax` when a file of that language is opened.
+# One build = one language: `cargo build -p grammars --features php` → `php.dll`. All of them
+# at once (plus query checks): `cargo grammars [--release]`. Without features, the library is empty.
+# Feature `bundle`: all grammars linked statically into `syntax` (via `rlib`), without C exports.
+[lib]
+crate-type = ["cdylib", "rlib"]
+doctest = false
+
+[dependencies]
+tree-sitter-language = "0.1"
+# Highlight queries come from the grammar crates (MIT); those without queries use `queries/`.
+tree-sitter-c = { version = "0.24", optional = true }
+tree-sitter-cpp = { version = "0.23", optional = true }
+tree-sitter-cuda = { version = "0.21", optional = true }
+tree-sitter-objc = { version = "3.0", optional = true }
+tree-sitter-c-sharp = { version = "0.24", optional = true }
+tree-sitter-java = { version = "0.23", optional = true }
+tree-sitter-kotlin-ng = { version = "1.1", optional = true }
+tree-sitter-scala = { version = "0.26", optional = true }
+tree-sitter-groovy = { version = "0.1", optional = true }
+tree-sitter-swift = { version = "0.7", optional = true }
+tree-sitter-dart = { version = "0.3", optional = true }
+tree-sitter-php = { version = "0.25", optional = true }
+tree-sitter-ruby = { version = "0.23", optional = true }
+tree-sitter-lua = { version = "0.5", optional = true }
+tree-sitter-r = { version = "1.3", optional = true }
+tree-sitter-elixir = { version = "0.3", optional = true }
+tree-sitter-erlang = { version = "0.22", optional = true }
+tree-sitter-haskell = { version = "0.24", optional = true }
+tree-sitter-ocaml = { version = "0.26", optional = true }
+tree-sitter-fsharp = { version = "0.3", optional = true }
+tree-sitter-elm = { version = "5.9", optional = true }
+tree-sitter-zig = { version = "1.1", optional = true }
+tree-sitter-nix = { version = "0.3", optional = true }
+tree-sitter-sequel = { version = "0.3", optional = true }
+tree-sitter-graphql = { version = "0.3", optional = true }
+tree-sitter-proto = { version = "0.6", optional = true }
+tree-sitter-less = { version = "1.0", optional = true }
+# Copy of 0.2.0 with a fix: `)` in `@include m( a )` may be preceded by a space/newline (see
+# vendor/tree-sitter-scss-modern/grammar.js). Update = copy the crate again, reapply that patch
+# in grammar.js and src/grammar.json, then `tree-sitter generate src/grammar.json`.
+tree-sitter-scss-modern = { path = "vendor/tree-sitter-scss-modern", optional = true }
+tree-sitter-vue-next = { version = "0.1", optional = true }
+tree-sitter-html = { version = "0.23", optional = true }
+tree-sitter-svelte-ng = { version = "1.0", optional = true }
+tree-sitter-embedded-template = { version = "0.25", optional = true }
+tree-sitter-xml = { version = "0.7", optional = true }
+tree-sitter-ini = { version = "1.4", optional = true }
+tree-sitter-properties = { version = "0.3", optional = true }
+tree-sitter-hcl = { version = "1.1", optional = true }
+tree-sitter-dockerfile-updated = { version = "0.2", optional = true }
+tree-sitter-make = { version = "1.1", optional = true }
+tree-sitter-cmake = { version = "0.7", optional = true }
+tree-sitter-powershell = { version = "0.26", optional = true }
+tree-sitter-batch = { version = "0.11", optional = true }
+tree-sitter-glsl = { version = "0.2", optional = true }
+tree-sitter-hlsl = { version = "0.2", optional = true }
+tree-sitter-diff = { version = "0.1", optional = true }
+tree-sitter-regex = { version = "0.25", optional = true }
+tree-sitter-jsdoc = { version = "0.25", optional = true }
+# Not on crates.io yet; see vendor/tree-sitter-blade/Cargo.toml.
+tree-sitter-blade = { path = "vendor/tree-sitter-blade", optional = true }
+# One grammar for Jinja2, Twig, Nunjucks, and Django templates.
+tree-sitter-jinja-dialects = { version = "0.1", optional = true }
+tree-sitter-prisma-io = { version = "1.6", optional = true }
+tree-sitter-astro-next = { version = "0.1", optional = true }
+tree-sitter-handlebars = { version = "0.1", optional = true }
+# Pinned: each version locks `cc` exactly; 0.7.0 = `cc` 1.10.0, same as the SCSS grammar.
+konomanoasa-tree-sitter-gitignore = { version = "=0.7.0", optional = true }
+
+# Feature name = library name = name in the `syntax` table (`Source::Dynamic`).
+[features]
+cpp = ["dep:tree-sitter-cpp", "dep:tree-sitter-c"]
+cuda = ["dep:tree-sitter-cuda", "dep:tree-sitter-cpp", "dep:tree-sitter-c"]
+objc = ["dep:tree-sitter-objc", "dep:tree-sitter-c"]
+csharp = ["dep:tree-sitter-c-sharp"]
+java = ["dep:tree-sitter-java"]
+kotlin = ["dep:tree-sitter-kotlin-ng"]
+scala = ["dep:tree-sitter-scala"]
+groovy = ["dep:tree-sitter-groovy"]
+swift = ["dep:tree-sitter-swift"]
+dart = ["dep:tree-sitter-dart"]
+php = ["dep:tree-sitter-php"]
+php-only = ["dep:tree-sitter-php"]
+ruby = ["dep:tree-sitter-ruby"]
+lua = ["dep:tree-sitter-lua"]
+r = ["dep:tree-sitter-r"]
+elixir = ["dep:tree-sitter-elixir"]
+erlang = ["dep:tree-sitter-erlang"]
+haskell = ["dep:tree-sitter-haskell"]
+ocaml = ["dep:tree-sitter-ocaml"]
+ocaml-interface = ["dep:tree-sitter-ocaml"]
+fsharp = ["dep:tree-sitter-fsharp"]
+elm = ["dep:tree-sitter-elm"]
+zig = ["dep:tree-sitter-zig"]
+nix = ["dep:tree-sitter-nix"]
+sql = ["dep:tree-sitter-sequel"]
+graphql = ["dep:tree-sitter-graphql"]
+proto = ["dep:tree-sitter-proto"]
+less = ["dep:tree-sitter-less"]
+scss = ["dep:tree-sitter-scss-modern"]
+vue = ["dep:tree-sitter-vue-next", "dep:tree-sitter-html"]
+svelte = ["dep:tree-sitter-svelte-ng", "dep:tree-sitter-html"]
+embedded-template = ["dep:tree-sitter-embedded-template"]
+xml = ["dep:tree-sitter-xml"]
+ini = ["dep:tree-sitter-ini"]
+properties = ["dep:tree-sitter-properties"]
+terraform = ["dep:tree-sitter-hcl"]
+dockerfile = ["dep:tree-sitter-dockerfile-updated"]
+make = ["dep:tree-sitter-make"]
+cmake = ["dep:tree-sitter-cmake"]
+powershell = ["dep:tree-sitter-powershell"]
+batch = ["dep:tree-sitter-batch"]
+glsl = ["dep:tree-sitter-glsl", "dep:tree-sitter-c"]
+hlsl = ["dep:tree-sitter-hlsl", "dep:tree-sitter-c", "dep:tree-sitter-cpp"]
+diff = ["dep:tree-sitter-diff"]
+regex = ["dep:tree-sitter-regex"]
+jsdoc = ["dep:tree-sitter-jsdoc"]
+blade = ["dep:tree-sitter-blade", "dep:tree-sitter-html"]
+jinja = ["dep:tree-sitter-jinja-dialects"]
+prisma = ["dep:tree-sitter-prisma-io"]
+astro = ["dep:tree-sitter-astro-next", "dep:tree-sitter-html"]
+handlebars = ["dep:tree-sitter-handlebars"]
+gitignore = ["dep:konomanoasa-tree-sitter-gitignore"]
+# All languages at once, used by `syntax` (feature `bundled-grammars`).
+bundle = [
+    "cpp",
+    "cuda",
+    "objc",
+    "csharp",
+    "java",
+    "kotlin",
+    "scala",
+    "groovy",
+    "swift",
+    "dart",
+    "php",
+    "php-only",
+    "ruby",
+    "lua",
+    "r",
+    "elixir",
+    "erlang",
+    "haskell",
+    "ocaml",
+    "ocaml-interface",
+    "fsharp",
+    "elm",
+    "zig",
+    "nix",
+    "sql",
+    "graphql",
+    "proto",
+    "less",
+    "scss",
+    "vue",
+    "svelte",
+    "embedded-template",
+    "xml",
+    "ini",
+    "properties",
+    "terraform",
+    "dockerfile",
+    "make",
+    "cmake",
+    "powershell",
+    "batch",
+    "glsl",
+    "hlsl",
+    "diff",
+    "regex",
+    "jsdoc",
+    "blade",
+    "jinja",
+    "prisma",
+    "astro",
+    "handlebars",
+    "gitignore",
+]

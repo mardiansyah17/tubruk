@@ -1,0 +1,112 @@
+//! Updater: checks for the latest release on GitHub Releases, downloads its installer to a temp folder, then
+//! "Restart to Update" runs that installer and closes the app (the installer reopens it).
+//! Release builds check once at startup; debug builds only via the command.
+
+use std::path::PathBuf;
+
+use gpui::{Context, Task, Window};
+
+use super::Workspace;
+
+/// GitHub repo where `release.sh` uploads the installer.
+const REPO: &str = "mardiansyah17/tubruk";
+
+/// `(major, minor, patch)` from a version like `v1.2.3` or `1.2.3`.
+fn parse_version(s: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = s.trim().trim_start_matches('v').split('.').map(|p| p.parse().ok());
+    let version = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some(version)
+}
+
+/// Tag from GitHub's `releases/latest` JSON, if its version is newer than `current`.
+fn newer_release(json: &str, current: &str) -> Option<String> {
+    let release: serde_json::Value = serde_json::from_str(json).ok()?;
+    let tag = release["tag_name"].as_str()?;
+    (parse_version(tag)? > parse_version(current)?).then(|| tag.to_string())
+}
+
+/// A newer release (tag + already downloaded installer), or `None` if already up to date.
+/// The installer is written atomically, so a file present in temp is always complete and is reused.
+fn fetch_update(asset: &str) -> Result<Option<(String, PathBuf)>, String> {
+    let json = platform::http_get(&format!("https://api.github.com/repos/{REPO}/releases/latest")).map_err(|e| e.to_string())?;
+    let Some(tag) = newer_release(&String::from_utf8_lossy(&json), env!("CARGO_PKG_VERSION")) else { return Ok(None) };
+    let dir = std::env::temp_dir().join("tubruk-update");
+    let path = dir.join(format!("{tag}-{asset}"));
+    if !path.is_file() {
+        let bytes = platform::http_get(&format!("https://github.com/{REPO}/releases/download/{tag}/{asset}")).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&dir).and_then(|_| platform::write_atomic(&path, &bytes)).map_err(|e| e.to_string())?;
+    }
+    Ok(Some((tag, path)))
+}
+
+impl Workspace {
+    /// Check for and download an update in the background. `manual` (from the command) also reports "already
+    /// up to date" results and errors as toasts; automatic checks only log errors to Output.
+    pub(super) fn check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
+        let Some(asset) = platform::installer_asset() else {
+            if manual {
+                self.show_message("Updates are not available on this platform.".into(), cx);
+            }
+            return;
+        };
+        if let Some((tag, _)) = &self.update {
+            if manual {
+                self.show_message(format!("Tubruk {tag} is ready. Run 'Update: Restart to Update' to install it."), cx);
+            }
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { fetch_update(asset) }).await;
+            this.update(cx, |this, cx| match result {
+                Ok(Some((tag, path))) => {
+                    this.show_message(format!("Tubruk {tag} has been downloaded. Run 'Update: Restart to Update' to install it."), cx);
+                    this.update = Some((tag, path));
+                }
+                Ok(None) if manual => this.show_message(format!("Tubruk {} is the latest version.", env!("CARGO_PKG_VERSION")), cx),
+                Ok(None) => {}
+                Err(e) if manual => this.show_message(format!("Update check failed: {e}"), cx),
+                Err(e) => this.panel.log(&format!("Update check failed: {e}")),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Ask to save modified documents (like closing the window), run the installer, then
+    /// close the window so the installer can overwrite the exe.
+    pub(super) fn restart_to_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, installer)) = self.update.clone() else {
+            return self.show_message("No update has been downloaded. Run 'Update: Check for Updates…' first.".into(), cx);
+        };
+        let dirty = self.dirty_documents(cx);
+        let confirm = if dirty.is_empty() { Task::ready(true) } else { self.confirm_save(dirty, window, cx) };
+        cx.spawn_in(window, async move |this, cx| {
+            if !confirm.await {
+                return;
+            }
+            this.update_in(cx, |this, window, cx| match platform::run_installer(&installer) {
+                Ok(()) => window.remove_window(),
+                Err(e) => this.show_message(format!("Failed to start the installer: {e}"), cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_newer_tags_are_updates() {
+        let release = |tag: &str| format!(r#"{{"tag_name": "{tag}", "assets": []}}"#);
+        assert_eq!(newer_release(&release("v0.2.0"), "0.1.9"), Some("v0.2.0".into()));
+        assert_eq!(newer_release(&release("v0.10.0"), "0.9.0"), Some("v0.10.0".into()));
+        assert_eq!(newer_release(&release("v0.1.0"), "0.1.0"), None);
+        assert_eq!(newer_release(&release("v0.1.0"), "0.2.0"), None);
+        assert_eq!(newer_release(&release("nightly"), "0.1.0"), None);
+        assert_eq!(newer_release(r#"{"message": "Not Found"}"#, "0.1.0"), None);
+        assert_eq!(parse_version("1.2.3.4"), None);
+    }
+}

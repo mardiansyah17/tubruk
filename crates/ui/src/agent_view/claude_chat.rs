@@ -1,0 +1,114 @@
+//! The Claude Code-specific part of the chat tab (crate `claude`): permission modes, the CLI process, sessions from
+//! transcripts on disk, rewind with file checkpoints, and thinking. The management page (account,
+//! permissions, hooks, plugins) lives in `claude_manage.rs`.
+
+use futures::FutureExt;
+use futures::future::BoxFuture;
+use gpui::Context;
+use serde_json::Value;
+
+use agent_protocol::{Event, SessionInfo};
+
+use super::agent::Session;
+use super::{AgentView, Entry, Mode, editor_tools};
+use crate::icons::Icon;
+
+/// Claude Code permission mode (like the Mode menu in the VS Code extension).
+pub(super) const MODES: &[Mode] = &[
+    ("default", "Manual", "Asks before edits and most commands", Icon::Hand),
+    ("acceptEdits", "Accept edits", "Edits and deletes project files without asking", Icon::Code),
+    ("plan", "Plan", "Explores and presents a plan before editing", Icon::FileText),
+    ("auto", "Auto", "Runs what it judges lower-risk, blocks the rest, rarely asks", Icon::Zap),
+];
+
+impl AgentView {
+    /// The `claude` process for this tab (see [`AgentView::start`]).
+    pub(super) fn spawn_claude(&mut self, mode: String, model: Option<String>, send: impl Fn(Event) + Send + 'static) -> std::io::Result<(Session, BoxFuture<'static, anyhow::Result<Value>>)> {
+        let options = claude::Options {
+            cwd: self.cwd.clone(),
+            permission_mode: Some(mode),
+            resume: self.session_id.clone(),
+            resume_at: self.resume_at.take(),
+            model,
+            effort: self.effort_choice.clone(),
+            tools: editor_tools(),
+        };
+        claude::Session::spawn("claude", &options, send).map(|(s, init)| (Session::Claude(s), init.boxed()))
+    }
+
+    /// Transcript is read from disk, then the CLI is restarted with `--resume`.
+    pub(super) fn resume_claude(&mut self, info: SessionInfo, cx: &mut Context<Self>) {
+        cx.notify();
+        let (cwd, id) = (self.cwd.clone(), info.id.clone());
+        cx.spawn(async move |this, cx| {
+            let events = cx.background_executor().spawn(async move { claude::load_session(&cwd, &id) }).await;
+            this.update(cx, |this, cx| {
+                // Opened from the middle of a chat: the displayed conversation is replaced (still kept in history).
+                this.reset_chat();
+                this.loading = false;
+                match events {
+                    Ok(events) => events.into_iter().for_each(|e| this.on_event(e)),
+                    Err(e) => this.entries.push(Entry::Error(format!("Could not load this session: {e}"))),
+                }
+                // The process already running for a new chat is replaced by one that resumes this session.
+                this.session = None;
+                this.session_id = Some(info.id);
+                this.title = Some(info.title);
+                this.start(cx);
+                this.follow_end();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Claude rewind: file checkpoints (`rewind_files`) and/or a session branch before that message.
+    pub(super) fn rewind_claude(&mut self, index: usize, uuid: String, text: String, code: bool, conversation: bool, cx: &mut Context<Self>) {
+        let files = self.session.as_ref().and_then(Session::claude).filter(|_| code).map(|s| s.rewind_files(&uuid));
+        let (cwd, session_id) = (self.cwd.clone(), self.session_id.clone());
+        self.busy = true;
+        self.status = Some("rewinding".into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let files = match files {
+                Some(f) => f.await.map(|_| ()),
+                None => Ok(()),
+            };
+            let parent = match (&files, conversation, session_id) {
+                (Ok(()), true, Some(id)) => Some(cx.background_executor().spawn(async move { claude::parent_uuid(&cwd, &id, &uuid) }).await),
+                (Ok(()), true, None) => Some(Ok(None)),
+                _ => None,
+            };
+            this.update(cx, |this, cx| {
+                this.busy = false;
+                this.status = None;
+                match (files, parent) {
+                    (Err(e), _) => this.entries.push(Entry::Error(format!("Could not restore files: {e}"))),
+                    (Ok(()), Some(Err(e))) => this.entries.push(Entry::Error(format!("Could not rewind the conversation: {e}"))),
+                    (Ok(()), Some(Ok(parent))) => {
+                        this.restart_at(index, parent, text, cx);
+                        this.entries.push(Entry::Notice(match code {
+                            true => "Rewound the conversation and restored files.".into(),
+                            false => "Rewound the conversation. Files were left as they are.".into(),
+                        }));
+                    }
+                    (Ok(()), None) => this.entries.push(Entry::Notice("Restored files to their state before that message.".into())),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(super) fn apply_thinking(&self, cx: &mut Context<Self>) {
+        if let Some(session) = self.session.as_ref().and_then(Session::claude) {
+            let request = session.set_thinking(self.thinking);
+            cx.spawn(async move |_, _| {
+                let _ = request.await;
+            })
+            .detach();
+        }
+    }
+}

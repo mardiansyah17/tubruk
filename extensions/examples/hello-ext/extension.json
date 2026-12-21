@@ -1,0 +1,19 @@
+{
+  // Example API v1 extension: two WASM commands, one theme, one language server.
+  "id": "hello-ext",
+  "name": "Hello Extension",
+  "version": "0.1.0",
+  "description": "Example extension: transform the selection to uppercase and count its characters.",
+  "api": 1,
+  "main": "main.wat",
+  "contributes": {
+    "commands": [
+      { "command": "helloExt.upperCase", "title": "Hello: Transform Selection to Uppercase" },
+      { "command": "helloExt.countChars", "title": "Hello: Count Selection Characters" }
+    ],
+    "themes": ["themes/hello-dusk.json"],
+    "languageServers": {
+      "hello-ls": { "command": "hello-language-server", "args": ["--stdio"], "extensions": ["hello"] }
+    }
+  }
+}

@@ -1,0 +1,16 @@
+[package]
+name = "extension"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+settings.workspace = true
+theme.workspace = true
+# WASM runtime without WASI: modules cannot touch files, the network, or processes.
+# Features as minimal as possible: cranelift compiler, runtime, `.wat` parser, and conversion to anyhow.
+wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime", "std", "wat", "anyhow"] }

@@ -1,0 +1,125 @@
+// Release build without a console window on Windows.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use gpui::App;
+use settings::Keybinding;
+
+/// `crash.log` larger than this is emptied before the next report is written.
+const CRASH_LOG_MAX: u64 = 1024 * 1024;
+
+/// Unix seconds → `YYYY-MM-DD HH:MM:SS UTC` (civil_from_days algorithm, Gregorian calendar).
+fn utc_datetime(secs: u64) -> String {
+    let (days, rem) = ((secs / 86400) as i64, secs % 86400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC", rem / 3600, rem / 60 % 60, rem % 60)
+}
+
+fn crash_report(secs: u64, panic: &str, backtrace: &str) -> String {
+    format!("=== {} · tubruk {}
+{panic}
+{backtrace}
+", utc_datetime(secs), env!("CARGO_PKG_VERSION"))
+}
+
+/// Panics are also written to `log` (appended): release builds have no console, so
+/// without this a crash leaves no trace.
+fn log_panics(log: PathBuf) {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        default(info);
+        let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let report = crash_report(secs, &info.to_string(), &std::backtrace::Backtrace::force_capture().to_string());
+        let fresh = std::fs::metadata(&log).is_ok_and(|m| m.len() > CRASH_LOG_MAX);
+        let file = std::fs::OpenOptions::new().create(true).append(!fresh).write(true).truncate(fresh).open(&log);
+        if let Ok(mut file) = file {
+            let _ = file.write_all(report.as_bytes());
+        }
+    }));
+}
+
+fn main() {
+    // Run by git/ssh as askpass: forward the prompt to the editor that is running git.
+    if let Some(code) = ui::askpass_main() {
+        std::process::exit(code);
+    }
+    if let Some(dir) = platform::config_dir() {
+        log_panics(dir.join("crash.log"));
+        // Native crashes (C/C++, stack overflow) don't go through the panic hook: minidump + its own report.
+        platform::crash::install(&dir, |secs, message| crash_report(secs, message, ""));
+    }
+    // ThorVG worker (its crashes are recorded as above, the editor stays alive).
+    if std::env::args().nth(1).as_deref() == Some("--lottie-worker") {
+        platform::crash::quiet();
+        std::process::exit(ui::lottie_worker_main());
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        ui::set_lottie_worker(exe, &["--lottie-worker"]);
+    }
+    // `tubruk [path...]`: files open as tabs, folders as the project. Arguments starting
+    // with `-` (e.g. the `--` left over from `cargo run -- --`) aren't paths; there are no command line options yet.
+    let paths: Vec<PathBuf> =
+        std::env::args_os().skip(1).filter(|a| !a.to_string_lossy().starts_with('-')).map(PathBuf::from).collect();
+    // Dynamic grammars: `grammars/` next to the exe (shipped with releases, and the output of `cargo grammars` during
+    // development), then `grammars/` in the config folder for user-installed ones.
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("grammars")));
+    let user_dir = platform::config_dir().map(|d| d.join("grammars"));
+    syntax::set_grammar_dirs(exe_dir.into_iter().chain(user_dir).collect());
+
+    // Without arguments: continue the last opened folder (unless it was closed via Close Folder).
+    let paths = if paths.is_empty() { ui::folder_to_restore().into_iter().collect() } else { paths };
+
+    // The platform is wrapped for `window.zoomLevel` (zooming the whole window, `platform::zoom`).
+    let platform = platform::zoom::wrap(gpui_platform::current_platform(false));
+    gpui::Application::with_platform(platform).with_assets(ui::Assets).run(move |cx: &mut App| {
+        let mut problems = Vec::new();
+        let config = platform::config_dir().unwrap_or_default();
+
+        // User keybindings are bound after the defaults so they win.
+        let mut keys = ui::default_keybindings();
+        match settings::load::<Vec<Keybinding>>(&config.join("keybindings.json")) {
+            Ok(user) => keys.extend(user),
+            Err(e) => problems.push(format!("{e:#}")),
+        }
+        let (bindings, unknown) = ui::gpui_keybindings(&keys, cx);
+        cx.bind_keys(bindings);
+        if !unknown.is_empty() {
+            problems.push(format!("Unknown keybinding command: {}", unknown.join(", ")));
+        }
+
+        // Settings, extensions, and the theme are read by `open_window`; the app exits when the last window
+        // is closed (GPUI's default behavior outside macOS).
+        ui::start_askpass(cx);
+        ui::open_window(paths, problems, cx).expect("failed to open window");
+        cx.activate(true);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_crash_reports_with_utc_dates() {
+        assert_eq!(utc_datetime(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(utc_datetime(951_782_400 + 3661), "2000-02-29 01:01:01 UTC", "tahun kabisat 400-an");
+        assert_eq!(utc_datetime(1_796_564_832), "2026-12-06 13:47:12 UTC");
+        let report = crash_report(0, "panicked at a.rs:1:1:
+boom", "0: main");
+        assert!(report.starts_with("=== 1970-01-01 00:00:00 UTC · tubruk "));
+        assert!(report.ends_with("boom
+0: main
+"));
+    }
+}

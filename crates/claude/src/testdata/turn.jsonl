@@ -1,0 +1,31 @@
+{"type":"system","subtype":"hook_started","hook_id":"d43cd193","hook_name":"SessionStart:startup","hook_event":"SessionStart","session_id":"8f747d6d-0639-43c3-a496-2a7ace52d750"}
+{"type":"control_response","response":{"subtype":"success","request_id":"init","response":{"commands":[],"models":[],"account":{"email":"user@example.com","subscriptionType":"Claude Pro","apiProvider":"firstParty"},"claude_code_version":"2.1.336","current_permission_mode":"default"}}}
+{"type":"system","subtype":"init","cwd":"C:\\tmp\\proj","session_id":"8f747d6d-0639-43c3-a496-2a7ace52d750","tools":["Write"],"model":"claude-haiku-5-5","permissionMode":"default","claude_code_version":"2.1.336"}
+{"type":"system","subtype":"status","status":"requesting","session_id":"8f747d6d-0639-43c3-a496-2a7ace52d750"}
+{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1796472600,"rateLimitType":"five_hour","unifiedWindows":{"five_hour":{"utilization":0.06,"resetsAt":1796472600,"status":"allowed"},"seven_day":{"utilization":0.49,"resetsAt":1796824800,"status":"allowed"}}},"session_id":"8f747d6d-0639-43c3-a496-2a7ace52d750"}
+{"type":"stream_event","event":{"type":"message_start","message":{"model":"claude-haiku-5-5","id":"msg_1","role":"assistant","content":[]}},"session_id":"8f747d6d-0639-43c3-a496-2a7ace52d750","parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"","estimated_tokens":50}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Write the file."}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"CAQSxQ"}},"parent_tool_use_id":null}
+{"type":"assistant","message":{"model":"claude-haiku-5-5","id":"msg_1","role":"assistant","content":[{"type":"thinking","thinking":"","signature":"CAQSxQ"}]},"parent_tool_use_id":null,"session_id":"8f747d6d-0639-43c3-a496-2a7ace52d750"}
+{"type":"assistant","message":{"model":"claude-haiku-5-5","id":"msg_1","role":"assistant","content":[{"type":"tool_use","id":"toolu_01","name":"Write","input":{"file_path":"C:\\tmp\\proj\\hello.txt","content":"hi"},"caller":{"type":"direct"}}]},"parent_tool_use_id":null,"session_id":"8f747d6d-0639-43c3-a496-2a7ace52d750"}
+{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"input_tokens":2,"output_tokens":402}},"parent_tool_use_id":null}
+{"type":"control_request","request_id":"perm-1","request":{"subtype":"can_use_tool","tool_name":"Write","display_name":"Write","input":{"file_path":"C:\\tmp\\proj\\hello.txt","content":"hi"},"description":"hello.txt","permission_suggestions":[{"type":"setMode","mode":"acceptEdits","destination":"session"}],"tool_use_id":"toolu_01"}}
+{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_01","type":"tool_result","content":"File created successfully at: C:\\tmp\\proj\\hello.txt"}]},"parent_tool_use_id":null,"session_id":"8f747d6d-0639-43c3-a496-2a7ace52d750","tool_use_result":{"type":"create","filePath":"C:\\tmp\\proj\\hello.txt","content":"hi","structuredPatch":[],"originalFile":null}}
+{"type":"system","subtype":"status","status":null,"session_id":"8f747d6d-0639-43c3-a496-2a7ace52d750"}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"do"}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ne"}},"parent_tool_use_id":null}
+{"type":"assistant","message":{"model":"claude-haiku-5-5","id":"msg_2","role":"assistant","content":[{"type":"text","text":"done"}]},"parent_tool_use_id":null,"session_id":"8f747d6d-0639-43c3-a496-2a7ace52d750"}
+{"type":"keep_alive"}
+{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_02","type":"tool_result","is_error":true,"content":[{"type":"text","text":"a"},{"type":"image"},{"type":"text","text":"b"}]}]},"parent_tool_use_id":"toolu_task"}
+{"type":"control_request","request_id":"hook-1","request":{"subtype":"hook_callback","callback_id":"x"}}
+{"type":"future_thing","x":1}
+{"type":"control_cancel_request","request_id":"perm-2"}
+{"type":"result","subtype":"success","is_error":false,"duration_ms":4207,"num_turns":2,"result":"done","stop_reason":"end_turn","session_id":"8f747d6d-0639-43c3-a496-2a7ace52d750","total_cost_usd":0.00897536}
+{"type":"user","message":{"role":"user","content":[{"type":"text","text":"<ide_opened_file>The user opened the file a.rs in the IDE. This may or may not be related to the current task.</ide_opened_file>"},{"type":"text","text":"Check diagnostics"}]},"session_id":"8f747d6d-0639-43c3-a496-2a7ace52d750","parent_tool_use_id":null,"uuid":"ed9aeccf-3d1e-4d01-8468-4a8b14b5e304","timestamp":"2026-12-05T14:12:45.257Z","isReplay":true}
+{"type":"control_request","request_id":"mcp-1","request":{"subtype":"mcp_message","server_name":"tubruk","message":{"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"claude-code","version":"2.1.336"}},"jsonrpc":"2.0","id":0}}}
+{"type":"control_request","request_id":"mcp-2","request":{"subtype":"mcp_message","server_name":"tubruk","message":{"jsonrpc":"2.0","method":"notifications/initialized"}}}
+{"type":"control_request","request_id":"mcp-3","request":{"subtype":"mcp_message","server_name":"tubruk","message":{"method":"tools/list","jsonrpc":"2.0","id":1}}}
+{"type":"control_request","request_id":"perm-3","request":{"subtype":"can_use_tool","tool_name":"mcp__tubruk__getDiagnostics","mcp_server":{"name":"tubruk","source":"sdk"},"display_name":"GetDiagnostics","input":{},"permission_suggestions":[],"server_policy_ask_only":true,"tool_use_id":"toolu_03"}}
+{"type":"control_request","request_id":"mcp-4","request":{"subtype":"mcp_message","server_name":"tubruk","message":{"method":"tools/call","params":{"name":"getDiagnostics","arguments":{"uri":"file:///C:/a.rs"},"_meta":{"claudecode/toolUseId":"toolu_03","progressToken":2}},"jsonrpc":"2.0","id":2}}}

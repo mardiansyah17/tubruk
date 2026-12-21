@@ -1,0 +1,37 @@
+[package]
+name = "platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Feature `zoom`: GPUI platform wrapper for `window.zoomLevel` (`src/zoom.rs`). Optional so
+# other crates that use `platform` don't have to compile GPUI too.
+gpui = { workspace = true, optional = true }
+raw-window-handle = { version = "0.6", optional = true }
+futures = { workspace = true, optional = true }
+anyhow = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+smallvec = { version = "1", optional = true }
+accesskit = { version = "0.24", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Foundation", "Media_Control", "Storage_Streams", "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Imaging", "Win32_Media_Audio", "Win32_Media_MediaFoundation", "Win32_Security", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Variant", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"], optional = true }
+# The `#[implement]` macro (video player COM callback) uses the `windows_core` path directly.
+windows-core = { version = "0.62", optional = true }
+
+[features]
+zoom = ["dep:gpui", "dep:raw-window-handle", "dep:futures", "dep:anyhow", "dep:serde_json", "dep:smallvec", "dep:accesskit", "dep:windows"]
+# Feature `overlay`: small windows attached to the main window (pets, `src/overlay.rs`).
+overlay = ["dep:raw-window-handle", "dep:windows"]
+# Feature `media`: the song other apps are playing + its controls, via the OS media session (`src/media.rs`).
+media = ["dep:windows"]
+# Feature `video`: local file video/audio player (Media Foundation Media Engine, `src/video.rs`).
+video = ["dep:windows", "dep:windows-core"]
+# Feature `audio`: sound tap (WASAPI loopback) + FFT for the spectrum (`src/audio.rs`).
+audio = ["dep:windows", "dep:windows-core"]
+# Feature `crash`: minidump + `crash.log` report for native crashes outside Rust panics (`src/crash.rs`).
+crash = ["dep:windows"]
+# Feature `secret`: account tokens in the OS credential store (Windows Credential Manager, `src/secret.rs`).
+secret = ["dep:windows"]

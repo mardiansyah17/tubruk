@@ -1,0 +1,38 @@
+[package]
+name = "syntax"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ropey.workspace = true
+tree-sitter = "0.27"
+tree-sitter-language = "0.1"
+streaming-iterator = "0.1"
+regex.workspace = true
+globset = "0.4"
+serde_json.workspace = true
+libloading = "0.9"
+# Built-in grammars (MIT), compiled into the binary; highlights.scm queries come from each
+# grammar's crate. Other languages are loaded from dynamic libraries (crate `grammars`).
+tree-sitter-rust = "0.24"
+tree-sitter-javascript = "0.25"
+tree-sitter-typescript = "0.23"
+tree-sitter-python = "0.25"
+tree-sitter-json = "0.24"
+tree-sitter-go = "0.25"
+tree-sitter-toml-ng = "0.7"
+tree-sitter-c = "0.24"
+tree-sitter-css = "0.25"
+tree-sitter-html = "0.23"
+tree-sitter-bash = "0.25"
+tree-sitter-md = "0.5"
+tree-sitter-yaml = "0.7"
+# All dynamic grammars linked statically: every language is available right away without a `grammars/`
+# folder (much larger binary). Enabled by `app`; libraries in the grammar folder are still used for
+# languages not included in the bundle.
+grammars = { path = "../grammars", features = ["bundle"], optional = true }
+
+[features]
+bundled-grammars = ["dep:grammars"]

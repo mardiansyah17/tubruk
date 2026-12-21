@@ -1,0 +1,13 @@
+; JavaScript additions after js.scm (nodes shaped differently in the TypeScript grammar, see ts.scm).
+(field_definition property: [(property_identifier) (private_property_identifier)] @tm.variable.object.property.LANG)
+(class_heritage (identifier) @tm.entity.other.inherited-class.LANG)
+(formal_parameters (identifier) @tm.variable.parameter.LANG)
+(formal_parameters (assignment_pattern left: (identifier) @tm.variable.parameter.LANG))
+(formal_parameters (rest_pattern (identifier) @tm.variable.parameter.LANG))
+(formal_parameters (object_pattern (shorthand_property_identifier_pattern) @tm.variable.parameter.LANG))
+(formal_parameters (object_pattern (object_assignment_pattern left: (shorthand_property_identifier_pattern) @tm.variable.parameter.LANG)))
+(formal_parameters (object_pattern (pair_pattern value: (identifier) @tm.variable.parameter.LANG)))
+(formal_parameters (array_pattern (identifier) @tm.variable.parameter.LANG))
+(formal_parameters (assignment_pattern left: (object_pattern (shorthand_property_identifier_pattern) @tm.variable.parameter.LANG)))
+(formal_parameters (assignment_pattern left: (object_pattern (object_assignment_pattern left: (shorthand_property_identifier_pattern) @tm.variable.parameter.LANG))))
+(formal_parameters (assignment_pattern left: (array_pattern (identifier) @tm.variable.parameter.LANG)))

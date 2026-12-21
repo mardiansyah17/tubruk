@@ -1,0 +1,71 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+# Copied third-party crates (patched grammars), not workspace members.
+exclude = ["crates/grammars/vendor"]
+default-members = ["crates/app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+# GPUI from the Zed repo (Apache-2.0). The crates.io version (0.2.2, Oct 2025) is outdated;
+# `gpui_platform` only exists in git. The rev is pinned so builds are reproducible.
+gpui = { git = "https://github.com/zed-industries/zed", rev = "2ef6b6b415f0c2c76484b4b08fd54501533432e0" }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "2ef6b6b415f0c2c76484b4b08fd54501533432e0" }
+
+ropey = { version = "1.6", default-features = false, features = ["simd"] }  # only LF as line separator
+ignore = "0.4"
+regex = "1"
+notify = "9"
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+similar = "2"
+embed-resource = "3"  # exe icon (Windows resource); no-op on other OSes
+
+editor = { path = "crates/editor" }
+project = { path = "crates/project" }
+ui = { path = "crates/ui" }
+syntax = { path = "crates/syntax" }
+settings = { path = "crates/settings" }
+theme = { path = "crates/theme" }
+platform = { path = "crates/platform" }
+terminal = { path = "crates/terminal" }
+git = { path = "crates/git" }
+
+# Patches the Zed workspace uses for GPUI dependencies. Patches aren't carried over through
+# a git dependency, so they must be copied manually. Sync them when bumping the GPUI rev.
+[patch.crates-io]
+async-task = { git = "https://github.com/smol-rs/async-task", rev = "41fd3359c75e221bd8b187a8ee361aa309c1714c" }
+
+[profile.dev]
+debug = "limited"
+
+[profile.dev.package."*"]
+opt-level = 1
+# No debug info for dependencies (including tree-sitter C grammars via cc): with all
+# grammars linked statically, the debug build PDB exceeds the MSVC limit (LNK1140).
+debug = false
+
+# ThorVG (C++, via cc) uses this package's opt-level: without optimization the Lottie player stutters
+# in debug builds.
+[profile.dev.package.sk-thorvg-sys]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# Optimized build for testing and measuring performance: no LTO, parallel and incremental compilation,
+# so rebuilds after changing `ui` are much faster than `--release`. Releases still use `--release`.
+# `cargo build --profile fast-release` → target/fast-release/tubruk.exe
+[profile.fast-release]
+inherits = "release"
+lto = false
+codegen-units = 8
+incremental = true

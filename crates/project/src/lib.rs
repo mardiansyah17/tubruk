@@ -1,0 +1,428 @@
+//! Project folder: file list (respecting .gitignore via the `ignore` crate), folder contents for the
+//! file explorer, project-wide text search, fuzzy matching for quick open, and
+//! file change watching, plus Local History (`history`).
+
+mod history;
+
+pub use history::{HistoryEntry, LocalHistory};
+
+use std::collections::HashSet;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+
+use editor::Query;
+use ignore::WalkBuilder;
+use ignore::overrides::OverrideBuilder;
+
+pub type Watcher = notify::RecommendedWatcher;
+
+#[derive(Clone)]
+pub struct Project {
+    pub root: PathBuf,
+    /// `files.exclude` globs (relative to the root, gitignore syntax): hidden from the file
+    /// list, explorer, and search. Invalid patterns are ignored.
+    pub exclude: Vec<String>,
+    /// `explorer.excludeGitIgnore`: gitignored entries are hidden from the explorer, not dimmed.
+    pub exclude_git_ignore: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DirEntry {
+    pub name: String,
+    /// Relative to the root.
+    pub path: PathBuf,
+    pub is_dir: bool,
+    /// Matches .gitignore: still shown in the explorer (dimmed, like VS Code), but
+    /// not included in the file list and search.
+    pub ignored: bool,
+}
+
+/// A search match in one line.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LineMatch {
+    /// Line (0-based).
+    pub line: usize,
+    /// Char columns of the matches in that line (clamped to the end of the line if past it).
+    pub cols: Range<usize>,
+    /// Line content for display.
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileMatches {
+    /// Relative to the root.
+    pub path: PathBuf,
+    pub matches: Vec<LineMatch>,
+}
+
+impl Project {
+    pub fn open(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into(), exclude: Vec::new(), exclude_git_ignore: false }
+    }
+
+    pub fn name(&self) -> String {
+        self.root.file_name().map_or_else(|| self.root.display().to_string(), |n| n.to_string_lossy().into_owned())
+    }
+
+    /// Shared walker: respects .gitignore even if the folder isn't a git repo, shows
+    /// hidden files (like VS Code) but not the contents of `.git`.
+    fn walker(&self, dir: &Path) -> WalkBuilder {
+        let mut walk = WalkBuilder::new(dir);
+        walk.require_git(false).hidden(false).filter_entry(|e| e.file_name() != ".git");
+        let mut overrides = OverrideBuilder::new(&self.root);
+        for glob in &self.exclude {
+            let _ = overrides.add(&format!("!{glob}"));
+        }
+        if let Ok(overrides) = overrides.build() {
+            walk.overrides(overrides);
+        }
+        walk
+    }
+
+    /// All files (not folders), relative to the root, sorted.
+    pub fn files(&self) -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> = self
+            .walker(&self.root)
+            .build()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+            .filter_map(|e| e.path().strip_prefix(&self.root).ok().map(Path::to_path_buf))
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// Direct contents of a folder (relative to the root) for the explorer, ordered like VS Code
+    /// (`explorer.sortOrder: default`): folders first, then files, names via `compare_file_names`.
+    /// `files.exclude` is hidden. Like VS Code's git decorations (`git check-ignore`),
+    /// gitignored entries are only marked `ignored` if the folder is inside a git repo, and only
+    /// hidden if `exclude_git_ignore`.
+    pub fn list_dir(&self, dir: &Path) -> Vec<DirEntry> {
+        let children = |walk: &mut WalkBuilder| -> Vec<ignore::DirEntry> {
+            walk.max_depth(Some(1)).build().filter_map(Result::ok).filter(|e| e.depth() == 1).collect()
+        };
+        let mut kept = self.walker(&self.root.join(dir));
+        // `require_git(false)` only for the file list/search; the explorer marking follows git.
+        kept.require_git(!self.exclude_git_ignore);
+        let kept: HashSet<std::ffi::OsString> = children(&mut kept).iter().map(|e| e.file_name().to_os_string()).collect();
+        let mut all = self.walker(&self.root.join(dir));
+        all.git_ignore(false).git_exclude(false).git_global(false).ignore(false);
+        let mut entries: Vec<DirEntry> = children(&mut all)
+            .into_iter()
+            .map(|e| DirEntry {
+                name: e.file_name().to_string_lossy().into_owned(),
+                path: dir.join(e.file_name()),
+                // Symlinks/junctions to folders show as folders, like VS Code.
+                is_dir: e.file_type().is_some_and(|t| t.is_dir()) || (e.path_is_symlink() && e.path().is_dir()),
+                ignored: !kept.contains(e.file_name()),
+            })
+            .filter(|e| !(self.exclude_git_ignore && e.ignored))
+            .collect();
+        entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| compare_file_names(&a.name, &b.name)));
+        entries
+    }
+
+    /// Search for `query` in all text (UTF-8) files of the project. Stops after `limit` matches.
+    // ponytail: sequential on one thread and reads file contents from disk (not unsaved
+    // changes); use WalkParallel + open buffer contents if needed.
+    pub fn search(&self, query: &Query, limit: usize) -> Vec<FileMatches> {
+        let mut out = Vec::new();
+        let mut total = 0;
+        for path in self.files() {
+            let Ok(text) = std::fs::read_to_string(self.root.join(&path)) else { continue };
+            // Match the editor contents: no BOM, lines separated by `\n`.
+            let text = text.strip_prefix('\u{feff}').unwrap_or(&text).replace("\r\n", "\n");
+            let matches = search_text(query, &text, limit - total);
+            if !matches.is_empty() {
+                total += matches.len();
+                out.push(FileMatches { path, matches });
+                if total >= limit {
+                    break;
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Matches per line in `text` (lines separated by `\n`).
+pub fn search_text(query: &Query, text: &str, limit: usize) -> Vec<LineMatch> {
+    let mut out = Vec::new();
+    // The line search position moves forward along with the matches, so the total is O(n).
+    let (mut line, mut line_start) = (0, 0);
+    for m in query.find(text).take(limit) {
+        line += text[line_start..m.start].matches('\n').count();
+        line_start = text[..m.start].rfind('\n').map_or(0, |i| i + 1);
+        let line_end = text[m.start..].find('\n').map_or(text.len(), |i| m.start + i);
+        let line_text = &text[line_start..line_end];
+        let col = |byte: usize| line_text[..byte.min(line_text.len())].chars().count();
+        out.push(LineMatch {
+            line,
+            cols: col(m.start - line_start)..col(m.end - line_start),
+            text: line_text.to_string(),
+        });
+    }
+    out
+}
+
+/// Quick-open style fuzzy score: all letters of `query` must appear in order in `text`
+/// (case-insensitive). Higher is better; `None` if it doesn't match.
+/// Bonuses for consecutive letters, word starts, and matches entirely within the file name.
+// ponytail: greedy left-to-right, not a best-alignment search; good enough for file lists.
+pub fn fuzzy_score(query: &str, text: &str) -> Option<i64> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let name_start = text.rfind(['/', '\\']).map_or(0, |i| i + 1);
+    let in_name = score(query, &text[name_start..]);
+    match in_name {
+        Some(s) => Some(s + 1000 - text.len() as i64),
+        None => score(query, text).map(|s| s - text.len() as i64),
+    }
+}
+
+fn score(query: &str, text: &str) -> Option<i64> {
+    let mut total = 0;
+    let mut prev: Option<char> = None;
+    let mut last_match: Option<usize> = None;
+    let mut q = query.chars().flat_map(char::to_lowercase).peekable();
+    for (i, c) in text.chars().enumerate() {
+        let Some(&want) = q.peek() else { break };
+        if c.to_lowercase().eq(std::iter::once(want)) {
+            total += 1;
+            if last_match == Some(i.wrapping_sub(1)) {
+                total += 5;
+            }
+            let boundary = match prev {
+                None => true,
+                Some(p) => !p.is_alphanumeric() || (p.is_lowercase() && c.is_uppercase()),
+            };
+            if boundary {
+                total += 8;
+            }
+            last_match = Some(i);
+            q.next();
+        }
+        prev = Some(c);
+    }
+    q.peek().is_none().then_some(total)
+}
+
+/// Paths inside `.git` that signal a git status change (stage, commit, branch switch).
+fn is_git_state(path: &Path) -> bool {
+    let mut after = path.components().skip_while(|c| c.as_os_str() != ".git").skip(1).map(|c| c.as_os_str());
+    match after.next() {
+        Some(name) => name == "index" || name == "HEAD" || name == "refs",
+        None => false,
+    }
+}
+
+/// File name order like VS Code's `compareFileNamesDefault` (numeric `Intl.Collator`,
+/// root locale): case is folded first, digit runs are compared as numbers
+/// (`file2` < `file10`), punctuation before digits and digits before letters. Ties are broken
+/// lowercase first, then by code point.
+// ponytail: collation weights only for ASCII; other characters are sorted by code point after
+// Latin letters (no accents/languages). Upgrade: the `icu_collator` crate if non-Latin names matter.
+pub fn compare_file_names(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    // Order of ASCII punctuation/symbols in the CLDR root table.
+    const PUNCT: &str = "\t\n\r _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$";
+    fn weight(c: char) -> (u32, u32) {
+        match c {
+            _ if c.is_ascii_digit() => (1, c as u32),
+            _ if c.is_ascii_alphabetic() => (2, c.to_ascii_lowercase() as u32),
+            _ => match PUNCT.find(c) {
+                Some(i) => (0, i as u32),
+                None => (3, c.to_lowercase().next().unwrap_or(c) as u32),
+            },
+        }
+    }
+    let (mut x, mut y) = (a.chars().peekable(), b.chars().peekable());
+    let primary = loop {
+        match (x.peek().copied(), y.peek().copied()) {
+            (None, None) => break Ordering::Equal,
+            (None, Some(_)) => break Ordering::Less,
+            (Some(_), None) => break Ordering::Greater,
+            (Some(c), Some(d)) if c.is_ascii_digit() && d.is_ascii_digit() => {
+                let run = |it: &mut std::iter::Peekable<std::str::Chars>| {
+                    let mut digits = String::new();
+                    while let Some(c) = it.next_if(char::is_ascii_digit) {
+                        digits.push(c);
+                    }
+                    digits.trim_start_matches('0').to_string()
+                };
+                let (m, n) = (run(&mut x), run(&mut y));
+                let ord = m.len().cmp(&n.len()).then_with(|| m.cmp(&n));
+                if ord != Ordering::Equal {
+                    break ord;
+                }
+            }
+            (Some(c), Some(d)) => {
+                let ord = weight(c).cmp(&weight(d));
+                if ord != Ordering::Equal {
+                    break ord;
+                }
+                x.next();
+                y.next();
+            }
+        }
+    };
+    // Ties: lowercase before uppercase (ICU tertiary), then code point (VS Code: `one < other`).
+    let case = |s: &str| s.chars().map(|c| c.is_uppercase()).collect::<Vec<_>>();
+    primary.then_with(|| case(a).cmp(&case(b))).then_with(|| a.cmp(b))
+}
+
+/// Paths that appear because of `event`: files/folders created, or rename targets. Files overwritten
+/// via rename (atomic writes) also count as created; LSP servers reload both the same way.
+fn created_paths(event: &notify::Event) -> Vec<PathBuf> {
+    use notify::EventKind;
+    use notify::event::{ModifyKind, RenameMode};
+    match event.kind {
+        EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(RenameMode::To)) => event.paths.clone(),
+        EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => event.paths.get(1).cloned().into_iter().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Watch file changes under `root` (recursive). `on_change` is called from the watcher
+/// thread with the absolute paths that changed. `.git` contents are ignored, except the index, HEAD, and
+/// refs so git status stays fresh when git is run from the terminal.
+/// The second argument of `on_change`: the part of those paths that was newly created (including rename targets).
+/// Watching stops when the returned watcher is dropped.
+pub fn watch(root: &Path, on_change: impl Fn(Vec<PathBuf>, Vec<PathBuf>) + Send + 'static) -> notify::Result<Watcher> {
+    use notify::Watcher;
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        let Ok(event) = event else { return };
+        let keep = |p: &PathBuf| !p.components().any(|c| c.as_os_str() == ".git") || is_git_state(p);
+        let created: Vec<PathBuf> = created_paths(&event).into_iter().filter(keep).collect();
+        let paths: Vec<PathBuf> = event.paths.into_iter().filter(keep).collect();
+        if !paths.is_empty() {
+            on_change(paths, created);
+        }
+    })?;
+    watcher.watch(root, notify::RecursiveMode::Recursive)?;
+    Ok(watcher)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_project(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("project-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".gitignore"), "target/\n").unwrap();
+        std::fs::write(root.join(".git/HEAD"), "ref").unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {\r\n    halo();\r\n}\r\n").unwrap();
+        std::fs::write(root.join("target/out.rs"), "halo").unwrap();
+        std::fs::write(root.join("README.md"), "\u{feff}halo halo").unwrap();
+        root
+    }
+
+    #[test]
+    fn created_paths_from_event_kind() {
+        use notify::event::{CreateKind, DataChange, ModifyKind, RenameMode};
+        use notify::{Event, EventKind};
+        let (a, b) = (PathBuf::from("a.php"), PathBuf::from("b.php"));
+        let event = |kind| Event::new(kind).add_path(a.clone()).add_path(b.clone());
+        assert_eq!(created_paths(&event(EventKind::Create(CreateKind::File))), vec![a.clone(), b.clone()]);
+        assert_eq!(created_paths(&event(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))), vec![b.clone()]);
+        assert!(created_paths(&event(EventKind::Modify(ModifyKind::Data(DataChange::Content)))).is_empty());
+        assert!(created_paths(&event(EventKind::Modify(ModifyKind::Name(RenameMode::From)))).is_empty());
+    }
+
+    #[test]
+    fn file_names_sort_like_vscode() {
+        let mut names = vec!["file10.txt", "File2.txt", "file2.txt", "b.md", "_a", ".env", "A.md", "a-b", "a_b", "a.b", "1.txt"];
+        names.sort_by(|a, b| compare_file_names(a, b));
+        assert_eq!(names, ["_a", ".env", "1.txt", "a_b", "a-b", "a.b", "A.md", "b.md", "file2.txt", "File2.txt", "file10.txt"]);
+    }
+
+    #[test]
+    fn lists_files_and_dirs_respecting_gitignore() {
+        let root = temp_project("list");
+        let p = Project::open(&root);
+        let files = p.files();
+        let top = p.list_dir(Path::new(""));
+        let src = p.list_dir(Path::new("src"));
+        let hidden = Project { exclude_git_ignore: true, ..p.clone() }.list_dir(Path::new(""));
+        // Without a git repo, .gitignore dims nothing (like `git check-ignore`).
+        std::fs::remove_dir_all(root.join(".git")).unwrap();
+        let no_repo = p.list_dir(Path::new(""));
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert!(hidden.iter().all(|e| e.name != "target"), "explorer.excludeGitIgnore hides them");
+        assert!(no_repo.iter().all(|e| !e.ignored), "outside a git repo nothing is dimmed");
+
+        assert_eq!(files, vec![PathBuf::from(".gitignore"), "README.md".into(), PathBuf::from("src").join("main.rs")]);
+        let names: Vec<_> = top.iter().map(|e| (e.name.as_str(), e.is_dir, e.ignored)).collect();
+        assert_eq!(
+            names,
+            vec![("src", true, false), ("target", true, true), (".gitignore", false, false), ("README.md", false, false)],
+            "gitignored entries are still shown in the explorer, marked"
+        );
+        assert_eq!(src[0].path, PathBuf::from("src").join("main.rs"));
+    }
+
+    #[test]
+    fn exclude_globs_hide_files_and_folders() {
+        let root = temp_project("exclude");
+        let mut p = Project::open(&root);
+        p.exclude = vec!["**/*.md".into(), "src".into(), "[".into()];
+        let files = p.files();
+        let top = p.list_dir(Path::new(""));
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(files, vec![PathBuf::from(".gitignore")], "invalid patterns are ignored");
+        let names: Vec<_> = top.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["target", ".gitignore"]);
+    }
+
+    #[test]
+    fn searches_files_by_line() {
+        let root = temp_project("search");
+        let p = Project::open(&root);
+        let results = p.search(&Query::new("halo", false, false, false).unwrap(), 100);
+        let limited = p.search(&Query::new("halo", false, false, false).unwrap(), 1);
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(results.len(), 2, "target/ is ignored");
+        assert_eq!(results[0].path, PathBuf::from("README.md"));
+        assert_eq!(results[0].matches.len(), 2);
+        assert_eq!(results[0].matches[1].cols, 5..9);
+        let main = &results[1].matches[0];
+        assert_eq!((main.line, main.cols.clone(), main.text.as_str()), (1, 4..8, "    halo();"));
+        assert_eq!(limited.iter().map(|f| f.matches.len()).sum::<usize>(), 1);
+    }
+
+    #[test]
+    fn search_text_tracks_lines_and_char_columns() {
+        let q = Query::new("x", true, false, false).unwrap();
+        let m = search_text(&q, "é x\n\nax", 10);
+        assert_eq!(m.iter().map(|m| (m.line, m.cols.clone())).collect::<Vec<_>>(), vec![(0, 2..3), (2, 1..2)]);
+    }
+
+    #[test]
+    fn only_git_state_passes_the_watch_filter() {
+        assert!(is_git_state(Path::new("/p/.git/index")));
+        assert!(is_git_state(Path::new("/p/.git/refs/heads/main")));
+        assert!(!is_git_state(Path::new("/p/.git/index.lock")));
+        assert!(!is_git_state(Path::new("/p/.git/objects/ab/cd")));
+        assert!(!is_git_state(Path::new("/p/src/index")));
+    }
+
+    #[test]
+    fn fuzzy_prefers_file_name_and_boundaries() {
+        assert!(fuzzy_score("xyz", "src/main.rs").is_none());
+        let name = fuzzy_score("main", "src/main.rs").unwrap();
+        let path = fuzzy_score("main", "domain/x.rs").unwrap();
+        assert!(name > path, "a match in the file name wins");
+        let boundary = fuzzy_score("ev", "editor_view.rs").unwrap();
+        let inside = fuzzy_score("ev", "develop.rs").unwrap();
+        assert!(boundary > inside, "word starts get a bonus");
+        assert!(fuzzy_score("EV", "editor_view.rs").is_some(), "case-insensitive");
+    }
+}

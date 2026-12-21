@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs><linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#ecebe8"/></linearGradient></defs>
+  <rect width="64" height="64" rx="15" fill="url(#bg)"/>
+  <rect x=".5" y=".5" width="63" height="63" rx="14.5" fill="none" stroke="rgba(0,0,0,.09)"/>
+  <!-- curly braces = glass -->
+  <g fill="none" stroke="#2b1a10" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M24 16Q19 16 19 21V27Q19 32 15 32Q19 32 19 37V43Q19 48 24 48"/>
+    <path d="M40 16Q45 16 45 21V27Q45 32 49 32Q45 32 45 37V43Q45 48 40 48"/>
+  </g>
+  <!-- coffee -->
+  <defs><linearGradient id="coffee" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#b97f45"/><stop offset="1" stop-color="#5c3521"/></linearGradient></defs>
+  <rect x="26" y="19" width="12" height="16" rx="2.5" fill="url(#coffee)"/>
+  <!-- settled grounds = { ... } -->
+  <g fill="#f07514"><circle cx="27.4" cy="41.5" r="1.9"/><circle cx="32" cy="41.5" r="1.9"/><circle cx="36.6" cy="41.5" r="1.9"/></g>
+</svg>
