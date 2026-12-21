@@ -25,6 +25,10 @@ use super::sidebar::SidebarView;
 use crate::EditorView;
 use crate::icons::{Icon, icon};
 
+/// ponytail: the Extensions view shows "Coming soon" and has no header buttons until extensions
+/// ship; set to `true` to bring back the installed list, Install from Folder, and Reload.
+const EXTENSIONS_AVAILABLE: bool = false;
+
 /// Installed extensions along with their loaded contributions.
 pub struct Extensions {
     /// `<config>/extensions`; `None` if the config folder is unknown.
@@ -438,6 +442,9 @@ impl Workspace {
 
     /// Sidebar header buttons for the Extensions view.
     pub(super) fn extensions_actions(&self, cx: &Context<Self>) -> Vec<gpui::Stateful<gpui::Div>> {
+        if !EXTENSIONS_AVAILABLE {
+            return Vec::new();
+        }
         vec![
             self.icon_button("ext-install", Icon::FolderOpen, "Install from Folder…".into(), cx, |this, window, cx| {
                 this.install_extension_from_folder(window, cx)
@@ -609,6 +616,20 @@ impl Workspace {
 
     pub(super) fn render_extensions(&self, cx: &Context<Self>) -> AnyElement {
         let muted = self.color("descriptionForeground");
+        if !EXTENSIONS_AVAILABLE {
+            return div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_2()
+                .px_4()
+                .pt_8()
+                .text_color(muted)
+                .child(icon(Icon::Extensions, 32., muted))
+                .child(div().text_color(self.color("sideBar.foreground")).font_weight(FontWeight::MEDIUM).child("Coming soon"))
+                .child(div().text_center().child("Extensions aren't available yet."))
+                .into_any_element();
+        }
         let exts = &self.extensions;
         let installed = self.extensions_section(
             0,

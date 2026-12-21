@@ -748,8 +748,6 @@ pub(crate) const PALETTE: &[(&str, &str)] = &[
     ("claude-vscode.insertAtMention", "Claude Code: Insert @-Mention Reference"),
     ("claude-code.sendTerminalOutput", "Claude Code: Send Terminal Output"),
     ("workbench.action.toggleAuxiliaryBar", "View: Toggle Secondary Side Bar Visibility"),
-    ("workbench.extensions.action.installFromFolder", "Extensions: Install from Folder…"),
-    ("developer.reloadExtensions", "Developer: Reload Extensions"),
     ("undo", "Undo"),
     ("redo", "Redo"),
 ];
@@ -857,9 +855,6 @@ pub(crate) const MENUS: &[(&str, &[MenuItem])] = &[
             None,
             Some(("Fold All", "editor.foldAll")),
             Some(("Unfold All", "editor.unfoldAll")),
-            None,
-            Some(("Install Extension from Folder…", "workbench.extensions.action.installFromFolder")),
-            Some(("Reload Extensions", "developer.reloadExtensions")),
         ],
     ),
     (
