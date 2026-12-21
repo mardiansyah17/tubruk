@@ -1,8 +1,10 @@
 //! Updater: checks for the latest release on GitHub Releases, downloads its installer to a temp folder, then
 //! "Restart to Update" runs that installer and closes the app (the installer reopens it).
-//! Release builds check once at startup; debug builds only via the command.
+//! Release builds check at startup and every [`CHECK_INTERVAL`]; debug builds only via the command.
+//! A downloaded update shows a "Restart to Update" item in the status bar.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use gpui::{Context, Task, Window};
 
@@ -10,6 +12,8 @@ use super::Workspace;
 
 /// GitHub repo where `release.sh` uploads the installer.
 const REPO: &str = "mardiansyah17/tubruk";
+/// Time between automatic checks in release builds (GitHub allows 60 unauthenticated API requests per hour).
+const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// `(major, minor, patch)` from a version like `v1.2.3` or `1.2.3`.
 fn parse_version(s: &str) -> Option<(u64, u64, u64)> {
@@ -40,6 +44,19 @@ fn fetch_update(asset: &str) -> Result<Option<(String, PathBuf)>, String> {
 }
 
 impl Workspace {
+    /// Check now and then every [`CHECK_INTERVAL`] while the window is open (editors stay open for days).
+    pub(super) fn check_updates_periodically(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                if this.update(cx, |this, cx| this.check_for_updates(false, cx)).is_err() {
+                    break;
+                }
+                cx.background_executor().timer(CHECK_INTERVAL).await;
+            }
+        })
+        .detach();
+    }
+
     /// Check for and download an update in the background. `manual` (from the command) also reports "already
     /// up to date" results and errors as toasts; automatic checks only log errors to Output.
     pub(super) fn check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
@@ -51,7 +68,7 @@ impl Workspace {
         };
         if let Some((tag, _)) = &self.update {
             if manual {
-                self.show_message(format!("Tubruk {tag} is ready. Run 'Update: Restart to Update' to install it."), cx);
+                self.show_message(format!("Tubruk {tag} is ready. Click 'Restart to Update' in the status bar to install it."), cx);
             }
             return;
         }
@@ -59,7 +76,7 @@ impl Workspace {
             let result = cx.background_executor().spawn(async move { fetch_update(asset) }).await;
             this.update(cx, |this, cx| match result {
                 Ok(Some((tag, path))) => {
-                    this.show_message(format!("Tubruk {tag} has been downloaded. Run 'Update: Restart to Update' to install it."), cx);
+                    this.show_success(format!("Tubruk {tag} has been downloaded. Click 'Restart to Update' in the status bar to install it."), cx);
                     this.update = Some((tag, path));
                 }
                 Ok(None) if manual => this.show_message(format!("Tubruk {} is the latest version.", env!("CARGO_PKG_VERSION")), cx),

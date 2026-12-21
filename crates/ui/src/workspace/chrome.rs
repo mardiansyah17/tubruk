@@ -1579,6 +1579,21 @@ impl Workspace {
                     .child(warnings.to_string()),
             );
         }
+        // A downloaded update stays visible here until it is installed (the toast disappears by itself).
+        if let Some((tag, _)) = &self.update {
+            let fg = self.color(bar_fg);
+            let hover = self.color("statusBarItem.hoverBackground");
+            left = left.child(
+                item("sb-update")
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .active(|s| s.opacity(0.7))
+                    .child(icon(Icon::ArrowDown, 13., fg))
+                    .child("Restart to Update")
+                    .tooltip(self.tooltip(format!("Tubruk {tag} is ready to install").into()))
+                    .on_click(cx.listener(|this, _, window, cx| this.restart_to_update(window, cx))),
+            );
+        }
         let mut right: Vec<AnyElement> = Vec::new();
         if let Some(blame) = &self.git.blame_status {
             let hover = self.color("statusBarItem.hoverBackground");

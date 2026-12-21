@@ -873,7 +873,7 @@ impl Workspace {
         })
         .detach();
         if !cfg!(debug_assertions) {
-            this.check_for_updates(false, cx);
+            this.check_updates_periodically(cx);
         }
         this.configure_icons();
         this.start_pets(window, cx);

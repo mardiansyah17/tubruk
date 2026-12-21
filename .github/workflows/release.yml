@@ -1,0 +1,46 @@
+# Build the Windows installer and publish a GitHub Release when a version tag is pushed:
+#   1. bump `version` in Cargo.toml (workspace.package) and commit
+#   2. git tag v<version> && git push origin v<version>
+# The updater (crates/ui/src/workspace/update.rs) reads releases/latest of this repo.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write # gh release create
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # Paths inside the Zed checkout (GPUI) can exceed 260 characters.
+      - run: git config --system core.longpaths true
+
+      - uses: actions/checkout@v4
+
+      # The tag must match Cargo.toml, otherwise the installed exe reports the old version
+      # and the updater offers the same release forever.
+      - name: Check tag matches Cargo.toml version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          if [[ "v$version" != "$GITHUB_REF_NAME" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
+            exit 1
+          fi
+
+      - run: rustup update stable --no-self-update && rustup default stable
+
+      - run: choco install innosetup -y --no-progress
+
+      # ponytail: no build cache. Caches saved by tag runs can't be restored by later tags,
+      # so a cache only helps with an extra warm-up run on master; add Swatinem/rust-cache plus
+      # a master trigger if release builds get too slow.
+      - run: bash release.sh publish
+        env:
+          GH_TOKEN: ${{ github.token }}
