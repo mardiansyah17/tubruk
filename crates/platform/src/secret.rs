@@ -1,5 +1,6 @@
 //! Small secrets (account tokens) in the OS credential store: Windows Credential Manager
-//! (generic credential, target = the given name, visible in Control Panel).
+//! (generic credential, target = the given name, visible in Control Panel) or the macOS login Keychain
+//! (generic password, service = the given name, visible in Keychain Access).
 
 use std::io;
 
@@ -55,9 +56,40 @@ mod imp {
     }
 }
 
-// ponytail: no secret storage outside Windows yet; use Keychain (macOS) /
-// Secret Service (Linux) when porting.
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+mod imp {
+    use std::io;
+
+    use security_framework::base::Error;
+    use security_framework::passwords::{delete_generic_password, get_generic_password, set_generic_password};
+
+    const ACCOUNT: &str = "tubruk";
+    /// `errSecItemNotFound`.
+    const NOT_FOUND: i32 = -25300;
+
+    fn found<T>(result: Result<T, Error>) -> io::Result<Option<T>> {
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(e) if e.code() == NOT_FOUND => Ok(None),
+            Err(e) => Err(io::Error::other(e)),
+        }
+    }
+
+    pub fn get(target: &str) -> io::Result<Option<String>> {
+        found(get_generic_password(target, ACCOUNT))?.map(|b| String::from_utf8(b).map_err(io::Error::other)).transpose()
+    }
+
+    pub fn set(target: &str, value: &str) -> io::Result<()> {
+        set_generic_password(target, ACCOUNT, value.as_bytes()).map_err(io::Error::other)
+    }
+
+    pub fn delete(target: &str) -> io::Result<()> {
+        found(delete_generic_password(target, ACCOUNT)).map(drop)
+    }
+}
+
+// ponytail: no secret storage on Linux yet; use Secret Service when porting.
+#[cfg(not(any(windows, target_os = "macos")))]
 mod imp {
     use std::io;
 
@@ -95,7 +127,7 @@ pub fn delete(target: &str) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    /// Writes to the real Credential Manager: `cargo test -p platform --features secret -- --ignored secret`.
+    /// Writes to the real Credential Manager/Keychain: `cargo test -p platform --features secret -- --ignored secret`.
     #[test]
     #[ignore]
     fn secret_round_trip() {

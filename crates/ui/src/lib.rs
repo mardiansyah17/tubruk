@@ -18,7 +18,7 @@ mod scrollbar;
 mod terminal_view;
 mod workspace;
 
-pub use app_menu::install as install_app_menu;
+pub use app_menu::{SystemRequests, install as install_app_menu};
 pub use editor_view::EditorView;
 pub use icons::Assets;
 use editor_view::*;
@@ -162,6 +162,8 @@ const COMMANDS: &[(&str, ActionFn, Option<&str>)] = &[
     ("deleteRight", || Box::new(Delete), Some("Editor")),
     ("deleteWordLeft", || Box::new(DeleteWordLeft), Some("Editor")),
     ("deleteWordRight", || Box::new(DeleteWordRight), Some("Editor")),
+    ("deleteAllLeft", || Box::new(DeleteAllLeft), Some("Editor")),
+    ("deleteAllRight", || Box::new(DeleteAllRight), Some("Editor")),
     ("type.newline", || Box::new(Newline), Some("Editor")),
     ("type.lineBreak", || Box::new(LineBreak), Some("Editor")),
     ("tab", || Box::new(Tab), Some("Editor")),
@@ -974,6 +976,27 @@ const MAC_KEYS: &[(&str, &[&str])] = &[
     ("editor.action.triggerSuggest", &["ctrl+space"]),
 ];
 
+/// macOS keys on top of [`DEFAULT_KEYS`] and [`CONTEXT_KEYS`]: the system-wide text editing keys (Ctrl+A/E/K/...)
+/// and Finder-style explorer keys, like VS Code on macOS. Later entries win, so these override the shared ones.
+const MAC_EXTRA_KEYS: &[(&str, &str, Option<&str>)] = &[
+    ("cmd+backspace", "deleteAllLeft", None),
+    ("cmd+delete", "deleteAllRight", None),
+    ("ctrl+k", "deleteAllRight", None),
+    ("ctrl+a", "cursorHome", None),
+    ("ctrl+e", "cursorEnd", None),
+    ("ctrl+shift+a", "cursorHomeSelect", None),
+    ("ctrl+shift+e", "cursorEndSelect", None),
+    ("ctrl+b", "cursorLeft", None),
+    ("ctrl+f", "cursorRight", None),
+    ("ctrl+p", "cursorUp", None),
+    ("ctrl+n", "cursorDown", None),
+    ("ctrl+h", "deleteLeft", None),
+    ("ctrl+d", "deleteRight", None),
+    ("enter", "editor.action.rename", Some("Explorer")),
+    ("cmd+down", "type.newline", Some("Explorer")),
+    ("cmd+backspace", "deleteRight", Some("Explorer")),
+];
+
 /// Primary modifier prefix in UI text: `Ctrl+` (Windows/Linux) or `⌘` (macOS), e.g. "⌘Enter".
 pub(crate) fn secondary_prefix() -> &'static str {
     if platform::MACOS { "⌘" } else { "Ctrl+" }
@@ -988,20 +1011,26 @@ fn keybindings_for(mac: bool) -> Vec<Keybinding> {
     let plain = DEFAULT_KEYS.iter().map(|(key, command)| (*key, *command, None));
     let contextual = CONTEXT_KEYS.iter().map(|(key, command, when)| (*key, *command, Some(*when)));
     let mut out = Vec::new();
-    let mut overridden: Vec<&str> = Vec::new();
+    let mut overridden: Vec<(&str, Option<&str>)> = Vec::new();
     for (key, command, when) in plain.chain(contextual) {
         let binding = |key: String| Keybinding { key, command: command.to_string(), when: when.map(str::to_string) };
         if !mac {
             out.push(binding(key.to_string()));
+        } else if when.is_some() && !key.contains("ctrl") {
+            // Context keys without Ctrl (Shift+Enter in the find bar) are the same on macOS.
+            out.push(binding(key.to_string()));
         } else if let Some((_, keys)) = MAC_KEYS.iter().find(|(c, _)| *c == command) {
             // Commands with several Windows keys: their macOS keys are added only once.
-            if !overridden.contains(&command) {
-                overridden.push(command);
+            if !overridden.contains(&(command, when)) {
+                overridden.push((command, when));
                 out.extend(keys.iter().map(|k| binding(k.to_string())));
             }
         } else {
             out.push(binding(ctrl_to_cmd(key)));
         }
+    }
+    if mac {
+        out.extend(MAC_EXTRA_KEYS.iter().map(|(key, command, when)| Keybinding { key: key.to_string(), command: command.to_string(), when: when.map(str::to_string) }));
     }
     out
 }
@@ -1060,6 +1089,10 @@ mod tests {
         for (command, _) in MAC_KEYS {
             assert!(DEFAULT_KEYS.iter().any(|(_, c)| c == command), "MAC_KEYS: {command} is not in DEFAULT_KEYS");
         }
+        for (key, command, context) in MAC_EXTRA_KEYS {
+            assert!(command_action(command).is_some(), "{key} → {command} is not in COMMANDS");
+            assert!(context.is_none_or(|c| KNOWN_CONTEXTS.contains(&c)));
+        }
     }
 
     #[test]
@@ -1074,6 +1107,12 @@ mod tests {
         assert_eq!(keys(true, "cursorWordLeft", None), ["alt+left"]);
         assert!(keys(true, "scrollLineUp", None).is_empty());
         assert_eq!(keys(true, "editor.action.clipboardCopyAction", Some("MarkdownPreview")), ["cmd+c"], "context is kept");
-        assert!(keybindings_for(true).iter().all(|b| !b.key.contains("ctrl+") || MAC_KEYS.iter().any(|(c, k)| *c == b.command && k.contains(&b.key.as_str()))));
+        assert!(keybindings_for(true).iter().all(|b| !b.key.contains("ctrl+") || MAC_KEYS.iter().any(|(c, k)| *c == b.command && k.contains(&b.key.as_str()))
+            || MAC_EXTRA_KEYS.iter().any(|(k, c, _)| *c == b.command && *k == b.key)));
+        assert_eq!(keys(true, "editor.action.previousMatchFindAction", Some("FindBar")), ["shift+enter"], "context keys survive MAC_KEYS");
+        assert_eq!(keys(true, "redo", Some("Explorer")), ["cmd+shift+z"]);
+        // Windows/Linux get exactly the two shared tables, nothing from the macOS ones.
+        let shared = DEFAULT_KEYS.iter().map(|(k, c)| (*k, *c)).chain(CONTEXT_KEYS.iter().map(|(k, c, _)| (*k, *c)));
+        assert!(keybindings_for(false).iter().map(|b| (b.key.as_str(), b.command.as_str())).eq(shared));
     }
 }

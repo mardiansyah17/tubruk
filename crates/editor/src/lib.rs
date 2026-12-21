@@ -658,6 +658,25 @@ impl Editor {
         });
     }
 
+    /// Cmd+Backspace: delete to the start of the line; at the start, the line break before it.
+    pub fn delete_all_left(&mut self) {
+        self.edit(EditKind::Other, |buf, s| {
+            let start = buf.line_start(buf.offset_to_point(s.head).0);
+            let from = if s.head == start { start.saturating_sub(1) } else { start };
+            if s.is_empty() { (from..s.head, String::new()) } else { (s.range(), String::new()) }
+        });
+    }
+
+    /// Ctrl+K on macOS: delete to the end of the line; at the end, the line break after it.
+    pub fn delete_all_right(&mut self) {
+        self.edit(EditKind::Other, |buf, s| {
+            let line = buf.offset_to_point(s.head).0;
+            let end = buf.line_start(line) + buf.line_len(line);
+            let to = if s.head == end { (end + 1).min(buf.len_chars()) } else { end };
+            if s.is_empty() { (s.head..to, String::new()) } else { (s.range(), String::new()) }
+        });
+    }
+
     /// Text of all non-empty selections, joined per line (for copy).
     pub fn selected_text(&self) -> String {
         let doc = self.doc.borrow();
@@ -2568,6 +2587,27 @@ z");
         e.set_cursor(0);
         e.indent_lines("  ");
         assert_eq!((e.text().as_str(), ranges(&e)), ("  ab", vec![2..2]), "cursor shifts along");
+    }
+
+    #[test]
+    fn delete_all_left_and_right_stop_at_line_edges() {
+        let mut e = Editor::from_text("foo bar\nbaz");
+        e.set_cursor(3);
+        e.delete_all_right();
+        assert_eq!((e.text().as_str(), ranges(&e)), ("foo\nbaz", vec![3..3]));
+        e.delete_all_right();
+        assert_eq!(e.text(), "foobaz", "at the end of the line: joins the next one");
+        e.delete_all_left();
+        assert_eq!((e.text().as_str(), ranges(&e)), ("baz", vec![0..0]));
+        e.delete_all_left();
+        assert_eq!(e.text(), "baz", "start of the document: nothing to delete");
+        e.set_cursor(3);
+        e.delete_all_right();
+        assert_eq!(e.text(), "baz", "end of the document: nothing to delete");
+        let mut e = Editor::from_text("a\nb");
+        e.set_cursor(2);
+        e.delete_all_left();
+        assert_eq!(e.text(), "ab", "at the start of the line: joins the previous one");
     }
 
     #[test]

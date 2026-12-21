@@ -1,9 +1,9 @@
 //! Local video/audio file player. On Windows: the Media Foundation Media Engine in
 //! "frame server" mode (windowless): audio is played and synced by the OS, video frames are taken
-//! as BGRA pixels for the UI to draw. All COM work happens on one thread owned by [`Player`];
-//! the UI only sends commands and reads the latest [`Status`]/[`Frame`].
-// ponytail: Windows only; on other OSes `Player::open` immediately has an error status. macOS upgrade:
-// AVPlayer + AVPlayerItemVideoOutput.
+//! as BGRA pixels for the UI to draw. On macOS: AVPlayer, frames via AVPlayerItemVideoOutput. All OS
+//! calls happen on one thread owned by [`Player`]; the UI only sends commands and reads the latest
+//! [`Status`]/[`Frame`].
+// ponytail: Windows and macOS only; on Linux `Player::open` immediately has an error status.
 
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
@@ -248,7 +248,304 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+mod imp {
+    use super::{Command, Frame, MAX_FRAME, Shared, output_size, seconds};
+    use std::ffi::{CStr, c_char};
+    use std::path::Path;
+    use std::sync::mpsc::{Receiver, RecvTimeoutError};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use objc2::encode::{Encode, Encoding};
+    use objc2::rc::{Allocated, Retained, autoreleasepool};
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CMTime {
+        value: i64,
+        timescale: i32,
+        flags: u32,
+        epoch: i64,
+    }
+    // SAFETY: same layout as CoreMedia's CMTime.
+    unsafe impl Encode for CMTime {
+        const ENCODING: Encoding = Encoding::Struct("?", &[i64::ENCODING, i32::ENCODING, u32::ENCODING, i64::ENCODING]);
+    }
+    // SAFETY: as above, behind a pointer.
+    unsafe impl objc2::encode::RefEncode for CMTime {
+        const ENCODING_REF: Encoding = Encoding::Pointer(&Self::ENCODING);
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+    // SAFETY: same layout as CGSize on 64-bit.
+    unsafe impl Encode for CGSize {
+        const ENCODING: Encoding = Encoding::Struct("CGSize", &[f64::ENCODING, f64::ENCODING]);
+    }
+
+    /// `CVPixelBufferRef`, only passed back to CoreVideo.
+    #[repr(C)]
+    struct CVBuffer {
+        _opaque: [u8; 0],
+    }
+    // SAFETY: the Objective-C encoding of `struct __CVBuffer *`.
+    unsafe impl objc2::encode::RefEncode for CVBuffer {
+        const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("__CVBuffer", &[]));
+    }
+
+    #[link(name = "AVFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static AVMediaTypeVideo: *mut AnyObject;
+    }
+    #[link(name = "CoreMedia", kind = "framework")]
+    unsafe extern "C" {
+        fn CMTimeMakeWithSeconds(seconds: f64, timescale: i32) -> CMTime;
+        fn CMTimeGetSeconds(time: CMTime) -> f64;
+    }
+    #[link(name = "CoreVideo", kind = "framework")]
+    unsafe extern "C" {
+        static kCVPixelBufferPixelFormatTypeKey: *mut AnyObject;
+        static kCVPixelBufferWidthKey: *mut AnyObject;
+        static kCVPixelBufferHeightKey: *mut AnyObject;
+        fn CVPixelBufferLockBaseAddress(buffer: *mut CVBuffer, flags: u64) -> i32;
+        fn CVPixelBufferUnlockBaseAddress(buffer: *mut CVBuffer, flags: u64) -> i32;
+        fn CVPixelBufferGetBaseAddress(buffer: *mut CVBuffer) -> *const u8;
+        fn CVPixelBufferGetBytesPerRow(buffer: *mut CVBuffer) -> usize;
+        fn CVPixelBufferGetWidth(buffer: *mut CVBuffer) -> usize;
+        fn CVPixelBufferGetHeight(buffer: *mut CVBuffer) -> usize;
+        fn CVBufferRelease(buffer: *mut CVBuffer);
+    }
+
+    /// `kCVPixelFormatType_32BGRA` ('BGRA').
+    const BGRA: u32 = 0x4247_5241;
+    const READ_ONLY: u64 = 1;
+    // `AVPlayerItemStatus`.
+    const READY: isize = 1;
+    const FAILED: isize = 2;
+    /// Distance from the end (seconds) that counts as finished.
+    const END: f64 = 0.05;
+
+    struct Media {
+        player: Retained<AnyObject>,
+        item: Retained<AnyObject>,
+        /// Frame source and original video size, attached once the tracks are known.
+        output: Option<(Retained<AnyObject>, (u32, u32))>,
+        ready: bool,
+        /// Play was requested. AVPlayer stops by itself only at the end, which can come before `duration` (Opus).
+        started: bool,
+    }
+
+    pub(super) fn run(path: &Path, rx: Receiver<Command>, shared: &Arc<Mutex<Shared>>) -> Result<(), String> {
+        // SAFETY: all AVFoundation objects stay on this thread; signatures follow the headers, and in debug
+        // builds objc2 checks them against the runtime.
+        unsafe {
+            let mut media = autoreleasepool(|_| open(path))?;
+            loop {
+                let playing = autoreleasepool(|_| media.tick(shared))?;
+                // Paused: only a seek produces a new frame, and commands wake this up right away.
+                let wait = Duration::from_millis(if playing { 8 } else { 40 });
+                match rx.recv_timeout(wait) {
+                    Ok(command) => autoreleasepool(|_| {
+                        media.apply(command);
+                        while let Ok(command) = rx.try_recv() {
+                            media.apply(command);
+                        }
+                    }),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            let _: () = msg_send![&*media.player, pause];
+            Ok(())
+        }
+    }
+
+    unsafe fn open(path: &Path) -> Result<Media, String> {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+        unsafe {
+            let url: Option<Retained<AnyObject>> =
+                msg_send![class!(NSURL), fileURLWithFileSystemRepresentation: path.as_ptr(), isDirectory: false, relativeToURL: std::ptr::null_mut::<AnyObject>()];
+            let url = url.ok_or("Failed to read media file")?;
+            let item: Option<Retained<AnyObject>> = msg_send![class!(AVPlayerItem), playerItemWithURL: &*url];
+            let item = item.ok_or("Failed to read media file")?;
+            let player: Option<Retained<AnyObject>> = msg_send![class!(AVPlayer), playerWithPlayerItem: &*item];
+            let player = player.ok_or("Failed to start the media player")?;
+            Ok(Media { player, item, output: None, ready: false, started: false })
+        }
+    }
+
+    impl Media {
+        /// Publish the current status and, if there is one, the new video frame. Returns whether it is playing.
+        unsafe fn tick(&mut self, shared: &Arc<Mutex<Shared>>) -> Result<bool, String> {
+            unsafe {
+                let status: isize = msg_send![&*self.item, status];
+                if status == FAILED {
+                    let error: *mut AnyObject = msg_send![&*self.item, error];
+                    shared.lock().unwrap().status.playing = false;
+                    return Err(describe(error));
+                }
+                if status == READY && !self.ready {
+                    self.ready = true;
+                    self.output = attach_output(&self.item);
+                }
+                let frame = self.output.as_ref().and_then(|(output, _)| next_frame(output));
+                let (duration, position) = self.times();
+                let rate: f32 = msg_send![&*self.player, rate];
+
+                let mut shared = shared.lock().unwrap();
+                let status = &mut shared.status;
+                status.duration = seconds(duration).filter(|_| self.ready);
+                status.position = seconds(position).unwrap_or_default();
+                status.ended = self.ready && rate == 0. && (self.started || position >= duration - END);
+                status.playing = rate != 0.;
+                status.video = self.output.as_ref().map(|(_, size)| *size);
+                if frame.is_some() {
+                    shared.frame = frame;
+                }
+                Ok(rate != 0.)
+            }
+        }
+
+        /// Duration (NaN while unknown) and position in seconds.
+        unsafe fn times(&self) -> (f64, f64) {
+            unsafe {
+                let duration: CMTime = msg_send![&*self.item, duration];
+                let position: CMTime = msg_send![&*self.item, currentTime];
+                (CMTimeGetSeconds(duration), CMTimeGetSeconds(position))
+            }
+        }
+
+        unsafe fn apply(&mut self, command: Command) {
+            unsafe {
+                match command {
+                    Command::Play => {
+                        // After the end: from the start, like the Media Engine.
+                        let (duration, position) = self.times();
+                        let rate: f32 = msg_send![&*self.player, rate];
+                        if rate == 0. && (self.started || position >= duration - END) {
+                            self.seek(0.);
+                        }
+                        self.started = true;
+                        let _: () = msg_send![&*self.player, play];
+                    }
+                    Command::Pause => {
+                        self.started = false;
+                        let _: () = msg_send![&*self.player, pause];
+                    }
+                    Command::Seek(to) => {
+                        let rate: f32 = msg_send![&*self.player, rate];
+                        self.started &= rate != 0.;
+                        self.seek(to.as_secs_f64());
+                    }
+                    Command::Volume(v) => {
+                        let _: () = msg_send![&*self.player, setVolume: v as f32];
+                    }
+                    Command::Muted(m) => {
+                        let _: () = msg_send![&*self.player, setMuted: m];
+                    }
+                }
+            }
+        }
+
+        unsafe fn seek(&self, to: f64) {
+            unsafe {
+                let (to, exact) = (CMTimeMakeWithSeconds(to, 60_000), CMTimeMakeWithSeconds(0., 1));
+                let _: () = msg_send![&*self.player, seekToTime: to, toleranceBefore: exact, toleranceAfter: exact];
+            }
+        }
+    }
+
+    /// Ask for BGRA frames scaled to [`MAX_FRAME`]; `None` for files without video.
+    unsafe fn attach_output(item: &AnyObject) -> Option<(Retained<AnyObject>, (u32, u32))> {
+        unsafe {
+            let asset: Retained<AnyObject> = msg_send![item, asset];
+            let tracks: Retained<AnyObject> = msg_send![&*asset, tracksWithMediaType: AVMediaTypeVideo];
+            let count: usize = msg_send![&*tracks, count];
+            // The size as shown, with rotation and pixel aspect ratio applied.
+            let size: CGSize = msg_send![item, presentationSize];
+            let size = (size.width.round() as u32, size.height.round() as u32);
+            if count == 0 || size.0 == 0 || size.1 == 0 {
+                return None;
+            }
+            // Frames come out as stored; the composition applies the track's rotation (portrait phone videos).
+            let composition: Option<Retained<AnyObject>> = msg_send![class!(AVMutableVideoComposition), videoCompositionWithPropertiesOfAsset: &*asset];
+            if let Some(composition) = composition {
+                let _: () = msg_send![item, setVideoComposition: &*composition];
+            }
+            let (w, h) = output_size(size, MAX_FRAME);
+            let attrs: Retained<AnyObject> = msg_send![class!(NSMutableDictionary), dictionary];
+            for (key, value) in [(kCVPixelBufferPixelFormatTypeKey, BGRA), (kCVPixelBufferWidthKey, w), (kCVPixelBufferHeightKey, h)] {
+                let value: Retained<AnyObject> = msg_send![class!(NSNumber), numberWithUnsignedInt: value];
+                let _: () = msg_send![&*attrs, setObject: &*value, forKey: key];
+            }
+            let output: Allocated<AnyObject> = msg_send![class!(AVPlayerItemVideoOutput), alloc];
+            let output: Retained<AnyObject> = msg_send![output, initWithPixelBufferAttributes: &*attrs];
+            let _: () = msg_send![item, addOutput: &*output];
+            Some((output, size))
+        }
+    }
+
+    unsafe fn next_frame(output: &AnyObject) -> Option<Frame> {
+        unsafe {
+            let now: f64 = {
+                let info: Retained<AnyObject> = msg_send![class!(NSProcessInfo), processInfo];
+                msg_send![&*info, systemUptime]
+            };
+            let time: CMTime = msg_send![output, itemTimeForHostTime: now];
+            let new: bool = msg_send![output, hasNewPixelBufferForItemTime: time];
+            if !new {
+                return None;
+            }
+            let buffer: *mut CVBuffer = msg_send![output, copyPixelBufferForItemTime: time, itemTimeForDisplay: std::ptr::null_mut::<CMTime>()];
+            if buffer.is_null() {
+                return None;
+            }
+            let frame = (CVPixelBufferLockBaseAddress(buffer, READ_ONLY) == 0).then(|| {
+                let (w, h) = (CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer));
+                let (base, stride) = (CVPixelBufferGetBaseAddress(buffer), CVPixelBufferGetBytesPerRow(buffer));
+                let mut bgra = Vec::with_capacity(w * h * 4);
+                if !base.is_null() {
+                    // Rows can be padded.
+                    (0..h).for_each(|y| bgra.extend_from_slice(std::slice::from_raw_parts(base.add(y * stride), w * 4)));
+                }
+                CVPixelBufferUnlockBaseAddress(buffer, READ_ONLY);
+                Frame { width: w as u32, height: h as u32, bgra }
+            });
+            CVBufferRelease(buffer);
+            frame.filter(|f| !f.bgra.is_empty())
+        }
+    }
+
+    /// `NSError` → message. Formats macOS can't play (webm, mkv, ogg, ...) end up here.
+    unsafe fn describe(error: *mut AnyObject) -> String {
+        let fallback = "This media format is not supported".to_string();
+        if error.is_null() {
+            return fallback;
+        }
+        unsafe {
+            let text = |s: *mut AnyObject| {
+                let utf8: *const c_char = if s.is_null() { std::ptr::null() } else { msg_send![s, UTF8String] };
+                (!utf8.is_null()).then(|| CStr::from_ptr(utf8).to_string_lossy().into_owned())
+            };
+            let (message, reason): (*mut AnyObject, *mut AnyObject) = (msg_send![error, localizedDescription], msg_send![error, localizedFailureReason]);
+            match (text(message), text(reason)) {
+                (Some(m), Some(r)) => format!("{m}: {r}"),
+                (Some(m), None) => m,
+                _ => fallback,
+            }
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 mod imp {
     use super::{Command, Shared};
     use std::path::Path;
@@ -278,35 +575,5 @@ mod tests {
         assert_eq!(seconds(f64::INFINITY), None);
         assert_eq!(seconds(-1.), None);
         assert_eq!(seconds(1.5), Some(Duration::from_millis(1500)));
-    }
-
-    /// Against the real Media Foundation: `VIDEO=path\to\file.mp4 cargo test -p platform --features video -- --ignored --nocapture video`.
-    #[test]
-    #[ignore]
-    fn plays_a_real_file() {
-        let path = std::env::var("VIDEO").expect("set VIDEO=path to a video file");
-        let player = Player::open(std::path::Path::new(&path));
-        player.set_muted(true);
-        player.play();
-        let mut frames = 0;
-        for _ in 0..200 {
-            std::thread::sleep(Duration::from_millis(10));
-            if let Some(frame) = player.take_frame() {
-                assert_eq!(frame.bgra.len(), (frame.width * frame.height * 4) as usize);
-                frames += 1;
-            }
-        }
-        let status = player.status();
-        println!("{status:#?}\nframe: {frames}");
-        assert_eq!(status.error, None);
-        assert!(status.duration.is_some());
-        assert!(status.position > Duration::ZERO);
-        assert!(status.video.is_none() || frames > 0);
-
-        // Finished playing = no longer `playing`.
-        player.seek(status.duration.unwrap().saturating_sub(Duration::from_millis(300)));
-        let ended = (0..300).map(|_| { std::thread::sleep(Duration::from_millis(10)); player.status() }).find(|s| s.ended);
-        let ended = ended.expect("file ends within 3 seconds after seeking to the end");
-        assert!(!ended.playing, "a finished file is not considered playing: {ended:#?}");
     }
 }

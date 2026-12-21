@@ -1,9 +1,11 @@
 //! Updater: checks for the latest release on GitHub Releases, downloads its installer to a temp folder, then
-//! "Restart to Update" runs that installer and closes the app (the installer reopens it).
+//! "Restart to Update" runs that installer and closes the app (the installer reopens it). On macOS the
+//! "installer" is the new app bundle, already copied next to the running one (`platform::update`).
 //! Release builds check at startup and every [`CHECK_INTERVAL`]; debug builds only via the command.
 //! A downloaded update shows a "Restart to Update" item in the status bar.
 
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use gpui::{Context, Task, Window};
@@ -22,25 +24,36 @@ fn parse_version(s: &str) -> Option<(u64, u64, u64)> {
     parts.next().is_none().then_some(version)
 }
 
-/// Tag from GitHub's `releases/latest` JSON, if its version is newer than `current`.
-fn newer_release(json: &str, current: &str) -> Option<String> {
+/// Tag from GitHub's `releases/latest` JSON, if its version is newer than `current` and it contains `asset`
+/// (each OS's file is uploaded separately, so a release can lack this one, for now or for good).
+fn newer_release(json: &str, current: &str, asset: &str) -> Option<String> {
     let release: serde_json::Value = serde_json::from_str(json).ok()?;
     let tag = release["tag_name"].as_str()?;
-    (parse_version(tag)? > parse_version(current)?).then(|| tag.to_string())
+    let uploaded = release["assets"].as_array()?.iter().any(|a| a["name"] == asset && a["state"] == "uploaded");
+    (uploaded && parse_version(tag)? > parse_version(current)?).then(|| tag.to_string())
 }
 
-/// A newer release (tag + already downloaded installer), or `None` if already up to date.
+/// A newer release (tag + installer ready to run), or `None` if already up to date.
 /// The installer is written atomically, so a file present in temp is always complete and is reused.
 fn fetch_update(asset: &str) -> Result<Option<(String, PathBuf)>, String> {
+    // Every window checks on its own; one at a time, so they don't write the same files.
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let json = platform::http_get(&format!("https://api.github.com/repos/{REPO}/releases/latest")).map_err(|e| e.to_string())?;
-    let Some(tag) = newer_release(&String::from_utf8_lossy(&json), env!("CARGO_PKG_VERSION")) else { return Ok(None) };
+    let Some(tag) = newer_release(&String::from_utf8_lossy(&json), env!("CARGO_PKG_VERSION"), asset) else { return Ok(None) };
+    platform::update::check_installable().map_err(|e| e.to_string())?;
     let dir = std::env::temp_dir().join("tubruk-update");
     let path = dir.join(format!("{tag}-{asset}"));
     if !path.is_file() {
         let bytes = platform::http_get(&format!("https://github.com/{REPO}/releases/download/{tag}/{asset}")).map_err(|e| e.to_string())?;
         std::fs::create_dir_all(&dir).and_then(|_| platform::write_atomic(&path, &bytes)).map_err(|e| e.to_string())?;
     }
-    Ok(Some((tag, path)))
+    let installer = platform::update::prepare_installer(&path, tag.trim_start_matches('v')).map_err(|e| {
+        // Possibly a damaged file: download it again next time.
+        let _ = std::fs::remove_file(&path);
+        e.to_string()
+    })?;
+    Ok(Some((tag, installer)))
 }
 
 impl Workspace {
@@ -60,9 +73,9 @@ impl Workspace {
     /// Check for and download an update in the background. `manual` (from the command) also reports "already
     /// up to date" results and errors as toasts; automatic checks only log errors to Output.
     pub(super) fn check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
-        let Some(asset) = platform::installer_asset() else {
+        let Some(asset) = platform::update::installer_asset() else {
             if manual {
-                self.show_message("Updates are not available on this platform.".into(), cx);
+                self.show_message("Updates are not available for this build.".into(), cx);
             }
             return;
         };
@@ -90,18 +103,32 @@ impl Workspace {
     }
 
     /// Ask to save modified documents (like closing the window), run the installer, then
-    /// close the window so the installer can overwrite the exe.
+    /// close the window so the installer can overwrite the exe. On macOS the app outlives its windows, so
+    /// there it quits as a whole, after asking in every window.
     pub(super) fn restart_to_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((_, installer)) = self.update.clone() else {
             return self.show_message("No update has been downloaded. Run 'Update: Check for Updates…' first.".into(), cx);
         };
+        if platform::MACOS {
+            let this = cx.weak_entity();
+            return crate::app_menu::quit_after(
+                move |cx| match platform::update::run_installer(&installer) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        this.update(cx, |this, cx| this.show_message(format!("Failed to install the update: {e}"), cx)).ok();
+                        false
+                    }
+                },
+                cx,
+            );
+        }
         let dirty = self.dirty_documents(cx);
         let confirm = if dirty.is_empty() { Task::ready(true) } else { self.confirm_save(dirty, window, cx) };
         cx.spawn_in(window, async move |this, cx| {
             if !confirm.await {
                 return;
             }
-            this.update_in(cx, |this, window, cx| match platform::run_installer(&installer) {
+            this.update_in(cx, |this, window, cx| match platform::update::run_installer(&installer) {
                 Ok(()) => window.remove_window(),
                 Err(e) => this.show_message(format!("Failed to start the installer: {e}"), cx),
             })
@@ -117,13 +144,18 @@ mod tests {
 
     #[test]
     fn only_newer_tags_are_updates() {
-        let release = |tag: &str| format!(r#"{{"tag_name": "{tag}", "assets": []}}"#);
+        let release = |tag: &str| {
+            format!(r#"{{"tag_name": "{tag}", "assets": [{{"name": "a.exe", "state": "uploaded"}}, {{"name": "b.dmg", "state": "starter"}}]}}"#)
+        };
+        let newer_release = |json: &str, current: &str| super::newer_release(json, current, "a.exe");
         assert_eq!(newer_release(&release("v0.2.0"), "0.1.9"), Some("v0.2.0".into()));
         assert_eq!(newer_release(&release("v0.10.0"), "0.9.0"), Some("v0.10.0".into()));
         assert_eq!(newer_release(&release("v0.1.0"), "0.1.0"), None);
         assert_eq!(newer_release(&release("v0.1.0"), "0.2.0"), None);
         assert_eq!(newer_release(&release("nightly"), "0.1.0"), None);
         assert_eq!(newer_release(r#"{"message": "Not Found"}"#, "0.1.0"), None);
+        assert_eq!(super::newer_release(&release("v0.2.0"), "0.1.0", "b.dmg"), None, "still uploading");
+        assert_eq!(super::newer_release(&release("v0.2.0"), "0.1.0", "c.dmg"), None, "no file for this OS");
         assert_eq!(parse_version("1.2.3.4"), None);
     }
 }

@@ -104,6 +104,8 @@ actions!(
         Delete,
         DeleteWordLeft,
         DeleteWordRight,
+        DeleteAllLeft,
+        DeleteAllRight,
         Newline,
         /// Shift+Enter: new line, also in multi-line inputs (Enter there submits).
         LineBreak,
@@ -3885,6 +3887,8 @@ impl Render for EditorView {
             Delete => |e| e.delete(),
             DeleteWordLeft => |e| e.delete_word_left(),
             DeleteWordRight => |e| e.delete_word_right(),
+            DeleteAllLeft => |e| e.delete_all_left(),
+            DeleteAllRight => |e| e.delete_all_right(),
         )
         .on_action(cx.listener(|this, _: &Undo, _, cx| this.run_flashing(cx, |e| e.undo())))
         .on_action(cx.listener(|this, _: &Redo, _, cx| this.run_flashing(cx, |e| e.redo())))

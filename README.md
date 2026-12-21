@@ -35,6 +35,10 @@ It installs per user (no administrator rights) and updates itself from new relea
 The installer is not code-signed yet, so Windows SmartScreen may warn on first run
 (**More info → Run anyway**).
 
+On macOS (Apple Silicon, when the release has a `Tubruk.dmg`), drag Tubruk to Applications and open it from
+there, so it can update itself. It isn't notarized yet, so the first launch has to be allowed in
+**System Settings → Privacy & Security**.
+
 ## Building from source
 
 Requirements (Windows):

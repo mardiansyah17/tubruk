@@ -676,13 +676,15 @@ impl Workspace {
         let center_hover = self.color("commandCenter.activeBackground");
         let center_border = self.color("commandCenter.activeBorder");
         let pressed = self.color("toolbar.activeBackground");
+        // In macOS full screen the traffic light buttons are hidden, so no space is reserved for them.
+        let left_inset = if window.is_fullscreen() { 0. } else { style.left_inset };
         let label: SharedString = match &self.project {
             Some(p) => p.name().into(),
             None => crate::APP_NAME.into(),
         };
         let width = f32::from(window.viewport_size().width);
         let center_width = if self.settings.command_center { command_center_width(width) } else { 0. };
-        let compact = !menus_fit(width, center_width, style.left_inset + ACTIVITY_BAR_WIDTH + Self::menu_bar_width(window));
+        let compact = !menus_fit(width, center_width, left_inset + ACTIVITY_BAR_WIDTH + Self::menu_bar_width(window));
 
         let command_center = div()
             .id("command-center")
@@ -732,11 +734,28 @@ impl Workspace {
         div()
             .id("title-bar")
             .window_control_area(WindowControlArea::Drag)
+            // macOS ignores `window_control_area`: move the window ourselves, and a double click runs the
+            // system's titlebar action (System Settings: Fill/Zoom, Minimize, or nothing).
+            .when(platform::MACOS, |d| {
+                d.on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, _| this.title_bar_pressed = true))
+                    .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.title_bar_pressed = false))
+                    .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, window, _| {
+                        // The flag clears either way: a press that was released elsewhere doesn't start a drag.
+                        if std::mem::take(&mut this.title_bar_pressed) && e.pressed_button == Some(MouseButton::Left) {
+                            window.start_window_move();
+                        }
+                    }))
+                    .on_click(|e, window, _| {
+                        if e.click_count() == 2 {
+                            window.titlebar_double_click();
+                        }
+                    })
+            })
             .flex()
             .flex_none()
             .items_center()
             .h(px(TITLE_BAR_HEIGHT))
-            .pl(px(style.left_inset))
+            .pl(px(left_inset))
             .bg(self.color("titleBar.activeBackground"))
             .text_color(fg)
             .child(
@@ -745,25 +764,25 @@ impl Workspace {
                     .min_w_0()
                     .flex()
                     .items_center()
-                    .child(
-                        div()
-                            .w(px(ACTIVITY_BAR_WIDTH))
-                            .flex()
-                            .flex_none()
-                            .justify_center()
-                            // The curly braces follow the titlebar text color (readable on light/dark themes);
-                            // the logo's copper bar and orange dot are layered on top in their original colors.
-                            .child(
-                                div()
-                                    .relative()
-                                    .size(px(18.))
-                                    .child(icon(Icon::Logo, 18., self.color("titleBar.activeForeground")))
-                                    .child(gpui::img(Icon::LogoAccent.path()).absolute().inset_0().size(px(18.))),
-                            ),
-                    )
-                    // macOS: the menu is in the system menu bar (`app_menu`).
+                    // macOS: no logo next to the traffic light buttons, and the menu is in the system menu bar (`app_menu`).
                     .when(!platform::MACOS, |d| {
-                        d.map(|d| if compact { d.child(self.render_compact_menu(fg, window, cx)) } else { d.child(self.render_menu_bar(window, cx)) })
+                        d.child(
+                            div()
+                                .w(px(ACTIVITY_BAR_WIDTH))
+                                .flex()
+                                .flex_none()
+                                .justify_center()
+                                // The curly braces follow the titlebar text color (readable on light/dark themes);
+                                // the logo's copper bar and orange dot are layered on top in their original colors.
+                                .child(
+                                    div()
+                                        .relative()
+                                        .size(px(18.))
+                                        .child(icon(Icon::Logo, 18., self.color("titleBar.activeForeground")))
+                                        .child(gpui::img(Icon::LogoAccent.path()).absolute().inset_0().size(px(18.))),
+                                ),
+                        )
+                        .map(|d| if compact { d.child(self.render_compact_menu(fg, window, cx)) } else { d.child(self.render_menu_bar(window, cx)) })
                     }),
             )
             .child(div().flex().flex_none().justify_center().when(self.settings.command_center, |d| d.child(command_center)))

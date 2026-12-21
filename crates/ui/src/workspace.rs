@@ -511,6 +511,8 @@ pub struct Workspace {
     /// Toast whose text was just copied: the Copy button briefly becomes a check.
     toast_copied: Option<u64>,
     title: String,
+    /// Unsaved changes and active file last reported to the OS (macOS: dot in the close button, window document).
+    os_document: (bool, Option<PathBuf>),
     project: Option<Project>,
     /// The watcher and the task receiving its events; stop when replaced/dropped.
     _watcher: Option<project::Watcher>,
@@ -564,6 +566,8 @@ pub struct Workspace {
     split_bounds: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<Vec<usize>, gpui::Bounds<gpui::Pixels>>>>,
     ui_font: SharedString,
     title_bar: platform::TitleBarStyle,
+    /// Left button pressed on empty titlebar space; the next mouse move drags the window (macOS).
+    title_bar_pressed: bool,
     explorer: Explorer,
     /// Explorer keyboard focus (key context `Explorer`); outside `Explorer` because that one is
     /// replaced every time a folder is opened.
@@ -666,6 +670,8 @@ fn open_window_at(
             appears_transparent: custom_titlebar,
             traffic_light_position: custom_titlebar.then(|| point(px(12.), px(12.))),
         }),
+        // Dragging and double-clicking the titlebar are handled in `render_title_bar` (macOS only).
+        app_owns_titlebar_drag: custom_titlebar,
         ..Default::default()
     };
     cx.open_window(options, |window, cx| {
@@ -788,6 +794,7 @@ impl Workspace {
             toast_hovered: None,
             toast_copied: None,
             title: String::new(),
+            os_document: Default::default(),
             project: None,
             _watcher: None,
             _watch_task: None,
@@ -822,6 +829,7 @@ impl Workspace {
             split_bounds: Default::default(),
             ui_font: platform::default_ui_font().into(),
             title_bar: platform::title_bar_style(),
+            title_bar_pressed: false,
             explorer: Explorer::default(),
             explorer_focus: cx.focus_handle(),
             timeline: Default::default(),
@@ -1371,6 +1379,10 @@ impl Workspace {
             view.update(cx, |v, _| v.project = Some(root.clone()));
         }
         self.project = Some(project);
+        // Dock > right click > recent folders.
+        if platform::MACOS {
+            cx.add_recent_document(&root);
+        }
         if let Err(e) = recent::remember(&root) {
             self.show_message(format!("Failed to save recent folders: {e}"), cx);
         }
@@ -2056,8 +2068,26 @@ impl Workspace {
     fn close_active_editor(&mut self, _: &CloseActiveEditor, window: &mut Window, cx: &mut Context<Self>) {
         match self.pane(self.active).active_item().cloned() {
             Some(item) => self.close_item(self.active, item, window, cx),
+            // Cmd+W in an empty window closes it, like other Mac apps.
+            None if platform::MACOS && self.panes.len() == 1 => self.close_window(window, cx),
             None => self.remove_pane(self.active, window, cx),
         }
+    }
+
+    /// Close this window, asking to save unsaved changes first.
+    pub(crate) fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(confirm) = self.confirm_quit(window, cx) else { return window.remove_window() };
+        cx.spawn_in(window, async move |_, cx| {
+            if confirm.await {
+                cx.update(|window, _| window.remove_window()).ok();
+            }
+        })
+        .detach();
+    }
+
+    /// The folder open in this window.
+    pub(crate) fn root(&self) -> Option<&Path> {
+        self.project.as_ref().map(|p| p.root.as_path())
     }
 
     fn close_item(&mut self, pane: usize, item: Item, window: &mut Window, cx: &mut Context<Self>) {
@@ -2632,6 +2662,14 @@ impl Render for Workspace {
         if title != self.title {
             window.set_window_title(&title);
             self.title = title;
+        }
+        if platform::MACOS {
+            let document = (!self.dirty_documents(cx).is_empty(), view.and_then(|v| v.editor.path()));
+            if document != self.os_document {
+                window.set_window_edited(document.0);
+                window.set_document_path(document.1.as_deref());
+                self.os_document = document;
+            }
         }
         let status_bar = self.render_status_bar(view, cx);
         // Open overlays (`None`), or just-closed ones with their exit progress.

@@ -13,7 +13,8 @@
 # On macOS: dist/Tubruk.app (binary in Contents/MacOS, node/ in Contents/Resources, Info.plist
 # and icon from crates/app/resources/) + dist/Tubruk.dmg. Ad-hoc signing: runs on this Mac,
 # but Gatekeeper rejects it on other Macs until it is signed with a Developer ID and notarized.
-# `publish` uploads Tubruk.dmg to release v<version> (created if missing).
+# `publish` uploads Tubruk.dmg to release v<version> (created if missing); the app's updater installs it
+# from there, so don't rename the asset or the app inside it.
 set -euo pipefail
 cd "$(dirname "$0")"
 

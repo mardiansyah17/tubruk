@@ -586,7 +586,17 @@
   `MENUS`, Window, Help; Cmd+Q asks to save per window.
 - `dist/Tubruk.app` + `dist/Tubruk.dmg` bundle through `./release.sh` (Node.js in
   `Contents/Resources`, ad-hoc signing); PATH comes from the login shell when opened from Finder.
-- Not yet: Developer ID signing + notarization, macOS updater (`installer_asset` is still `None`),
-  universal build (x86_64), app staying alive without windows (`on_reopen`), opening files from Finder
-  (`CFBundleDocumentTypes` + `on_open_urls`), pets/Now Playing/spectrum/video (stubs in
-  `platform`: NSWindow, MediaRemote, Core Audio tap, AVFoundation), CI for Windows + macOS.
+- App life cycle (`app_menu::SystemRequests`, `platform::app_lifecycle`): the app stays in the Dock without
+  windows and reopens from there, Dock menu, files/folders opened from Finder (`CFBundleDocumentTypes`), and
+  quitting from the Dock or by logging out asks to save unsaved changes.
+- Titlebar: double click runs the system action, no logo, no traffic light space in full screen, dot in
+  the close button for unsaved changes. System text keys (⌃A/E/K, ⌘⌫, ...) in `MAC_EXTRA_KEYS`.
+- Audio/video tabs through AVPlayer (no webm/mkv), GitHub/GitLab tokens in the Keychain.
+- Now Playing through MediaRemote, read by an `osascript` helper process (`platform/src/media_mac.js`).
+- Updater (`platform::update`): `Tubruk.dmg` from the latest release is copied next to the running app and
+  checked (bundle id, version, signature, same team when signed with a Developer ID); Restart to Update asks to
+  save in every window, quits, and a script swaps the bundles and reopens the app (the old version comes back
+  if that fails). Off outside a `.app`; asks to move the app to Applications when it can't replace itself.
+- Not yet: Developer ID signing + notarization,
+  universal build (x86_64), pets and the real-audio spectrum (stubs in `platform`: NSWindow,
+  Core Audio tap), CI for Windows + macOS.

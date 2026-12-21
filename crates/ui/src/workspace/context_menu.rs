@@ -108,10 +108,10 @@ pub(super) fn copy_item(label: &str, text: String) -> MenuEntry {
     item(label.to_string(), None, move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone())))
 }
 
-/// Reveal in File Explorer: `path` selected in the OS file manager.
+/// Reveal in File Explorer/Finder: `path` selected in the OS file manager.
 pub(super) fn reveal_in_os_item(path: &Path) -> MenuEntry {
     let p = path.to_path_buf();
-    item("Reveal in File Explorer", None, move |this, _, cx| {
+    item(format!("Reveal in {}", platform::FILE_MANAGER), None, move |this, _, cx| {
         if let Err(e) = platform::reveal_in_file_manager(&p) {
             this.show_message(format!("Failed to reveal {}: {e}", p.display()), cx);
         }

@@ -85,7 +85,9 @@ fn main() {
 
     // The platform is wrapped for `window.zoomLevel` (zooming the whole window, `platform::zoom`).
     let platform = platform::zoom::wrap(gpui_platform::current_platform(false));
-    gpui::Application::with_platform(platform).with_assets(ui::Assets).run(move |cx: &mut App| {
+    let app = gpui::Application::with_platform(platform).with_assets(ui::Assets);
+    let requests = ui::SystemRequests::listen(&app);
+    app.run(move |cx: &mut App| {
         let mut problems = Vec::new();
         let config = platform::config_dir().unwrap_or_default();
 
@@ -104,9 +106,12 @@ fn main() {
         }
 
         // Settings, extensions, and the theme are read by `open_window`; the app exits when the last window
-        // is closed (GPUI's default behavior outside macOS).
+        // is closed, except on macOS, where it stays in the Dock (GPUI's default behavior).
         ui::start_askpass(cx);
+        // macOS: files or folders that launched the app from Finder replace the last folder.
+        let (paths, requests) = requests.launch_paths(paths);
         ui::open_window(paths, problems, cx).expect("failed to open window");
+        requests.serve(cx);
         cx.activate(true);
     });
 }

@@ -1,4 +1,4 @@
-# Build the Windows installer and publish a GitHub Release when a version tag is pushed:
+# Build the Windows installer and the macOS disk image and publish them as a GitHub Release when a version tag is pushed:
 #   1. bump `version` in Cargo.toml (workspace.package) and commit
 #   2. git tag v<version> && git push origin v<version>
 # The updater (crates/ui/src/workspace/update.rs) reads releases/latest of this repo.
@@ -41,6 +41,24 @@ jobs:
       # ponytail: no build cache. Caches saved by tag runs can't be restored by later tags,
       # so a cache only helps with an extra warm-up run on master; add Swatinem/rust-cache plus
       # a master trigger if release builds get too slow.
+      - run: bash release.sh publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  # After `windows`, which checks the tag and creates the release; this adds Tubruk.dmg to it.
+  # Apple Silicon only, ad-hoc signed (see release.sh).
+  macos:
+    needs: windows
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - run: rustup update stable --no-self-update && rustup default stable
+
+      # Needed to compile GPUI's shaders; a separate download since Xcode 26, unknown to older versions.
+      - run: xcodebuild -downloadComponent MetalToolchain || xcrun metal --version
+
       - run: bash release.sh publish
         env:
           GH_TOKEN: ${{ github.token }}

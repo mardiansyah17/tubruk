@@ -1,10 +1,13 @@
 //! The song any app is playing (Spotify, browser, ...) via the OS media session, plus its controls.
 //! On Windows: System Media Transport Controls (`GlobalSystemMediaTransportControlsSessionManager`),
-//! the same sessions as the Windows media flyout. No Spotify account or API.
+//! the same sessions as the Windows media flyout. On macOS: MediaRemote, the same session as Control Center.
+//! No Spotify account or API.
 //!
-//! All functions block (waiting on WinRT async operations), so call them from a background thread.
-// ponytail: Windows only; on other OSes `now_playing` is always `None`, so the status bar item doesn't appear.
-// Upgrade for macOS: AppleScript to Spotify/Music (`osascript`), or MediaRemote (private framework).
+//! All functions block (waiting on WinRT async operations or the macOS helper), so call them from a
+//! background thread.
+// ponytail: Windows and macOS only; on Linux `now_playing` is always `None`, so the status bar item doesn't
+// appear (upgrade: MPRIS over D-Bus). MediaRemote is a private framework: if a macOS update changes it, the
+// item disappears and `media_mac.js` has to be adapted.
 
 use std::time::{Duration, SystemTime};
 
@@ -147,7 +150,140 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+/// Since macOS 15.4 MediaRemote only answers Apple's own programs, so it is read by a script (`media_mac.js`)
+/// in one long-lived `osascript` process: starting one per poll would cost ±150 ms of CPU every second.
+#[cfg(target_os = "macos")]
+mod imp {
+    use super::{Command, NowPlaying};
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Child, ChildStdin, Stdio};
+    use std::sync::Mutex;
+    use std::sync::mpsc::{Receiver, channel};
+    use std::time::{Duration, Instant, SystemTime};
+
+    use base64::Engine;
+    use serde_json::Value;
+
+    // `MRMediaRemoteCommand`.
+    const PLAY: u64 = 0;
+    const PAUSE: u64 = 1;
+    const TOGGLE: u64 = 2;
+    const NEXT: u64 = 4;
+    const PREVIOUS: u64 = 5;
+    const SEEK: u64 = 24;
+
+    /// A helper that doesn't answer within this time is replaced.
+    const TIMEOUT: Duration = Duration::from_secs(4);
+    /// Pause after a failure, so a broken helper isn't restarted every poll.
+    const RETRY: Duration = Duration::from_secs(60);
+    /// The script never drains its autorelease pool, so the process is renewed now and then (±1 hour of polls).
+    const MAX_REQUESTS: u32 = 3600;
+
+    struct Helper {
+        child: Child,
+        stdin: ChildStdin,
+        replies: Receiver<String>,
+        requests: u32,
+    }
+
+    impl Drop for Helper {
+        fn drop(&mut self) {
+            self.child.kill().ok();
+            self.child.wait().ok();
+        }
+    }
+
+    enum State {
+        Idle,
+        Running(Helper),
+        Failed(Instant),
+    }
+
+    static STATE: Mutex<State> = Mutex::new(State::Idle);
+
+    impl Helper {
+        fn start() -> Option<Helper> {
+            let mut child = std::process::Command::new("/usr/bin/osascript")
+                .args(["-l", "JavaScript", "-e", include_str!("media_mac.js")])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()?;
+            let (stdin, stdout) = (child.stdin.take()?, child.stdout.take()?);
+            let (tx, replies) = channel();
+            // Ends when the helper exits (its stdout closes).
+            std::thread::Builder::new()
+                .name("media-helper".into())
+                .spawn(move || BufReader::new(stdout).lines().map_while(Result::ok).try_for_each(|line| tx.send(line)).ok())
+                .ok()?;
+            Some(Helper { child, stdin, replies, requests: 0 })
+        }
+
+        fn ask(&mut self, request: &str) -> Option<Value> {
+            self.requests += 1;
+            writeln!(self.stdin, "{request}").ok()?;
+            serde_json::from_str(&self.replies.recv_timeout(TIMEOUT).ok()?).ok()
+        }
+    }
+
+    fn ask(request: &str) -> Option<Value> {
+        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        match &*state {
+            State::Running(h) if h.requests < MAX_REQUESTS => {}
+            State::Failed(at) if at.elapsed() < RETRY => return None,
+            _ => *state = Helper::start().map_or_else(|| State::Failed(Instant::now()), State::Running),
+        }
+        let State::Running(helper) = &mut *state else { return None };
+        let reply = helper.ask(request);
+        if reply.is_none() {
+            *state = State::Failed(Instant::now());
+        }
+        reply
+    }
+
+    pub(super) fn parse(v: &Value) -> Option<NowPlaying> {
+        let text = |key: &str| v[key].as_str().unwrap_or_default().to_string();
+        let time = |key: &str| Duration::try_from_secs_f64(v[key].as_f64().unwrap_or(0.)).unwrap_or_default();
+        let title = v["title"].as_str()?.to_string();
+        let can = |command: u64| v["commands"].as_array().is_some_and(|c| c.iter().any(|c| c.as_u64() == Some(command)));
+        let duration = time("duration");
+        Some(NowPlaying {
+            app: text("app"),
+            title,
+            artist: text("artist"),
+            album: text("album"),
+            playing: v["playing"].as_bool().unwrap_or(false),
+            position: time("position"),
+            duration,
+            updated: v["updated"].as_f64().map_or_else(SystemTime::now, |_| SystemTime::UNIX_EPOCH + time("updated")),
+            can_play_pause: can(TOGGLE) || can(PLAY) || can(PAUSE),
+            can_next: can(NEXT),
+            can_previous: can(PREVIOUS),
+            can_seek: can(SEEK) && duration > Duration::ZERO,
+        })
+    }
+
+    pub fn now_playing() -> Option<NowPlaying> {
+        parse(&ask("now")?)
+    }
+
+    pub fn thumbnail() -> Option<Vec<u8>> {
+        base64::engine::general_purpose::STANDARD.decode(ask("art")?.as_str()?).ok()
+    }
+
+    pub fn send(command: Command) -> bool {
+        let request = match command {
+            Command::PlayPause => format!("command {TOGGLE}"),
+            Command::Next => format!("command {NEXT}"),
+            Command::Previous => format!("command {PREVIOUS}"),
+            Command::Seek(pos) => format!("seek {}", pos.as_secs_f64()),
+        };
+        ask(&request).and_then(|v| v.as_bool()).unwrap_or(false)
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 mod imp {
     use super::{Command, NowPlaying};
 
@@ -209,5 +345,22 @@ mod tests {
         let ticks = FILETIME_UNIX_OFFSET + 1_797_000_000 * 10_000_000;
         assert_eq!(filetime_to_system(ticks), SystemTime::UNIX_EPOCH + Duration::from_secs(1_797_000_000));
         assert_eq!(ticks_to_duration(-5), Duration::ZERO);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn parses_the_macos_helper_reply() {
+        let reply = serde_json::json!({
+            "app": "com.spotify.client", "title": "Song", "artist": "Band", "album": "", "playing": true,
+            "position": 25.5, "duration": 200.0, "updated": 1_000.0, "commands": [0, 1, 2, 4, 24],
+        });
+        let now = imp::parse(&reply).unwrap();
+        assert_eq!((now.app.as_str(), now.title.as_str(), now.playing), ("com.spotify.client", "Song", true));
+        assert_eq!(now.position_at(SystemTime::UNIX_EPOCH + Duration::from_secs(1_010)), Duration::from_millis(35_500));
+        assert_eq!((now.can_play_pause, now.can_next, now.can_previous, now.can_seek), (true, true, false, true));
+        // A live stream has no duration: nothing to seek in.
+        let live = serde_json::json!({"title": "Radio", "commands": [2, 24]});
+        assert!(!imp::parse(&live).unwrap().can_seek);
+        assert_eq!(imp::parse(&serde_json::Value::Null), None);
     }
 }

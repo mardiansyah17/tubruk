@@ -3,6 +3,8 @@
 //!
 //! File dialogs and windows use GPUI APIs that are already cross-platform, so they aren't here.
 
+#[cfg(feature = "lifecycle")]
+pub mod app_lifecycle;
 #[cfg(feature = "audio")]
 pub mod audio;
 #[cfg(feature = "crash")]
@@ -13,6 +15,7 @@ pub mod media;
 pub mod overlay;
 #[cfg(feature = "secret")]
 pub mod secret;
+pub mod update;
 #[cfg(feature = "video")]
 pub mod video;
 #[cfg(feature = "zoom")]
@@ -150,6 +153,9 @@ fn between_marks<'a>(text: &'a str, mark: &str) -> Option<&'a str> {
 
 /// Running on macOS: Cmd keymap, ⌘ shortcut labels, Cmd+C/V in the terminal.
 pub const MACOS: bool = cfg!(target_os = "macos");
+
+/// The OS file manager's name in UI text ("Reveal in ...").
+pub const FILE_MANAGER: &str = if MACOS { "Finder" } else { "File Explorer" };
 
 /// Per-OS settings key suffix like VS Code (`terminal.integrated.defaultProfile.windows`).
 pub const SETTINGS_OS: &str = if cfg!(windows) {
@@ -353,18 +359,6 @@ pub fn extract(archive: &Path, dest: &Path) -> io::Result<()> {
         return Err(io::Error::other(format!("extract failed: {}", String::from_utf8_lossy(&output.stderr).trim())));
     }
     Ok(())
-}
-
-/// Installer asset name in GitHub releases for this OS (created by `release.sh`), or `None` if this OS
-/// has no installer yet: the updater is off.
-pub fn installer_asset() -> Option<&'static str> {
-    cfg!(windows).then_some("tubruk-setup.exe")
-}
-
-/// Run the installer downloaded by the updater ([`installer_asset`], Inno Setup): only a progress
-/// window, the running app is closed by the installer and reopened after it finishes.
-pub fn run_installer(path: &Path) -> io::Result<()> {
-    std::process::Command::new(path).args(["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]).spawn().map(drop)
 }
 
 /// Show `path` (file or folder) selected in the OS file manager: Explorer, Finder,
