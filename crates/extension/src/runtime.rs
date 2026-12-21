@@ -272,7 +272,7 @@ mod tests {
     #[test]
     fn open_file_paths_are_checked() {
         let doc = std::env::temp_dir().join("doc.txt");
-        let root = std::env::temp_dir().join("proyek");
+        let root = std::env::temp_dir().join("project");
         let c = Context { path: Some(doc.clone()), workspace: Some(root.clone()), ..Context::default() };
         let open = |p: &Path| check_action(Action::OpenFile { path: p.to_path_buf() }, &c);
         assert_eq!(open(Path::new("src/main.rs")).unwrap(), Action::OpenFile { path: root.join("src/main.rs") });

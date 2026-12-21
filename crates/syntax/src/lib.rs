@@ -1946,10 +1946,10 @@ mod tests {
         assert_eq!(at("FROM"), Some("string source.sql keyword.other.DML.sql"), "SQL in string");
         assert_eq!(at("{$t}"), Some("string punctuation.definition.variable"), "interpolation stays PHP");
 
-        let src = "<?php /** Jumlah. @return int|Foo */ $x = 1;";
+        let src = "<?php /** Total. @return int|Foo */ $x = 1;";
         let spans = Syntax::new(language).highlights(&Rope::from_str(src), 0..src.len());
         let at = |needle: &str| scope_at(&spans, src.find(needle).unwrap());
-        assert_eq!(at("Jumlah"), Some("comment"));
+        assert_eq!(at("Total"), Some("comment"));
         assert_eq!(at("@return"), Some("keyword.other.phpdoc"));
         assert_eq!(at("int|"), Some("keyword.other.type"));
         assert_eq!(at("Foo"), Some("support.class"));
@@ -2270,7 +2270,7 @@ mod tests {
     #[cfg(feature = "bundled-grammars")]
     #[test]
     fn sql_file_uses_vscode_rules_from_statement_start() {
-        let src = "/* blok\n   SELECT */\nSELECT 'x' FROM t;\nUPDATE t SET a = 1;\n";
+        let src = "/* block\n   SELECT */\nSELECT 'x' FROM t;\nUPDATE t SET a = 1;\n";
         let mut syntax = Syntax::new(language_for(Path::new("a.sql")).unwrap());
         let rope = Rope::from_str(src);
         let at = |s: &[(Range<usize>, &'static str)], needle: &str| scope_at(s, src.find(needle).unwrap());

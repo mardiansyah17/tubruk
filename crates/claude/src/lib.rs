@@ -663,7 +663,7 @@ mod tests {
         assert_eq!(parse_iso8601("2026-12-05T12:10:00.906603+00:00"), Some(1_796_472_600));
         assert_eq!(parse_iso8601("2026-12-05T19:10:00+07:00"), Some(1_796_472_600));
         assert_eq!(parse_iso8601("2024-02-29T00:00:00-0130"), Some(1_709_170_200));
-        assert_eq!(parse_iso8601("besok"), None);
+        assert_eq!(parse_iso8601("tomorrow"), None);
     }
 
     #[test]

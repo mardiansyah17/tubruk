@@ -219,7 +219,7 @@ mod tests {
         assert_eq!(loaded.select("recentlyUsed", "rust", "fo", false, &list), 1);
         loaded.memorize("rust", "fo", "forget", 3);
         assert!(loaded.seq > m.seq, "order continues after loading");
-        std::fs::write(dir.join(FILE), b"rusak").unwrap();
+        std::fs::write(dir.join(FILE), b"broken").unwrap();
         assert!(SuggestMemory::load(&dir).recent.is_empty(), "corrupt file: start empty");
         std::fs::remove_dir_all(&dir).ok();
     }

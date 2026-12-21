@@ -138,10 +138,10 @@ mod tests {
     fn file_round_trips() {
         let dir = std::env::temp_dir().join(format!("tubruk-bookmarks-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let list = vec![mark("s", "jawaban")];
+        let list = vec![mark("s", "answer")];
         std::fs::write(dir.join(FILE), serde_json::to_vec(&list).unwrap()).unwrap();
         assert_eq!(read(&dir), list);
-        std::fs::write(dir.join(FILE), b"rusak").unwrap();
+        std::fs::write(dir.join(FILE), b"broken").unwrap();
         assert!(read(&dir).is_empty(), "corrupt file = empty, not a panic");
         std::fs::remove_dir_all(&dir).ok();
     }

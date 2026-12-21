@@ -316,9 +316,9 @@ mod tests {
         std::fs::create_dir_all(root.join(".git")).unwrap();
         std::fs::write(root.join(".gitignore"), "target/\n").unwrap();
         std::fs::write(root.join(".git/HEAD"), "ref").unwrap();
-        std::fs::write(root.join("src/main.rs"), "fn main() {\r\n    halo();\r\n}\r\n").unwrap();
-        std::fs::write(root.join("target/out.rs"), "halo").unwrap();
-        std::fs::write(root.join("README.md"), "\u{feff}halo halo").unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {\r\n    hello();\r\n}\r\n").unwrap();
+        std::fs::write(root.join("target/out.rs"), "hello").unwrap();
+        std::fs::write(root.join("README.md"), "\u{feff}hello hello").unwrap();
         root
     }
 
@@ -385,16 +385,16 @@ mod tests {
     fn searches_files_by_line() {
         let root = temp_project("search");
         let p = Project::open(&root);
-        let results = p.search(&Query::new("halo", false, false, false).unwrap(), 100);
-        let limited = p.search(&Query::new("halo", false, false, false).unwrap(), 1);
+        let results = p.search(&Query::new("hello", false, false, false).unwrap(), 100);
+        let limited = p.search(&Query::new("hello", false, false, false).unwrap(), 1);
         std::fs::remove_dir_all(&root).unwrap();
 
         assert_eq!(results.len(), 2, "target/ is ignored");
         assert_eq!(results[0].path, PathBuf::from("README.md"));
         assert_eq!(results[0].matches.len(), 2);
-        assert_eq!(results[0].matches[1].cols, 5..9);
+        assert_eq!(results[0].matches[1].cols, 6..11);
         let main = &results[1].matches[0];
-        assert_eq!((main.line, main.cols.clone(), main.text.as_str()), (1, 4..8, "    halo();"));
+        assert_eq!((main.line, main.cols.clone(), main.text.as_str()), (1, 4..9, "    hello();"));
         assert_eq!(limited.iter().map(|f| f.matches.len()).sum::<usize>(), 1);
     }
 

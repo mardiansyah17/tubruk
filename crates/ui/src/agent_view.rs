@@ -6801,7 +6801,7 @@ mod tests {
         save_choice(&dir, file, "mode", "acceptEdits").unwrap();
         assert_eq!(load_choices(&dir, file), json!({"mode": "acceptEdits", "effort": "high"}), "other keys are not overwritten");
         assert_eq!(load_choices(&dir, Agent::Codex.choices_file()), json!({}), "Codex choices are separate");
-        std::fs::write(dir.join(file), b"rusak").unwrap();
+        std::fs::write(dir.join(file), b"broken").unwrap();
         assert_eq!(load_choices(&dir, file), json!({}), "corrupt file: start empty");
         std::fs::remove_dir_all(&dir).ok();
     }

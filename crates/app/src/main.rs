@@ -123,7 +123,7 @@ mod tests {
     #[test]
     fn formats_crash_reports_with_utc_dates() {
         assert_eq!(utc_datetime(0), "1970-01-01 00:00:00 UTC");
-        assert_eq!(utc_datetime(951_782_400 + 3661), "2000-02-29 01:01:01 UTC", "tahun kabisat 400-an");
+        assert_eq!(utc_datetime(951_782_400 + 3661), "2000-02-29 01:01:01 UTC", "leap year divisible by 400");
         assert_eq!(utc_datetime(1_796_564_832), "2026-12-06 13:47:12 UTC");
         let report = crash_report(0, "panicked at a.rs:1:1:
 boom", "0: main");
