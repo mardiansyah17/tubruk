@@ -29,15 +29,32 @@ Tubruk primarily targets **Windows**. A macOS port is in progress (see [ROADMAP.
 
 ## Install
 
+### Windows
+
 Download `tubruk-setup.exe` from [Releases](https://github.com/mardiansyah17/tubruk/releases).
 It installs per user (no administrator rights) and updates itself from new releases.
 
 The installer is not code-signed yet, so Windows SmartScreen may warn on first run
 (**More info → Run anyway**).
 
-On macOS (Apple Silicon, when the release has a `Tubruk.dmg`), drag Tubruk to Applications and open it from
-there, so it can update itself. It isn't notarized yet, so the first launch has to be allowed in
-**System Settings → Privacy & Security**.
+### macOS (Apple Silicon)
+
+Run this in Terminal:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mardiansyah17/tubruk/main/install.sh | sh
+```
+
+[install.sh](install.sh) downloads the latest release and puts Tubruk in Applications, from where it
+updates itself. To install to another folder, replace `sh` with `TUBRUK_DIR="$HOME/Applications" sh`.
+
+Or download `Tubruk.dmg` from [Releases](https://github.com/mardiansyah17/tubruk/releases) and drag
+Tubruk to Applications. Tubruk isn't notarized by Apple yet, so macOS blocks the first launch of a copy
+downloaded with a browser ("Tubruk" Not Opened). To allow it:
+
+1. Click **Done** in the warning (not **Move to Trash**).
+2. Open **System Settings → Privacy & Security** and scroll down to the message about Tubruk.
+3. Click **Open Anyway** and confirm.
 
 ## Building from source
 
