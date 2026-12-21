@@ -18,8 +18,7 @@ cargo build --release          # binary: target/release/tubruk.exe
 cargo build --profile fast-release   # optimized but fast to rebuild (no LTO): for testing/measuring performance
 ./release.sh                   # dist/tubruk/ + installer dist/tubruk-setup.exe (Inno Setup 6, installer.iss)
 ./release.sh publish           # + GitHub Release v<version> (updater source; bump version in Cargo.toml first)
-git tag v<version> && git push origin v<version>   # same as publish, built by GitHub Actions for Windows + macOS (.github/workflows/release.yml);
-                               # every push to main also replaces the `nightly` prerelease (nightly.yml)
+git tag v<version> && git push origin v<version>   # same as publish, built by GitHub Actions for Windows + macOS (.github/workflows/release.yml)
                                # macOS: dist/Tubruk.app + dist/Tubruk.dmg (Info.plist + tubruk.icns in crates/app/resources)
 ```
 
