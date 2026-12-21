@@ -39,6 +39,9 @@ On macOS (Apple Silicon, when the release has a `Tubruk.dmg`), drag Tubruk to Ap
 there, so it can update itself. It isn't notarized yet, so the first launch has to be allowed in
 **System Settings → Privacy & Security**.
 
+Builds of the latest commit for both systems are on the
+[nightly release](https://github.com/mardiansyah17/tubruk/releases/tag/nightly). They may be unstable.
+
 ## Building from source
 
 Requirements (Windows):
