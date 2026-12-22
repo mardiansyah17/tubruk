@@ -474,6 +474,9 @@ impl Item {
     }
 }
 
+/// Memory for decoded images of hidden tabs (a 24 MP photo is 96 MB).
+const HIDDEN_IMAGE_BYTES: usize = 200 << 20;
+
 /// One tab group.
 struct Pane {
     id: usize,
@@ -1731,20 +1734,39 @@ impl Workspace {
             return self.open_folder(path, window, cx);
         }
         let path = std::path::absolute(&path).unwrap_or(path);
-        if let Some(kind) = crate::asset_view::kind(&path) {
-            let open = self.panes.iter().find_map(|p| Some((p.id, p.items.iter().position(|i| matches!(i, Item::Asset(a) if a.read(cx).path() == path))?)));
-            if let Some((pane, i)) = open {
-                return self.activate(pane, Some(i), window, cx);
-            }
-            let view = cx.new(|cx| AssetView::new(path, kind, &self.theme, window, cx));
-            cx.subscribe_in(&view, window, |this, view, _: &crate::asset_view::OpenAsText, window, cx| {
-                let path = view.read(cx).path().to_path_buf();
-                this.open_text(path, window, cx);
-            })
-            .detach();
-            return self.add_item(Item::Asset(view), window, cx);
+        match crate::asset_view::kind(&path) {
+            Some(kind) => self.open_asset(path, kind, window, cx),
+            None => self.open_text(path, window, cx),
         }
-        self.open_text(path, window, cx);
+    }
+
+    /// Decoded images of hidden tabs are kept for quick switching, up to [`HIDDEN_IMAGE_BYTES`] in total (most
+    /// recently shown first); the others are read again when their tab is shown.
+    fn unload_hidden_images(&mut self, cx: &mut Context<Self>) {
+        let hidden = self.panes.iter().flat_map(|p| p.items.iter().enumerate().filter(|(i, _)| *i != p.active));
+        let mut images: Vec<_> = hidden.filter_map(|(_, item)| if let Item::Asset(a) = item { Some(a.clone()) } else { None }).filter(|a| a.read(cx).image_bytes() > 0).collect();
+        images.sort_by_key(|a| std::cmp::Reverse(a.read(cx).drawn));
+        let mut total = 0;
+        for image in images {
+            total += image.read(cx).image_bytes();
+            if total > HIDDEN_IMAGE_BYTES {
+                image.update(cx, |a, cx| a.unload(cx));
+            }
+        }
+    }
+
+    fn open_asset(&mut self, path: PathBuf, kind: crate::asset_view::Kind, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self.panes.iter().find_map(|p| Some((p.id, p.items.iter().position(|i| matches!(i, Item::Asset(a) if a.read(cx).path() == path))?)));
+        if let Some((pane, i)) = open {
+            return self.activate(pane, Some(i), window, cx);
+        }
+        let view = cx.new(|cx| AssetView::new(path, kind, &self.theme, window, cx));
+        cx.subscribe_in(&view, window, |this, view, _: &crate::asset_view::OpenAsText, window, cx| {
+            let path = view.read(cx).path().to_path_buf();
+            this.open_text(path, window, cx);
+        })
+        .detach();
+        self.add_item(Item::Asset(view), window, cx);
     }
 
     /// Open a file as a text document, including files usually shown as assets (Lottie JSON).
@@ -1758,11 +1780,15 @@ impl Workspace {
         let editor = match shared {
             Some(editor) => editor,
             None => {
+                // Missing files fall through to the read error below.
+                if path.is_file() && !crate::asset_view::opens_as_text(&path) {
+                    return self.open_asset(path, crate::asset_view::Kind::Binary, window, cx);
+                }
                 // ponytail: synchronous read on the UI thread; move to the background executor for very large files.
                 let text = match std::fs::read(&path) {
                     Ok(bytes) => match String::from_utf8(bytes) {
                         Ok(text) => text,
-                        Err(_) => return self.show_message(format!("{} is not UTF-8, not supported yet", path.display()), cx),
+                        Err(_) => return self.open_asset(path, crate::asset_view::Kind::Binary, window, cx),
                     },
                     Err(e) => return self.show_message(format!("Failed to open {}: {e}", path.display()), cx),
                 };
@@ -2618,6 +2644,7 @@ impl Render for Workspace {
         self.sync_timeline(cx);
         self.sync_explorer_reveal(cx);
         self.sync_diffs(cx);
+        self.unload_hidden_images(cx);
         self.sync_debug_views(cx);
         self.sync_claude_context(cx);
         self.autosave_on_focus_change(cx);

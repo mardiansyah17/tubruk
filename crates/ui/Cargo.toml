@@ -11,7 +11,7 @@ editor.workspace = true
 theme.workspace = true
 settings.workspace = true
 syntax.workspace = true
-platform = { workspace = true, features = ["zoom", "overlay", "media", "video", "audio", "secret", "lifecycle"] }
+platform = { workspace = true, features = ["zoom", "overlay", "media", "video", "image", "audio", "secret", "lifecycle"] }
 terminal.workspace = true
 project.workspace = true
 git.workspace = true
@@ -29,5 +29,5 @@ serde_json.workspace = true
 # Already pulled in via `ignore`; matches `workspace/didChangeWatchedFiles` patterns from language servers.
 globset = "0.4"
 anyhow.workspace = true
-# Already compiled for GPUI (same features); used to convert pasted images to PNG.
-image = { version = "0.25", default-features = false, features = ["png", "bmp", "jpeg", "gif"] }
+# Already compiled for GPUI (same features); used to convert pasted images to PNG, to read TGA and to play animations.
+image = { version = "0.25", default-features = false, features = ["png", "bmp", "jpeg", "gif", "tga", "webp"] }

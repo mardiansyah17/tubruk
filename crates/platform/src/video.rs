@@ -217,15 +217,18 @@ mod imp {
                     None
                 };
 
-                let mut shared = shared.lock().unwrap();
-                let status = &mut shared.status;
-                status.duration = seconds(engine.GetDuration());
-                status.position = seconds(engine.GetCurrentTime()).unwrap_or_default();
-                status.ended = engine.IsEnded().as_bool();
+                // Ask the engine before locking: its calls wait for `EventNotify`, which locks `shared` to report
+                // an error. Asking while locked deadlocks, and the UI hangs with it on the next `status`.
+                let duration = seconds(engine.GetDuration());
+                let position = seconds(engine.GetCurrentTime()).unwrap_or_default();
+                let ended = engine.IsEnded().as_bool();
                 // The Media Engine does not set paused when the file ends; without this the UI thinks it is still
                 // playing and its animation (±30% CPU) keeps running. Play after the end starts from the beginning.
-                status.playing = !engine.IsPaused().as_bool() && !status.ended;
-                status.video = video.then_some((w, h));
+                let playing = !engine.IsPaused().as_bool() && !ended;
+
+                let mut shared = shared.lock().unwrap();
+                let error = shared.status.error.take();
+                shared.status = super::Status { duration, position, playing, ended, video: video.then_some((w, h)), error };
                 if frame.is_some() {
                     shared.frame = frame;
                 }

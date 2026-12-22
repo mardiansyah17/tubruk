@@ -1,19 +1,19 @@
 //! Binary asset tab: images are shown directly (fit to the tab or zoomed, Ctrl+scroll to
-//! zoom), video and audio play inside the tab via [`platform::video::Player`] (video frames
+//! zoom; decoded by [`PictureLoader`]), video and audio play inside the tab via [`platform::video::Player`] (video frames
 //! drawn as `RenderImage`, audio played by the OS), Lottie animations (`.lottie`, or `.json`
 //! whose contents are Lottie) are rendered by the `lottie` crate (ThorVG in a worker process) on the background executor
-//! and played in a loop.
+//! and played in a loop. Other files that aren't text get a card saying so.
 
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Bounds, BoxShadow, ElementId, Rgba, Transformation, Context, Div, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla, ImgResourceLoader, KeyDownEvent, MouseButton,
-    BackgroundExecutor, MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, Point, Render, RenderImage, Resource, ScrollEvent, SharedString, Size, Stateful, StyledImage, Task,
+    Animation, AnimationExt, AnyElement, App, Asset, Bounds, BoxShadow, ElementId, Rgba, Transformation, Context, Div, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla, ImageAssetLoader, KeyDownEvent, MouseButton,
+    BackgroundExecutor, MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, Point, Render, RenderImage, Resource, ScrollEvent, ScrollHandle, SharedString, Size, Stateful, StyledImage, Task,
     Window, canvas, div, img, point, prelude::*, px, rgba,
 };
 use platform::audio::{Source, Tap};
@@ -30,6 +30,8 @@ pub(crate) enum Kind {
     Image,
     Media,
     Lottie,
+    /// Not text and not something we can show: a card instead of an editor.
+    Binary,
 }
 
 /// Asks the workspace to open this tab's file as text (Lottie JSON to be edited).
@@ -37,15 +39,42 @@ pub(crate) struct OpenAsText;
 
 impl EventEmitter<OpenAsText> for AssetView {}
 
-const MEDIA_EXTENSIONS: &[&str] = &["mp4", "webm", "mov", "mkv", "avi", "m4v", "wmv", "flv", "mpg", "mpeg", "mp3", "wav", "ogg", "flac", "m4a", "aac", "opus"];
+/// Files for the OS player. Some only play with a codec installed on the machine (MPEG-2, HEVC) or on
+/// macOS (AIFF, CAF); otherwise the tab says the format isn't supported.
+const MEDIA_EXTENSIONS: &[&str] = &[
+    "mp4", "m4v", "mov", "qt", "webm", "mkv", "mk3d", "avi", "divx", "xvid", "wmv", "asf", "flv", "f4v", "gifv", "3gp", "3g2", "ogv", "ogm", "ogx", "ismv", "m2ts", "m2t", "tp", "trp", "mpg", "mpeg", "mpe",
+    "m1v", "m2v", "m2p", "mpv", "vob", "mp3", "mp2", "mpa", "wav", "wave", "rf64", "ogg", "oga", "opus", "weba", "flac", "m4a", "m4b", "m4p", "m4r", "alac", "mka", "aac", "adts", "wma", "amr", "dts", "ac3", "eac3",
+    "ec3", "aif", "aiff", "aifc", "caf", "au",
+];
+
+/// TypeScript or an MPEG transport stream, depending on the contents.
+const TS_EXTENSIONS: &[&str] = &["ts", "mts"];
+
+/// Image formats beyond GPUI's: other names for the same formats, and formats read by the OS codecs.
+const IMAGE_EXTENSIONS: &[&str] = &["apng", "jpe", "jfif", "jif", "pjpeg", "pjp", "jps", "mpo", "dib", "rle", "ptif", "pnm", "cur", "avifs", "heic", "heif", "hif", "jxr", "wdp", "hdp", "jxl"];
+
+/// Camera RAW. Most are TIFF containers whose first image is a small preview, so the OS codec goes first.
+const RAW_EXTENSIONS: &[&str] = &["dng", "cr2", "cr3", "crw", "nef", "nrw", "arw", "sr2", "srf", "orf", "rw2", "raf", "pef", "srw", "erf", "kdc", "dcr", "mrw", "3fr", "mef", "iiq", "rwl"];
+
+/// Truevision TGA has no signature, only the extension tells.
+const TGA_EXTENSIONS: &[&str] = &["tga", "icb", "vda", "vst", "targa"];
+
+fn extension(path: &Path) -> String {
+    path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
+}
 
 /// Asset kind from the file extension; `None` = opened as text. SVG stays text (like VS Code),
 /// since it is usually edited.
 pub(crate) fn kind(path: &Path) -> Option<Kind> {
-    let ext = path.extension()?.to_string_lossy().to_lowercase();
-    if ext != "svg" && gpui::Img::extensions().contains(&ext.as_str()) {
+    let ext = extension(path);
+    let is = |list: &[&str]| list.contains(&ext.as_str());
+    if ext != "svg" && is(gpui::Img::extensions()) {
         Some(Kind::Image)
-    } else if MEDIA_EXTENSIONS.contains(&ext.as_str()) {
+    } else if is(IMAGE_EXTENSIONS) || is(RAW_EXTENSIONS) || is(TGA_EXTENSIONS) {
+        (!is_text(&head(path))).then_some(Kind::Image)
+    } else if is(MEDIA_EXTENSIONS) {
+        (!is_text(&head(path))).then_some(Kind::Media)
+    } else if is(TS_EXTENSIONS) && is_transport_stream(&head(path)) {
         Some(Kind::Media)
     } else if ext == "lottie" || ext == "json" && is_lottie_json(path) {
         Some(Kind::Lottie)
@@ -56,10 +85,186 @@ pub(crate) fn kind(path: &Path) -> Option<Kind> {
 
 /// Checks the start of a `.json` file's contents; plain JSON is still opened as text.
 fn is_lottie_json(path: &Path) -> bool {
+    lottie::looks_like_lottie(&String::from_utf8_lossy(&head(path)))
+}
+
+/// The first 2 KB of a file; empty if it can't be read.
+fn head(path: &Path) -> Vec<u8> {
     use std::io::Read;
-    let mut head = [0; 2048];
-    let n = std::fs::File::open(path).and_then(|mut f| f.read(&mut head)).unwrap_or(0);
-    lottie::looks_like_lottie(&String::from_utf8_lossy(&head[..n]))
+    let mut head = Vec::new();
+    std::fs::File::open(path).and_then(|f| f.take(2048).read_to_end(&mut head)).ok();
+    head
+}
+
+/// Larger files aren't opened as text.
+const MAX_TEXT: u64 = 512 << 20;
+
+/// Whether the file can be read into an editor. Looks at its start only: reading all of a disk image or a
+/// database to find out would freeze the window and could run out of memory.
+pub(crate) fn opens_as_text(path: &Path) -> bool {
+    let head = head(path);
+    (head.is_empty() || is_text(&head)) && std::fs::metadata(path).is_ok_and(|m| m.len() <= MAX_TEXT)
+}
+
+/// Some extensions are shared with text formats (`.dts` is also a device tree source, `.rle` a Life
+/// pattern), and Git LFS leaves text pointers in place of media files.
+fn is_text(head: &[u8]) -> bool {
+    // An error without a length is a character cut off by the end of `head`.
+    !head.is_empty() && !head.contains(&0) && std::str::from_utf8(head).map_or_else(|e| e.error_len().is_none(), |_| true)
+}
+
+/// MPEG-TS packets start with `G` every 188 bytes (192 with timestamps in front, as in AVCHD).
+fn is_transport_stream(head: &[u8]) -> bool {
+    [(0, 188), (4, 192)].iter().any(|&(start, packet)| (0..4).all(|i| head.get(start + i * packet) == Some(&0x47)))
+}
+
+/// Side limit of a GPU texture; larger images are scaled down to it, otherwise they aren't drawn at all.
+const MAX_SIDE: u32 = 16384;
+
+/// Decoded image of an image tab.
+#[derive(Clone)]
+struct Picture {
+    image: Arc<RenderImage>,
+    /// Size of the file's image in pixels (`image` may be scaled down, see [`MAX_SIDE`]).
+    size: (f32, f32),
+    /// The file's bytes when it is an animation; played by [`AnimatedImage`].
+    animation: Option<Arc<[u8]>>,
+}
+
+/// Frames of a GIF, animated WebP or APNG, decoded one by one; `None` = a still image.
+fn animation_frames(bytes: &[u8]) -> Option<image::Frames<'_>> {
+    use image::codecs::{gif::GifDecoder, png::PngDecoder, webp::WebPDecoder};
+    use image::{AnimationDecoder, ImageFormat};
+    let reader = std::io::Cursor::new(bytes);
+    match image::guess_format(bytes).ok()? {
+        ImageFormat::Gif => Some(GifDecoder::new(reader).ok()?.into_frames()),
+        ImageFormat::WebP => Some(WebPDecoder::new(reader).ok()?).filter(|d| d.has_animation()).map(|d| d.into_frames()),
+        ImageFormat::Png => Some(PngDecoder::new(reader).ok()?).filter(|d| d.is_apng().unwrap_or(false)).and_then(|d| d.apng().ok()).map(|d| d.into_frames()),
+        _ => None,
+    }
+}
+
+fn render_image(frame: image::Frame) -> Arc<RenderImage> {
+    let mut pixels = frame.into_buffer();
+    pixels.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+    Arc::new(RenderImage::new(vec![image::Frame::new(pixels)]))
+}
+
+/// First frame of an animation with at least two frames. GPUI's own decoder keeps every frame in
+/// memory (a 700 KB GIF can take 600 MB), so animations never go through it.
+fn animated_picture(bytes: Vec<u8>) -> Option<Picture> {
+    let mut frames = animation_frames(&bytes)?;
+    let first = frames.next()?.ok()?;
+    frames.next()?.ok()?;
+    drop(frames);
+    let (w, h) = first.buffer().dimensions();
+    let mut picture = fit_texture(render_image(first), MAX_SIDE)?;
+    picture.animation = (w <= MAX_SIDE && h <= MAX_SIDE).then(|| bytes.into());
+    Some(picture)
+}
+
+/// A playing animation. Its thread decodes in a loop and waits as soon as two frames are ready, so memory
+/// doesn't depend on the length and a hidden tab, which takes no frames, costs nothing.
+struct AnimatedImage {
+    frames: mpsc::Receiver<(Arc<RenderImage>, Duration)>,
+    frame: Option<Arc<RenderImage>>,
+    /// When the next frame is shown.
+    due: Instant,
+    /// The next frame is already scheduled.
+    scheduled: bool,
+}
+
+impl AnimatedImage {
+    fn new(bytes: Arc<[u8]>) -> Self {
+        let (tx, frames) = mpsc::sync_channel(2);
+        let decode = move || {
+            loop {
+                let mut empty = true;
+                for frame in animation_frames(&bytes).into_iter().flatten().map_while(Result::ok) {
+                    let delay = frame_delay(frame.delay().into());
+                    if tx.send((render_image(frame), delay)).is_err() {
+                        return;
+                    }
+                    empty = false;
+                }
+                if empty {
+                    return;
+                }
+            }
+        };
+        // Without a thread the first frame stays.
+        std::thread::Builder::new().name("animation".into()).spawn(decode).ok();
+        Self { frames, frame: None, due: Instant::now(), scheduled: false }
+    }
+}
+
+/// Like browsers: frames without a usable delay are shown for 100 ms.
+fn frame_delay(delay: Duration) -> Duration {
+    if delay < Duration::from_millis(20) { Duration::from_millis(100) } else { delay }
+}
+
+/// Reads an image file with GPUI's decoders, falling back to TGA and the OS codecs.
+enum PictureLoader {}
+
+impl Asset for PictureLoader {
+    type Source = Arc<Path>;
+    type Output = Result<Picture, SharedString>;
+
+    fn load(path: Arc<Path>, cx: &mut App) -> impl Future<Output = Self::Output> + Send + 'static {
+        let gpui = ImageAssetLoader::load(Resource::Path(path.clone()), cx);
+        async move {
+            let ext = extension(&path);
+            let is = |list: &[&str]| list.contains(&ext.as_str());
+            if is(&["gif", "webp", "png", "apng"])
+                && let Some(picture) = std::fs::read(&path).ok().and_then(animated_picture)
+            {
+                return Ok(picture);
+            }
+            let image = if is(TGA_EXTENSIONS) {
+                let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+                let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Tga).map_err(|e| e.to_string())?;
+                render_image(image::Frame::new(image.into_rgba8()))
+            } else if is(RAW_EXTENSIONS) {
+                match os_decode(&path) {
+                    Ok(image) => image,
+                    Err(e) => gpui.await.map_err(|_| e)?,
+                }
+            } else {
+                match gpui.await {
+                    Ok(image) => image,
+                    Err(_) => os_decode(&path)?,
+                }
+            };
+            fit_texture(image, MAX_SIDE).ok_or_else(|| "The image is empty".into())
+        }
+    }
+}
+
+fn os_decode(path: &Path) -> Result<Arc<RenderImage>, String> {
+    let platform::image::Image { width, height, bgra } = platform::image::decode(path)?;
+    let buffer = image::RgbaImage::from_raw(width, height, bgra).ok_or("Failed to decode image")?;
+    Ok(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
+}
+
+/// Scale `image` down when a side is over `max`; `None` = no pixels.
+fn fit_texture(image: Arc<RenderImage>, max: u32) -> Option<Picture> {
+    if image.frame_count() == 0 {
+        return None;
+    }
+    let size = image.size(0);
+    let (w, h) = (size.width.0 as u32, size.height.0 as u32);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let size = (w as f32, h as f32);
+    if w <= max && h <= max {
+        return Some(Picture { image, size, animation: None });
+    }
+    let scale = max as f32 / w.max(h) as f32;
+    let side = |n: u32| ((n as f32 * scale).round() as u32).clamp(1, max);
+    let full = image::RgbaImage::from_raw(w, h, image.as_bytes(0)?.to_vec())?;
+    let small = image::imageops::thumbnail(&full, side(w), side(h));
+    Some(Picture { image: Arc::new(RenderImage::new(vec![image::Frame::new(small)])), size, animation: None })
 }
 
 /// The tab's Lottie animation: played in a loop, frames rendered at the size of the tab area.
@@ -151,6 +356,16 @@ pub(crate) struct AssetView {
     bytes: Option<u64>,
     /// Image scale; `None` = fit to the tab (not enlarged beyond the original size).
     zoom: Option<f32>,
+    /// Image size in pixels, once loaded. Kept here because event handlers may not touch the asset
+    /// cache: `Window::use_asset` panics outside rendering.
+    native: Option<(f32, f32)>,
+    /// Image drawn by the last render, still held by the GPU.
+    shown: Option<Arc<RenderImage>>,
+    animation: Option<AnimatedImage>,
+    /// When this tab was last rendered.
+    pub(crate) drawn: Instant,
+    /// Scroll position of a zoomed image.
+    scroll: ScrollHandle,
     /// Image area size at the last frame, for computing the "fit" scale.
     area: Rc<Cell<Size<gpui::Pixels>>>,
     playback: Option<Playback>,
@@ -164,7 +379,8 @@ pub(crate) struct AssetView {
 impl AssetView {
     pub(crate) fn new(path: PathBuf, kind: Kind, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Self {
         // Drop the old image cache, so a file changed on disk shows its latest version when reopened.
-        gpui::ImageSource::from(path.clone()).remove_asset(cx);
+        cx.remove_asset::<PictureLoader>(&path.as_path().into());
+        cx.on_release(|this, cx| this.unload(cx)).detach();
         let bytes = std::fs::metadata(&path).ok().map(|m| m.len());
         let playback = (kind == Kind::Media).then(|| Playback {
             player: Player::open(&path),
@@ -251,7 +467,54 @@ impl AssetView {
                 }),
             }
         });
-        Self { path, kind, bytes, zoom: None, area: Rc::default(), playback, lottie, backdrop: Backdrop::Checker, theme: theme.clone(), focus: cx.focus_handle() }
+        Self { path, kind, bytes, zoom: None, native: None, shown: None, animation: None, drawn: Instant::now(), scroll: ScrollHandle::new(), area: Rc::default(), playback, lottie, backdrop: Backdrop::Checker, theme: theme.clone(), focus: cx.focus_handle() }
+    }
+
+    /// Memory of the decoded image, zero when none is loaded.
+    pub(crate) fn image_bytes(&self) -> usize {
+        self.shown.as_ref().map_or(0, |i| i.size(0).width.0 as usize * i.size(0).height.0 as usize * 4)
+    }
+
+    /// Free the decoded image and everything on the GPU; the next render loads the image again. GPUI keeps
+    /// both until told otherwise (a 24 MP photo is 96 MB each).
+    pub(crate) fn unload(&mut self, cx: &mut App) {
+        cx.remove_asset::<PictureLoader>(&self.path.as_path().into());
+        let frames = [self.shown.take(), self.animation.take().and_then(|a| a.frame), self.playback.as_mut().and_then(|p| p.frame.take()), self.lottie.as_mut().and_then(|l| l.image.take())];
+        for image in frames.into_iter().flatten() {
+            cx.drop_image(image, None);
+        }
+    }
+
+    /// Show the next frame of the animation when it is due. Called on render, so a tab that isn't drawn stops.
+    fn schedule_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(animation) = &mut self.animation else { return };
+        if std::mem::replace(&mut animation.scheduled, true) {
+            return;
+        }
+        let wait = animation.due.saturating_duration_since(Instant::now());
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            while let Ok(false) = this.update_in(cx, |this, window, cx| this.next_frame(window, cx)) {
+                cx.background_executor().timer(Duration::from_millis(5)).await;
+            }
+        })
+        .detach();
+    }
+
+    /// `false` = the frame isn't decoded yet.
+    fn next_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(animation) = &mut self.animation else { return true };
+        let (frame, delay) = match animation.frames.try_recv() {
+            Ok(next) => next,
+            Err(e) => return e == mpsc::TryRecvError::Disconnected,
+        };
+        if let Some(old) = animation.frame.replace(frame) {
+            window.drop_image(old).ok();
+        }
+        animation.due = (animation.due + delay).max(Instant::now());
+        animation.scheduled = false;
+        cx.notify();
+        true
     }
 
     /// Player state for the render loop; `None` = nothing needs rendering (animation failed
@@ -391,13 +654,6 @@ impl AssetView {
 
     fn color(&self, key: &str) -> Hsla {
         rgba(self.theme.color(key)).into()
-    }
-
-    /// Original image size in pixels, once loaded.
-    fn dimensions(&self, window: &mut Window, cx: &mut App) -> Option<(f32, f32)> {
-        let image = window.use_asset::<ImgResourceLoader>(&Resource::Path(self.path.as_path().into()), cx)?.ok()?;
-        let size = image.size(0);
-        Some((size.width.0 as f32, size.height.0 as f32))
     }
 
     /// The scale currently shown: manual zoom, or the "fit" scale from the area size.
@@ -686,15 +942,40 @@ impl AssetView {
             .children(action)
     }
 
-    fn render_image(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn open_button(&self, cx: &Context<Self>) -> AnyElement {
+        self.button("asset-open", "Open in Default App", |this, cx| cx.open_with_system(&this.path), cx).into_any_element()
+    }
+
+    fn render_image(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let reduce = cx.reduce_motion();
-        let dims = self.dimensions(window, cx);
+        let picture = match window.use_asset::<PictureLoader>(&self.path.as_path().into(), cx) {
+            Some(Err(error)) => return self.failure(&error, Some(self.open_button(cx))),
+            Some(Ok(picture)) => Some(picture),
+            None => None,
+        };
+        let dims = picture.as_ref().map(|p| p.size);
+        self.native = dims;
+        self.shown = picture.as_ref().map(|p| p.image.clone());
+        match picture.as_ref().and_then(|p| p.animation.clone()).filter(|_| !reduce) {
+            Some(bytes) => {
+                self.animation.get_or_insert_with(|| AnimatedImage::new(bytes));
+                self.schedule_frame(window, cx);
+            }
+            None => self.animation = None,
+        }
         let scale = dims.map(|d| self.scale(d));
         let area = self.area.clone();
-        let picture = img(self.path.clone()).with_fallback(|| div().child("Failed to load image").into_any_element());
-        let content = match (dims, scale) {
-            (Some((w, h)), Some(s)) => enter(self.stage_box(w * s, h * s, Some(self.backdrop), picture.size_full().object_fit(ObjectFit::Fill).into_any_element()), "asset-stage-in", 14., 480, reduce),
-            _ => picture.size_full().object_fit(ObjectFit::ScaleDown).into_any_element(),
+        // At least as large as the area (the image sits in the center), and as large as the image: one that
+        // sticks out of a centering box on the left can't be scrolled to.
+        let (area_w, area_h): (f32, f32) = (area.get().width.into(), area.get().height.into());
+        let (canvas_w, canvas_h) = dims.zip(scale).map_or((area_w, area_h), |((w, h), s)| (area_w.max(w * s), area_h.max(h * s)));
+        let content = match (picture, scale) {
+            (Some(Picture { image, size: (w, h), .. }), Some(s)) => {
+                let image = self.animation.as_ref().and_then(|a| a.frame.clone()).unwrap_or(image);
+                let picture = img(image).size_full().object_fit(ObjectFit::Fill).into_any_element();
+                enter(self.stage_box(w * s, h * s, Some(self.backdrop), picture), "asset-stage-in", 14., 480, reduce)
+            }
+            _ => div().into_any_element(),
         };
         let mut facts = Vec::new();
         if let Some((w, h)) = dims {
@@ -710,9 +991,9 @@ impl AssetView {
         let dock = self.dock(
             false,
             vec![
-                self.icon_button("asset-zoom-out", Icon::Minus, &format!("Zoom Out ({}Scroll)", crate::secondary_prefix())).on_click(cx.listener(|this, _, w, cx| this.zoom_by(1. / 1.25, w, cx))).into_any_element(),
+                self.icon_button("asset-zoom-out", Icon::Minus, &format!("Zoom Out ({}Scroll)", crate::secondary_prefix())).on_click(cx.listener(|this, _, _, cx| this.zoom_by(1. / 1.25, None, cx))).into_any_element(),
                 self.readout(scale.map_or_else(String::new, |s| format!("{:.0}%", s * 100.)), 44., false).into_any_element(),
-                self.icon_button("asset-zoom-in", Icon::Plus, &format!("Zoom In ({}Scroll)", crate::secondary_prefix())).on_click(cx.listener(|this, _, w, cx| this.zoom_by(1.25, w, cx))).into_any_element(),
+                self.icon_button("asset-zoom-in", Icon::Plus, &format!("Zoom In ({}Scroll)", crate::secondary_prefix())).on_click(cx.listener(|this, _, _, cx| this.zoom_by(1.25, None, cx))).into_any_element(),
                 self.divider(),
                 fit.into_any_element(),
                 actual.into_any_element(),
@@ -731,26 +1012,34 @@ impl AssetView {
                         .relative()
                         .size_full()
                         .overflow_scroll()
-                        .on_scroll(cx.listener(move |this, e: &ScrollEvent, window, cx| {
+                        .track_scroll(&self.scroll)
+                        .on_scroll(cx.listener(move |this, e: &ScrollEvent, _, cx| {
                             if !e.modifiers.secondary(cx) {
                                 return;
                             }
                             let dy: f32 = e.delta.pixel_delta(px(20.)).y.into();
                             let factor = if dy > 0. { 1.1 } else if dy < 0. { 1. / 1.1 } else { return };
-                            this.zoom_by(factor, window, cx);
+                            this.zoom_by(factor, Some(e.position), cx);
                             cx.stop_propagation();
                         }))
                         .child(canvas(move |bounds, _, _| area.set(bounds.size), |_, _, _, _| {}).absolute().size_full())
-                        .child(div().min_w_full().min_h_full().when(self.zoom.is_none(), |d| d.size_full()).flex().items_center().justify_center().child(content)),
+                        .child(div().when_else(self.zoom.is_none(), |d| d.size_full(), |d| d.w(px(canvas_w)).h(px(canvas_h))).flex().items_center().justify_center().child(content)),
                 ),
             )
             .child(dock)
     }
 
-    /// Multiply the scale currently shown (fit or manual) by `factor`.
-    fn zoom_by(&mut self, factor: f32, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dims) = self.dimensions(window, cx) else { return };
-        self.zoom = Some((self.scale(dims) * factor).clamp(0.05, 32.));
+    /// Multiply the scale currently shown (fit or manual) by `factor`, keeping the image point under
+    /// `anchor` (window coordinates; `None` = center of the area) in place.
+    fn zoom_by(&mut self, factor: f32, anchor: Option<Point<Pixels>>, cx: &mut Context<Self>) {
+        let Some(dims) = self.native else { return };
+        let old = self.scale(dims);
+        let new = (old * factor).clamp(0.05, 32.);
+        self.zoom = Some(new);
+        let (view, offset) = (self.scroll.bounds(), self.scroll.offset());
+        let at = anchor.unwrap_or_else(|| view.center()) - view.origin;
+        let axis = |at: Pixels, offset: Pixels, area: Pixels, side: f32| px(zoom_offset(at.into(), offset.into(), area.into(), side * old, side * new));
+        self.scroll.set_offset(point(axis(at.x, offset.x, view.size.width, dims.0), axis(at.y, offset.y, view.size.height, dims.1)));
         cx.notify();
     }
 
@@ -763,7 +1052,7 @@ impl AssetView {
             // Ember glow and sparks move smoothly while playing.
             window.request_animation_frame();
         }
-        let open = self.button("asset-open", "Open in Default App", |this, cx| cx.open_with_system(&this.path), cx).into_any_element();
+        let open = self.open_button(cx);
         if let Some(error) = &status.error {
             return self.failure(error, Some(open));
         }
@@ -984,16 +1273,22 @@ fn paint_backdrop(bounds: Bounds<Pixels>, backdrop: Backdrop, base: Hsla, alt: H
         return;
     }
     let (w, h): (f32, f32) = (bounds.size.width.into(), bounds.size.height.into());
-    for (x, y) in checker_cells(w, h) {
+    // Only the visible part: a photo at 32x would be tens of millions of squares.
+    let visible = window.content_mask().bounds.intersect(&bounds);
+    let from = visible.origin - bounds.origin;
+    let visible = Bounds::new(point(from.x.into(), from.y.into()), gpui::size(visible.size.width.into(), visible.size.height.into()));
+    for (x, y) in checker_cells(w, h, visible) {
         let cell = gpui::size(px(CHECKER.min(w - x)), px(CHECKER.min(h - y)));
         window.paint_quad(gpui::fill(Bounds::new(bounds.origin + point(px(x), px(y)), cell), alt));
     }
 }
 
-/// Top-left corners of the dark checkerboard squares covering `w`×`h` (the first square is light).
-fn checker_cells(w: f32, h: f32) -> impl Iterator<Item = (f32, f32)> {
-    let (cols, rows) = ((w / CHECKER).ceil().max(0.) as u32, (h / CHECKER).ceil().max(0.) as u32);
-    (0..rows).flat_map(move |r| (0..cols).filter(move |c| (r + c) % 2 == 1).map(move |c| (c as f32 * CHECKER, r as f32 * CHECKER)))
+/// Top-left corners of the dark checkerboard squares of a `w`×`h` plane (the first square is light) that
+/// touch its `visible` part.
+fn checker_cells(w: f32, h: f32, visible: Bounds<f32>) -> impl Iterator<Item = (f32, f32)> {
+    let range = |from: f32, len: f32, max: f32| (from / CHECKER).floor().max(0.) as u32..((from + len).min(max) / CHECKER).ceil().max(0.) as u32;
+    let (cols, rows) = (range(visible.origin.x, visible.size.width, w), range(visible.origin.y, visible.size.height, h));
+    rows.flat_map(move |r| cols.clone().filter(move |c| (r + c) % 2 == 1).map(move |c| (c as f32 * CHECKER, r as f32 * CHECKER)))
 }
 
 /// Size `native` scaled up/down to fit `area` (aspect ratio kept); area not yet
@@ -1030,6 +1325,14 @@ fn fit_scale(dims: (f32, f32), area: (f32, f32)) -> f32 {
     (area.0 / dims.0).min(area.1 / dims.1).min(1.)
 }
 
+/// Scroll offset (≤ 0) along one axis after an image goes from `old` to `new` pixels long in an `area`, so the
+/// point at `at` stays put. An image shorter than the area is centered.
+fn zoom_offset(at: f32, offset: f32, area: f32, old: f32, new: f32) -> f32 {
+    let margin = |len: f32| (area - len).max(0.) / 2.;
+    let fraction = ((at - offset - margin(old)) / old).clamp(0., 1.);
+    (at - fraction * new - margin(new)).clamp((area - new).min(0.), 0.)
+}
+
 fn format_size(bytes: u64) -> String {
     match bytes {
         b if b < 1024 => format!("{b} B"),
@@ -1046,10 +1349,20 @@ impl Focusable for AssetView {
 
 impl Render for AssetView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.drawn = Instant::now();
         let body = match self.kind {
             Kind::Image => self.render_image(window, cx).into_any_element(),
             Kind::Media => self.render_media(window, cx).into_any_element(),
             Kind::Lottie => self.render_lottie(cx).into_any_element(),
+            // Revealed rather than opened: opening an `.exe` would run it.
+            Kind::Binary => {
+                let reveal = self.button("asset-reveal", format!("Reveal in {}", platform::FILE_MANAGER), |this, cx| cx.reveal_path(&this.path), cx).into_any_element();
+                let reason = match self.bytes {
+                    Some(bytes) if bytes > MAX_TEXT => format!("This file is too large to open as text ({})", format_size(bytes)),
+                    _ => "This file can't be shown: it is binary or uses a text encoding other than UTF-8".into(),
+                };
+                self.failure(&reason, Some(reveal)).into_any_element()
+            }
         };
         div()
             .track_focus(&self.focus)
@@ -1096,10 +1409,99 @@ mod tests {
     }
 
     #[test]
+    fn kind_from_contents() {
+        let dir = std::env::temp_dir().join(format!("tubruk-kind-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let kind_of = |name: &str, bytes: &[u8]| {
+            std::fs::write(dir.join(name), bytes).unwrap();
+            kind(&dir.join(name))
+        };
+        let packets = |start: usize, packet: usize| {
+            let mut ts = vec![0xff; start + packet * 5];
+            (0..5).for_each(|i| ts[start + i * packet] = 0x47);
+            ts
+        };
+        assert_eq!(kind_of("video.ts", &packets(0, 188)), Some(Kind::Media));
+        assert_eq!(kind_of("camera.MTS", &packets(4, 192)), Some(Kind::Media));
+        assert_eq!(kind_of("main.ts", b"Good: export const x = 1;"), None);
+        assert_eq!(kind_of("module.mts", b""), None);
+        assert_eq!(kind_of("board.dts", b"/dts-v1/;"), None, "device tree source");
+        assert_eq!(kind_of("sound.dts", &[0x7f, 0xfe, 0x80, 0x01]), Some(Kind::Media));
+        assert_eq!(kind_of("lfs.heic", b"version https://git-lfs.github.com/spec/v1"), None);
+        assert!(is_text(&"é".repeat(2048).as_bytes()[..2047]), "character cut off at the end");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn large_images_are_scaled_to_the_texture_limit() {
+        let image = |w, h| Arc::new(RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(w, h))]));
+        let picture = fit_texture(image(400, 2), 100).unwrap();
+        assert_eq!(picture.size, (400., 2.), "the size shown is still the file's");
+        assert_eq!((picture.image.size(0).width.0, picture.image.size(0).height.0), (100, 1));
+        assert_eq!(fit_texture(image(100, 50), 100).unwrap().image.size(0).width.0, 100);
+        assert!(fit_texture(image(0, 5), 100).is_none());
+        assert!(fit_texture(Arc::new(RenderImage::new(Vec::<image::Frame>::new())), 100).is_none());
+    }
+
+    #[test]
+    fn animations_are_decoded_frame_by_frame() {
+        let encode = |frames: u8| {
+            let mut gif = Vec::new();
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif);
+            encoder.set_repeat(image::codecs::gif::Repeat::Infinite).unwrap();
+            for i in 0..frames {
+                let pixels = image::RgbaImage::from_pixel(4, 2, image::Rgba([i * 100, 0, 0, 255]));
+                encoder.encode_frame(image::Frame::from_parts(pixels, 0, 0, image::Delay::from_numer_denom_ms(50, 1))).unwrap();
+            }
+            drop(encoder);
+            gif
+        };
+        assert!(animated_picture(encode(1)).is_none(), "one frame is a still image");
+        assert!(animated_picture(b"not an image".to_vec()).is_none());
+        let picture = animated_picture(encode(2)).unwrap();
+        assert_eq!((picture.size, picture.image.frame_count()), ((4., 2.), 1));
+
+        // Loops: red (BGRA order) of frames 0, 1, 0, 1.
+        let animation = AnimatedImage::new(picture.animation.unwrap());
+        let next = || animation.frames.recv_timeout(Duration::from_secs(5)).unwrap();
+        let red: Vec<u8> = (0..4).map(|_| next().0.as_bytes(0).unwrap()[2]).collect();
+        assert!(red[0] < 20 && red[1] > 80 && red[2] < 20 && red[3] > 80, "{red:?}");
+        assert_eq!(next().1, Duration::from_millis(50));
+        assert_eq!(frame_delay(Duration::ZERO), Duration::from_millis(100));
+    }
+
+    #[test]
+    fn binary_and_huge_files_are_not_read_as_text() {
+        let dir = std::env::temp_dir().join(format!("tubruk-text-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = |name: &str, bytes: &[u8]| {
+            std::fs::write(dir.join(name), bytes).unwrap();
+            opens_as_text(&dir.join(name))
+        };
+        assert!(text("a.rs", b"fn main() {}") && text("empty", b""));
+        assert!(!text("disk.iso", &[0; 4096]) && !text("latin1.txt", b"caf\xe9 au lait"));
+        std::fs::File::create(dir.join("huge.log")).unwrap().set_len(MAX_TEXT + 1).unwrap();
+        assert!(!opens_as_text(&dir.join("huge.log")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn fit_never_upscales() {
         assert_eq!(fit_scale((100., 50.), (800., 600.)), 1.);
         assert_eq!(fit_scale((2000., 1000.), (1000., 1000.)), 0.5);
         assert_eq!(fit_scale((1000., 4000.), (1000., 1000.)), 0.25);
+    }
+
+    #[test]
+    fn zoom_keeps_the_point_under_the_cursor() {
+        // Fits in the area, then larger: the middle stays in the middle.
+        assert_eq!(zoom_offset(50., 0., 100., 80., 200.), -50.);
+        // Already scrolled: image pixel 60 of 200 is under the cursor, so 120 of 400 is afterwards.
+        assert_eq!(zoom_offset(10., -50., 100., 200., 400.).round(), -110.);
+        // Left and right edges stay reachable, and an image that fits isn't scrolled.
+        assert_eq!(zoom_offset(0., 0., 100., 200., 400.), 0.);
+        assert_eq!(zoom_offset(100., -100., 100., 200., 400.), -300.);
+        assert_eq!(zoom_offset(100., -100., 100., 200., 50.), 0.);
     }
 
     #[test]
@@ -1134,8 +1536,16 @@ mod tests {
         assert_eq!(contain((100., 50.), (40., 40.)), (40., 20.));
         assert_eq!(contain((100., 50.), (0., 0.)), (100., 50.));
         // 3x2 squares: dark squares only at (1,0), (0,1), (2,1); clipped edge squares still count.
-        let cells: Vec<_> = checker_cells(CHECKER * 2.5, CHECKER * 2.).collect();
+        let visible = |x, y, w, h| Bounds::new(point(x, y), gpui::size(w, h));
+        let (w, h) = (CHECKER * 2.5, CHECKER * 2.);
+        let cells: Vec<_> = checker_cells(w, h, visible(0., 0., w, h)).collect();
         assert_eq!(cells, vec![(CHECKER, 0.), (0., CHECKER), (CHECKER * 2., CHECKER)]);
+        // Only squares touching the visible part, still aligned to the whole plane.
+        let cells: Vec<_> = checker_cells(w, h, visible(CHECKER * 1.5, CHECKER * 1.5, CHECKER, CHECKER)).collect();
+        assert_eq!(cells, vec![(CHECKER * 2., CHECKER)]);
+        // A 6000x4000 photo at 32x stays cheap to draw.
+        assert!(checker_cells(192_000., 128_000., visible(90_000., 60_000., 1920., 1080.)).count() < 10_000);
+        assert_eq!(checker_cells(w, h, visible(0., 0., 0., 0.)).count(), 0);
     }
 
     #[test]

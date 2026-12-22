@@ -9,6 +9,8 @@ pub mod app_lifecycle;
 pub mod audio;
 #[cfg(feature = "crash")]
 pub mod crash;
+#[cfg(feature = "image")]
+pub mod image;
 #[cfg(feature = "media")]
 pub mod media;
 #[cfg(feature = "overlay")]

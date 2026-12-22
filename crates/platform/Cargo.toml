@@ -38,6 +38,8 @@ overlay = ["dep:raw-window-handle", "dep:windows"]
 media = ["dep:windows", "dep:serde_json", "dep:base64"]
 # Feature `video`: local file video/audio player (Media Foundation Media Engine, macOS AVPlayer, `src/video.rs`).
 video = ["dep:windows", "dep:windows-core", "dep:objc2"]
+# Feature `image`: image decoding with the OS codecs (Windows WIC, `src/image.rs`).
+image = ["dep:windows"]
 # Feature `audio`: sound tap (WASAPI loopback) + FFT for the spectrum (`src/audio.rs`).
 audio = ["dep:windows", "dep:windows-core"]
 # Feature `crash`: minidump + `crash.log` report for native crashes outside Rust panics (`src/crash.rs`).
