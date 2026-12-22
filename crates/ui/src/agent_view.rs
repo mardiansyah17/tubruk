@@ -38,6 +38,7 @@ mod codex_chat;
 mod dialog;
 mod edit_diff;
 mod mascot;
+mod tasks;
 use edit_diff::EditDiff;
 use std::ops::Range;
 use std::rc::Rc;
@@ -45,6 +46,7 @@ pub(crate) use agent::Agent;
 use agent::Session;
 use claude_manage::Page;
 use dialog::{DIALOG_COMMANDS, Dialog};
+use tasks::{TaskPanel, is_agent};
 
 /// Selectable modes: value for the CLI, label, description, and icon.
 type Mode = (&'static str, &'static str, &'static str, Icon);
@@ -534,6 +536,8 @@ fn tool_glyph(name: &str) -> Icon {
         "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "Delete" | "Patch" => Icon::FileCode,
         "WebFetch" => Icon::Preview,
         "Task" | "Agent" => Icon::Sparkle,
+        "Workflow" | "ListAgents" => Icon::ListTree,
+        "Wait" => Icon::Clock,
         "TodoWrite" => Icon::ListFlat,
         "ExitPlanMode" => Icon::Lightbulb,
         "AskUserQuestion" => Icon::Info,
@@ -605,6 +609,7 @@ enum Menu {
 enum Overlay {
     Dialog(Dialog),
     Page(Page),
+    Tasks(TaskPanel),
 }
 
 /// Image viewed full-size along with its original size (pixels; `None` if the format is unknown).
@@ -646,7 +651,7 @@ struct Tool {
     other: Vec<Option<Entity<EditorView>>>,
     /// `AskUserQuestion`: the question currently showing; questions are answered one at a time.
     step: usize,
-    /// `ExitPlanMode`: its plan, already parsed as markdown.
+    /// `ExitPlanMode`: its plan; subagent: its final report; already parsed as markdown.
     plan: Vec<Md>,
     /// Tools called by this tool's subagent (`Agent`/`Task`).
     children: Vec<Tool>,
@@ -668,6 +673,14 @@ impl Tool {
         // Diffs and shell commands are visible immediately like in the extension; other tools are opened manually.
         let open = matches!(name.as_str(), "Edit" | "MultiEdit" | "Write" | "Patch") || is_shell(&name);
         Self { id, name, input, result: None, permission, open, touched: false, picked: vec![Vec::new(); questions], other: vec![None; questions], step: 0, plan, children: Vec::new(), original: None, live: String::new(), diff: RefCell::default() }
+    }
+
+    fn finish(&mut self, content: String, is_error: bool, original: Option<String>) {
+        if is_agent(&self.name) && !is_error && !content.trim().is_empty() {
+            self.plan = markdown::parse(&content);
+        }
+        self.result = Some((content, is_error));
+        self.original = original;
     }
 
     /// Edit/MultiEdit/Write diff for the chat card. Real line numbers if the file content is known:
@@ -964,9 +977,13 @@ pub(crate) struct AgentView {
     mascot: std::rc::Rc<RefCell<mascot::Mascot>>,
     /// The last turn has finished: the next text becomes a new entry.
     sealed: bool,
-    /// CLI background tasks still running: (description, start in Unix ms).
-    background: Vec<(String, i64)>,
-    /// Ticks every second for the background task duration in the composer chip.
+    /// Subagents, background commands, and workflows of this conversation, in the order they started.
+    tasks: Vec<agent_protocol::TaskUpdate>,
+    /// Dialog with the agent map or the details of one task.
+    task_panel: Option<TaskPanel>,
+    /// Width of the chat at the last render (see [`Self::measure`]); 0 = not laid out yet.
+    width: f32,
+    /// Ticks every second for the running time of tasks in the composer pill and the task dialog.
     clock: anim::Ticker,
     /// Animation ticks for the composer border and mascot, to `pulse`.
     ambient: anim::Ticker,
@@ -1131,7 +1148,9 @@ impl AgentView {
             typed: (String::new(), None),
             ambient: anim::Ticker::default(),
             shine: anim::Ticker::default(),
-            background: Vec::new(),
+            tasks: Vec::new(),
+            task_panel: None,
+            width: 0.,
             sealed: false,
             clock: anim::Ticker::default(),
             transcript,
@@ -1284,7 +1303,8 @@ impl AgentView {
     fn start(&mut self, cx: &mut Context<Self>) {
         self.generation += 1;
         self.suggestion = None;
-        self.background.clear();
+        // Tasks belong to the process that ran them.
+        tasks::stop(&mut self.tasks, tasks::now_ms(), |_| true);
         let generation = self.generation;
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
         let send = move |e| {
@@ -1426,8 +1446,7 @@ impl AgentView {
             }
             Event::ToolResult { tool_use_id, content, is_error, original, .. } => {
                 if let Some(t) = self.tool_mut(&tool_use_id) {
-                    t.result = Some((content, is_error));
-                    t.original = original;
+                    t.finish(content, is_error, original);
                 }
             }
             Event::Permission(request) => match self.tool_mut(&request.tool_use_id) {
@@ -1444,8 +1463,16 @@ impl AgentView {
             }
             // Codex: new account after login finished.
             // Codex: the history of the resumed thread has fully arrived.
-            Event::Other(v) if v["type"] == "history_loaded" => self.loading = false,
-            Event::Other(v) if v["type"] == "background_tasks" => self.background = background_tasks(&v["tasks"]),
+            Event::Other(v) if v["type"] == "history_loaded" => {
+                self.loading = false;
+                tasks::stop(&mut self.tasks, tasks::now_ms(), |_| true);
+            }
+            Event::Task(update) => {
+                // In a saved session only this tells that a new turn follows: a task that ended woke the agent.
+                self.sealed |= !self.busy && !update.is_working();
+                self.on_task(*update);
+            }
+            Event::TasksRunning(running) => tasks::sync_running(&mut self.tasks, running, tasks::now_ms()),
             Event::Other(v) if v["type"] == "prompt_suggestion" => {
                 self.suggestion = v["suggestion"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
             }
@@ -1489,6 +1516,8 @@ impl AgentView {
                 self.sealed = true;
                 self.status = None;
                 self.last_reply = Some(Instant::now());
+                // Agents the turn was waiting for ended with it (interrupted).
+                tasks::stop(&mut self.tasks, tasks::now_ms(), |t| t.background != Some(true) && t.parent.is_none());
                 // A CLI error is sometimes already shown as a `<synthetic>` message with the same text.
                 let shown = matches!(self.entries.last(), Some(Entry::Text { text: t, .. }) if t.trim() == text.trim());
                 if is_error && !shown {
@@ -1501,6 +1530,7 @@ impl AgentView {
                 self.loading = false;
                 self.status = None;
                 self.clear_permissions(None);
+                tasks::stop(&mut self.tasks, tasks::now_ms(), |_| true);
                 let name = self.agent.name();
                 self.entries.push(Entry::Error(match stderr.is_empty() {
                     true => format!("{name} stopped. Send a message to continue this session."),
@@ -1535,6 +1565,8 @@ impl AgentView {
         self.list_generation += 1;
         self.entries.clear();
         self.queued.clear();
+        self.tasks.clear();
+        self.task_panel = None;
         self.rewinding = None;
         self.busy = false;
         self.status = None;
@@ -1569,6 +1601,7 @@ impl AgentView {
     /// input box.
     fn restart_at(&mut self, index: usize, parent: Option<String>, text: String, cx: &mut Context<Self>) {
         self.entries.truncate(index);
+        self.prune_tasks();
         self.queued.clear();
         self.session = None;
         if parent.is_none() {
@@ -1846,10 +1879,11 @@ impl AgentView {
 
     /// Close the open dialog or management page; its content leaves with an animation.
     fn close_overlay(&mut self) -> bool {
-        let closed = match (self.dialog.take(), self.page.take()) {
-            (Some(d), _) => Overlay::Dialog(d),
-            (None, Some(p)) => Overlay::Page(p),
-            (None, None) => return false,
+        let closed = match (self.dialog.take(), self.page.take(), self.task_panel.take()) {
+            (Some(d), ..) => Overlay::Dialog(d),
+            (None, Some(p), _) => Overlay::Page(p),
+            (None, None, Some(t)) => Overlay::Tasks(t),
+            (None, None, None) => return false,
         };
         self.closing_overlay = Some(anim::Closing::new(closed));
         true
@@ -2018,7 +2052,7 @@ impl AgentView {
 
     /// Open the file change of tool `tool_id` as a diff tab in the workspace.
     fn open_diff(&mut self, tool_id: &str, cx: &mut Context<Self>) {
-        let Some(tool) = self.tool_mut(tool_id) else { return };
+        let Some(tool) = self.shown_tool_mut(tool_id) else { return };
         let (name, input, original, pending) = (tool.name.clone(), tool.input.clone(), tool.original.clone(), tool.permission.is_some());
         let Some(path) = input["file_path"].as_str().map(|p| self.cwd.join(p)) else { return };
         let current = || std::fs::read_to_string(&path).ok();
@@ -2653,7 +2687,7 @@ impl AgentView {
             }))
     }
 
-    fn code_box(&self, text: String) -> Div {
+    fn code_box(&self, text: impl IntoElement) -> Div {
         div()
             .rounded(px(8.))
             .border_1()
@@ -2762,11 +2796,16 @@ impl AgentView {
         let p = self.palette();
         let muted = self.color("descriptionForeground");
         let reduce = cx.reduce_motion();
+        let task = self.task_of(&tool.id);
+        // A task goes on after its tool call returned (background) and after the turn ended.
+        let running = tool.result.is_none() || task.is_some_and(|t| t.is_working());
+        let agent = is_agent(&tool.name);
         let pulse = |color: Rgba, key: &str| -> AnyElement {
-            div()
-                .size(px(7.))
-                .rounded_full()
-                .bg(color)
+            let dot = div().size(px(7.)).rounded_full().bg(color);
+            if !self.busy {
+                return dot.into_any_element();
+            }
+            dot
                 .with_animation(
                     SharedString::from(format!("{key}-{}", tool.id)),
                     anim::looped(Duration::from_millis(1100)),
@@ -2777,6 +2816,9 @@ impl AgentView {
         // Status: pulsing while running/waiting for permission, check or cross afterwards.
         let status = match (&tool.result, &tool.permission) {
             (_, Some(_)) => pulse(self.color("editorWarning.foreground"), "tool-wait"),
+            (Some(_), _) if running => pulse(rgba(p.accent), "tool-run"),
+            (Some(_), _) if task.is_some_and(|t| t.state == Some(agent_protocol::TaskState::Stopped)) => icon(Icon::Stop, 11., muted).into_any_element(),
+            (Some(_), _) if task.is_some_and(|t| t.state == Some(agent_protocol::TaskState::Failed)) => icon(Icon::X, 12., self.color("errorForeground")).into_any_element(),
             (Some((_, true)), _) => icon(Icon::X, 12., self.color("errorForeground")).into_any_element(),
             (Some(_), _) => icon(Icon::Check, 12., self.color("gitDecoration.addedResourceForeground")).into_any_element(),
             (None, None) => pulse(rgba(p.accent), "tool-run"),
@@ -2793,7 +2835,7 @@ impl AgentView {
         let diff = tool.edit_diff();
         // Tools on the timeline (not subagent steps) are shown like the VS Code extension.
         let shell = !nested && is_shell(&tool.name);
-        let header = if !nested { self.tool_header(tool, diff.as_deref(), cx) } else { div()
+        let header = if !nested { self.tool_header(tool, task, diff.as_deref(), cx) } else { div()
             .id(SharedString::from(format!("tool-{}", tool.id)))
             .flex()
             .items_center()
@@ -2806,7 +2848,8 @@ impl AgentView {
             .child(div().flex_1().min_w_0().truncate().text_size(self.fs(12.5)).text_color(muted).child(tool_summary(&tool.input, &self.cwd)))
         };
         let header = header
-            .when(!tool.children.is_empty() && tool.result.is_some() && !tool.open, |d| {
+            .children(self.task_links(&tool.id, cx))
+            .when(!tool.children.is_empty() && !running && !tool.open && task.is_none(), |d| {
                 let n = tool.children.len();
                 d.child(div().flex_none().text_size(self.fs(12.)).text_color(muted).child(format!("{n} tool use{}", if n == 1 { "" } else { "s" })))
             })
@@ -2841,7 +2884,7 @@ impl AgentView {
                 d.opacity(if tool.open { 0.75 } else { 0.3 }).group_hover(SharedString::from(format!("tool-head-{}", tool.id)), |s| s.opacity(1.))
             }).child(chevron))
             .on_click(cx.listener(move |this, _, _, cx| {
-                let Some(t) = this.tool_mut(&id) else { return };
+                let Some(t) = this.shown_tool_mut(&id) else { return };
                 t.open = !t.open;
                 t.touched = true;
                 match t.open {
@@ -2851,10 +2894,22 @@ impl AgentView {
                 cx.notify();
             }));
         // A successful Edit/Write result is represented by its diff; shell output is in its card.
-        let result = tool.result.as_ref().filter(|(_, error)| open && !shell && (diff.is_none() || *error)).map(|(text, error)| {
+        let result = tool.result.as_ref().filter(|(_, error)| open && !shell && (diff.is_none() || *error)).and_then(|(text, error)| {
+            // A subagent's report reads like an answer, not like tool output.
+            if !tool.plan.is_empty() && agent {
+                return Some(self.card().p_3().child(self.render_markdown(&format!("report-{}", tool.id), &tool.plan, cx)));
+            }
+            let failure = task.filter(|_| text.trim().is_empty()).map(|t| t.error.as_deref().filter(|_| !running));
+            let (text, error) = match failure {
+                Some(failure) => (failure?, true),
+                None => (text.as_str(), *error),
+            };
             let text = clip_lines(if text.is_empty() { "(no output)" } else { text });
-            self.code_box(text).when(*error, |d| d.text_color(self.color("errorForeground")))
+            Some(self.code_box(text).when(error, |d| d.text_color(self.color("errorForeground"))))
         });
+        // The start of the report while the card is closed.
+        let report = (agent && !open && !running && !nested).then(|| tool.result.as_ref().filter(|(text, error)| !error && !text.trim().is_empty()).map(|(text, _)| text.as_str()).or(task.and_then(|t| t.report.as_deref()))).flatten();
+        let preview_line = report.map(|r| div().truncate().text_size(self.fs(12.5)).text_color(muted).child(tasks::preview_line(r)));
         // Output of a still-running command shows even when its card is closed: just the tail.
         let streaming = tool.result.is_none() && !tool.live.trim().is_empty();
         let live = (streaming && !shell).then(|| self.code_box(tail_lines(&tool.live, LIVE_LINES)));
@@ -2877,11 +2932,13 @@ impl AgentView {
             "AskUserQuestion" if tool.input["answers"].is_object() => Some(self.render_answers(&tool.input)),
             _ => None,
         };
-        let show_input = special.is_none() && (open || tool.permission.is_some() || (shell && streaming));
+        // A subagent's input is its prompt; its type and description are in the header.
+        let prompt = agent.then(|| tool.input["prompt"].as_str().unwrap_or_default());
+        let show_input = special.is_none() && prompt.is_none_or(|p| !p.is_empty()) && (open || tool.permission.is_some() || (shell && streaming));
         let detail = show_input.then(|| match (&diff, shell) {
             (Some(d), _) => self.render_diff_card(tool, d, cx),
             (None, true) => self.shell_card(tool, cx),
-            (None, false) => self.code_box(input_text(&tool.input)),
+            (None, false) => self.code_box(prompt.map_or_else(|| input_text(&tool.input), |p| clip_lines_to(p, SHELL_LINES))),
         });
         let permission = tool.permission.as_ref().filter(|_| special.is_none()).map(|p| {
             let (allow, always, deny) = (tool.id.clone(), tool.id.clone(), tool.id.clone());
@@ -2932,8 +2989,12 @@ impl AgentView {
                 |d, t| d.opacity(t).mt(px(6. * (1. - t))),
             )
         });
-        // Subagent steps are visible while running; after finishing only when its card is opened.
-        let steps = (!tool.children.is_empty() && (open || tool.result.is_none())).then(|| {
+        // Subagent steps are visible while running (the latest, and any that wait for permission); after
+        // finishing only when its card is opened.
+        let steps = (!tool.children.is_empty() && (open || running)).then(|| {
+            let from = if agent && !open { tool.children.len().saturating_sub(LIVE_STEPS) } else { 0 };
+            let hidden = tool.children[..from].iter().filter(|c| !c.waiting()).count();
+            let shown = tool.children.iter().enumerate().filter(move |(i, c)| *i >= from || c.waiting()).map(|(_, c)| c);
             div()
                 .flex()
                 .flex_col()
@@ -2943,7 +3004,8 @@ impl AgentView {
                 .border_l_1()
                 .border_color(self.faint("widget.border", 0.8))
                 // Per-file edits in a Codex `Patch` are shown like a normal Edit (header + diff card).
-                .children(tool.children.iter().map(|c| self.render_tool(c, tool.name != "Patch", cx)))
+                .when(hidden > 0, |d| d.child(div().pl_1().text_size(self.fs(12.)).text_color(muted).child(format!("+{hidden} earlier step{}", if hidden == 1 { "" } else { "s" }))))
+                .children(shown.map(|c| self.render_tool(c, tool.name != "Patch", cx)))
         });
         // Images created by the agent are shown to the user too, even when the card is closed.
         let preview = tool_image(&tool.name, &tool.input, tool.result.as_ref(), &self.cwd).map(|path| {
@@ -2978,7 +3040,7 @@ impl AgentView {
             (false, false) => self.card().p_3().child(s),
         });
         let has_body =
-            special.is_some() || detail.is_some() || steps.is_some() || result.is_some() || live.is_some() || permission.is_some() || preview.is_some();
+            special.is_some() || preview_line.is_some() || detail.is_some() || steps.is_some() || result.is_some() || live.is_some() || permission.is_some() || preview.is_some();
         let body = has_body.then(|| {
             div()
                 .flex()
@@ -2987,6 +3049,7 @@ impl AgentView {
                 .when(!nested, |d| d.pt(px(6.)))
                 .when(nested, |d| d.pl(px(22.)).pb_1())
                 .children(special)
+                .children(preview_line)
                 .children(preview)
                 .children(detail)
                 .children(steps)
@@ -3002,9 +3065,13 @@ impl AgentView {
 
     /// Tool header on the timeline, like the VS Code extension: `Edit` **file.rs** `folder` on the left,
     /// summary (`+5 -1`, `No output`) on the right. The file name opens the file.
-    fn tool_header(&self, tool: &Tool, diff: Option<&EditDiff>, cx: &Context<Self>) -> Stateful<Div> {
+    fn tool_header(&self, tool: &Tool, task: Option<&agent_protocol::TaskUpdate>, diff: Option<&EditDiff>, cx: &Context<Self>) -> Stateful<Div> {
         let muted = self.color("descriptionForeground");
-        let (primary, secondary, file) = tool_title(&tool.name, &tool.input, &self.cwd);
+        let (mut primary, secondary, file) = tool_title(&tool.name, &tool.input, &self.cwd);
+        // A workflow's input is its script; its task knows the name.
+        if let Some(name) = task.and_then(|t| t.description.clone()).filter(|_| primary.is_empty()) {
+            primary = name;
+        }
         // File icon (icon theme) for tools with a file, tool kind icon for the others.
         let glyph = match &file {
             Some(path) => icons::file_icon(path).element(13.),
@@ -3053,6 +3120,13 @@ impl AgentView {
                             )
                         }))),
                 )
+            }
+            _ if let Some(task) = task => {
+                let failed = task.state == Some(agent_protocol::TaskState::Failed);
+                let mut note = div();
+                // The title is worth more than the numbers when space is short.
+                note.style().flex_shrink = Some(12.);
+                Some(note.min_w_0().truncate().text_color(if failed { self.color("errorForeground") } else { muted }).child(tasks::card_note(task)))
             }
             (None, Some((text, false))) if is_shell(&tool.name) && text.trim().is_empty() => Some(div().flex_none().text_color(muted).child("No output")),
             _ => None,
@@ -3788,19 +3862,20 @@ impl AgentView {
     /// and after (`next` = color of the next dot + whether that tool is running), with
     /// a small gap around the dot. The segment to the next dot is a gradient from this dot's color to
     /// that dot's color; if that dot is running, a flash of light flows down to it.
-    fn timeline_row(&self, i: usize, entry: &Entry, body: AnyElement, cx: &Context<Self>) -> Div {
+    /// `entries` = the list `entry` is in: the chat, or the steps of a subagent.
+    fn timeline_row(&self, entries: &[Entry], i: usize, entry: &Entry, body: AnyElement, cx: &Context<Self>) -> Div {
         const GAP: f32 = 5.5;
-        let status = entry_status(entry);
+        let status = self.status_of(entry);
         let key = &match entry {
             Entry::Tool(t) => t.id.clone(),
             _ => i.to_string(),
         };
-        let prev = i > 0 && self.entries.get(i - 1).is_some_and(on_timeline);
-        let next = self.entries.get(i + 1).filter(|n| on_timeline(n)).map(|n| {
-            let s = entry_status(n);
+        let prev = i > 0 && entries.get(i - 1).is_some_and(on_timeline);
+        let next = entries.get(i + 1).filter(|n| on_timeline(n)).map(|n| {
+            let s = self.status_of(n);
             (self.status_color(s), s == Status::Running)
         });
-        let live = self.busy && i + 1 == self.entries.len();
+        let live = self.busy && i + 1 == entries.len();
         let (color, dot) = (self.status_color(status), self.timeline_dot(key, status, live, cx));
         let reduce = cx.reduce_motion();
         let soft = |c: Rgba| Rgba { a: c.a * 0.45, ..c };
@@ -3914,7 +3989,8 @@ impl AgentView {
                             div()
                                 .flex()
                                 .justify_end()
-                                .children(self.bookmark_button(format!("{id}-bookmark").into(), "assistant-message", text, cx))
+                                // Only answers in the chat can be found again.
+                                .children(index.and_then(|_| self.bookmark_button(format!("{id}-bookmark").into(), "assistant-message", text, cx)))
                                 .child(self.copy_button(format!("{id}-copy").into(), "assistant-message", text.clone(), cx)),
                         )
                     })
@@ -4630,6 +4706,11 @@ impl AgentView {
     /// button, then `content`. Clicking the backdrop, the close button, or Esc closes it.
     /// `exit` = progress of the leave animation (1 → 0) while the card is closing.
     fn overlay(&self, title: SharedString, content: Div, exit: Option<f32>, cx: &Context<Self>) -> Div {
+        self.overlay_sized(title, None, 600., content, exit, cx)
+    }
+
+    /// [`Self::overlay`] of another width; `back` = button in front of the title.
+    fn overlay_sized(&self, title: SharedString, back: Option<AnyElement>, width: f32, content: Div, exit: Option<f32>, cx: &Context<Self>) -> Div {
         let p = self.palette();
         let (fg, muted, border) = (self.color("foreground"), self.color("descriptionForeground"), self.color("widget.border"));
         let close = div()
@@ -4680,7 +4761,7 @@ impl AgentView {
                 div()
                     .id("agent-dialog")
                     .occlude()
-                    .w(px(600.))
+                    .w(px(width))
                     .max_w(relative(0.94))
                     .max_h(relative(0.86))
                     .flex()
@@ -4703,6 +4784,7 @@ impl AgentView {
                             .py_3()
                             .border_b_1()
                             .border_color(self.faint("widget.border", 0.6))
+                            .children(back)
                             .child(
                                 div()
                                     .flex()
@@ -4713,7 +4795,7 @@ impl AgentView {
                                     .bg(Rgba { a: 0.14, ..rgba(p.accent) })
                                     .child(self.agent.color_logo(14.)),
                             )
-                            .child(div().flex_1().text_size(self.fs(16.)).font_weight(FontWeight::SEMIBOLD).child(title))
+                            .child(div().flex_1().min_w_0().truncate().text_size(self.fs(16.)).font_weight(FontWeight::SEMIBOLD).child(title))
                             .child(close),
                     )
                     .child(div().flex().flex_col().min_h_0().px_5().pt_3().pb_5().child(content))
@@ -4820,34 +4902,6 @@ impl AgentView {
 
     /// Composer attachments: images (click = view full-size) and file cards, each deletable;
     /// newly added ones appear with a small animation.
-    /// "N background task(s) · duration" chip while CLI background tasks are still running (also after
-    /// the turn finished); its tooltip names each task. Its dot is still: this chip is updated
-    /// once per second via `clock`.
-    fn render_background(&self) -> Option<Stateful<Div>> {
-        let oldest = self.background.iter().map(|b| b.1).min()?;
-        let n = self.background.len();
-        let accent = rgba(self.palette().accent);
-        let elapsed = elapsed_label((SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64) - oldest) / 1000);
-        let list = self.background.iter().map(|(d, _)| format!("• {d}")).collect::<Vec<_>>().join("\n");
-        let tip = crate::workspace::tooltip(format!("Still running in the background:\n{list}").into(), platform::default_ui_font().into(), &self.theme);
-        Some(
-            div()
-                .id("background-tasks")
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(5.))
-                .h(px(22.))
-                .px(px(7.))
-                .rounded_full()
-                .bg(Rgba { a: 0.12, ..accent })
-                .text_color(accent)
-                .child(icon(Icon::Clock, 12., accent))
-                .child(format!("{n} background task{} · {elapsed}", if n == 1 { "" } else { "s" }))
-                .tooltip(tip),
-        )
-    }
-
     fn render_attachments(&self, cx: &Context<Self>) -> Option<Div> {
         if self.images.is_empty() && self.attached.is_empty() {
             return None;
@@ -4992,9 +5046,12 @@ impl AgentView {
             .children(anim::shine().0.filter(|_| lit && !cx.reduce_motion()).map(anim::shine_glint))
             .child(icon(if stop { Icon::Stop } else { Icon::ArrowUp }, 15., if lit { on_fg } else { muted }))
             .on_click(cx.listener(move |this, _, _, cx| if stop { this.interrupt(cx) } else { this.send(cx) }));
+        // The task pill needs the space of the effort, the cache timer and the context meter in a narrow panel; the
+        // model menu and the agent map still show the effort and the context.
+        let room = !self.narrow() || self.tasks.is_empty();
         let model = model_label(&self.models, self.model_choice.as_deref(), self.model.as_deref()).map(|label| {
             // Effort is shown in the chip like the extension ("Opus 5.5 High").
-            let effort = self.effort.as_deref().filter(|_| !self.effort_levels().is_empty()).map(effort_name);
+            let effort = self.effort.as_deref().filter(|_| room && !self.effort_levels().is_empty()).map(effort_name);
             self.chip("model", cx, |this, cx| this.toggle_menu(Menu::Model, cx))
                 .child(label)
                 .children(effort.map(|e| div().text_color(muted).opacity(0.8).child(e)))
@@ -5006,7 +5063,7 @@ impl AgentView {
             .child(icon(Icon::History, 14., muted))
             .tooltip(tip("Past conversations".into()));
         // Not a button: remaining prompt cache lifetime, like the clock indicator in the VS Code extension.
-        let cache = cache.map(|m| {
+        let cache = cache.filter(|_| room).map(|m| {
             div()
                 .id("cache")
                 .flex()
@@ -5020,7 +5077,7 @@ impl AgentView {
         });
         // Context window usage: a small meter + percent (token count only while the window size is
         // unknown, e.g. an old session before the first turn); yellow/red when nearly full.
-        let context_meter = self.context.as_ref().map(|(model, tokens)| {
+        let context_meter = self.context.as_ref().filter(|_| room).map(|(model, tokens)| {
             let size = self.context_windows.get(model).or_else(|| self.context_windows.iter().find(|(m, _)| m.starts_with(model.as_str())).map(|(_, s)| s));
             let (label, text, percent) = context_usage(self.agent, *tokens, size.copied());
             let color = match percent {
@@ -5148,7 +5205,7 @@ impl AgentView {
                         .children(context)
                         .child(div().flex_1())
                         .children(context_meter)
-                        .children(self.render_background())
+                        .children(self.render_task_pill(cx))
                         .children(cache)
                         .children(model)
                         .child(history)
@@ -5488,7 +5545,7 @@ impl AgentView {
             let body = self.render_entry(Some(ix), e, cx);
             self.settled.set(false);
             let row = match on_timeline(e) {
-                true => self.timeline_row(ix, e, body, cx),
+                true => self.timeline_row(&self.entries, ix, e, body, cx),
                 false => div().child(body),
             };
             // New entries appear fading in and rising slightly (once, when first shown).
@@ -5735,7 +5792,7 @@ impl Render for AgentView {
         if self.mention.is_some() || self.closing_mention.as_ref().is_some_and(|c| done(c.progress(reduce, window))) {
             self.closing_mention = None;
         }
-        if self.dialog.is_some() || self.page.is_some() || self.closing_overlay.as_ref().is_some_and(|c| done(c.progress(reduce, window))) {
+        if self.dialog.is_some() || self.page.is_some() || self.task_panel.is_some() || self.closing_overlay.as_ref().is_some_and(|c| done(c.progress(reduce, window))) {
             self.closing_overlay = None;
         }
         if self.preview.is_some() || self.closing_preview.as_ref().is_some_and(|c| done(c.progress(reduce, window))) {
@@ -5758,10 +5815,12 @@ impl Render for AgentView {
         }
         // Not `request_animation_frame`: every vsync would mean rebuilding the whole chat, while
         // only small decorations move.
-        // The background task duration in the composer chip ticks up every second (without rebuilding the transcript).
-        match self.background.is_empty() {
-            true => self.clock.stop(),
-            false => self.clock.schedule_to(Duration::from_secs(1), self.pulse.downgrade(), window, cx),
+        self.measure(cx);
+        self.sync_task_panel();
+        // The running time of tasks ticks up every second (without rebuilding the transcript).
+        match self.tasks_working() {
+            false => self.clock.stop(),
+            true => self.clock.schedule_to(Duration::from_secs(1), self.pulse.downgrade(), window, cx),
         }
         let (moving, sleeping) = {
             let m = self.mascot.borrow();
@@ -5770,7 +5829,8 @@ impl Render for AgentView {
             let unseen = m.sleeping() && !self.busy && !window.is_window_active();
             (self.mascot_enabled() && m.moving() && !unseen, m.sleeping())
         };
-        match mascot::frame_interval(self.agent, moving, sleeping, glowing) {
+        // Behind the task dialog the decorations stand still: each of their frames would redraw its steps too.
+        match mascot::frame_interval(self.agent, moving, sleeping, glowing).filter(|_| self.task_panel.is_none()) {
             Some(mascot::CODEX_FRAME) => self.ambient.schedule_to_on_cadence(mascot::CODEX_FRAME, self.pulse.downgrade(), window, cx),
             Some(every) => self.ambient.schedule_to(every, self.pulse.downgrade(), window, cx),
             None => self.ambient.stop(),
@@ -5860,7 +5920,7 @@ impl Render for AgentView {
                 }
             }))
             .on_action(cx.listener(|this, _: &CollapseCursors, _, cx| {
-                if this.close_preview() || this.page_back(cx) || this.close_overlay() || this.rewinding.take().is_some() {
+                if this.close_preview() || this.task_back(cx) || this.page_back(cx) || this.close_overlay() || this.rewinding.take().is_some() {
                 } else if let Some(m) = this.mention.take() {
                     this.mention_dismissed = Some(m.start);
                 } else if this.menu.take().is_none() {
@@ -5876,11 +5936,13 @@ impl Render for AgentView {
             .children(self.render_drop_hint(cx))
             .children(self.dialog.as_ref().map(|d| self.render_dialog(d, None, cx)))
             .children(self.page.as_ref().map(|p| self.render_page(p, None, cx)))
+            .children(self.task_panel.as_ref().map(|p| self.render_tasks(p, None, cx)))
             .children(self.closing_overlay.as_ref().and_then(|c| {
                 let t = c.progress(reduce, window)?;
                 Some(match &c.value {
                     Overlay::Dialog(d) => self.render_dialog(d, Some(t), cx),
                     Overlay::Page(p) => self.render_page(p, Some(t), cx),
+                    Overlay::Tasks(p) => self.render_tasks(p, Some(t), cx),
                 })
             }))
             .children(self.preview.as_ref().map(|i| self.render_preview(i, None, cx)))
@@ -6399,6 +6461,16 @@ fn tool_title(name: &str, input: &Value, cwd: &Path) -> (String, String, Option<
     }
 }
 
+/// The command inside the shell call Codex wraps it in (`"C:\\...\\powershell.exe" -Command 'ls'`), for titles.
+fn plain_command(command: &str) -> &str {
+    let inner = [" -Command '", " -lc '", " -c '"].iter().find_map(|flag| {
+        let (shell, rest) = command.split_once(flag)?;
+        let shell = shell.trim_matches('"').rsplit(['/', '\\']).next()?.trim_end_matches(".exe");
+        rest.strip_suffix('\'').filter(|_| matches!(shell, "powershell" | "pwsh" | "bash" | "zsh" | "sh"))
+    });
+    inner.filter(|c| !c.trim().is_empty()).unwrap_or(command)
+}
+
 fn tool_summary(input: &Value, cwd: &Path) -> String {
     for key in ["file_path", "notebook_path", "path"] {
         if let Some(p) = input[key].as_str() {
@@ -6416,7 +6488,7 @@ fn tool_summary(input: &Value, cwd: &Path) -> String {
     ["command", "pattern", "url", "query", "description", "prompt"]
         .iter()
         .find_map(|k| input[k].as_str())
-        .map(|s| s.lines().next().unwrap_or_default().to_string())
+        .map(|s| plain_command(s).lines().next().unwrap_or_default().to_string())
         .unwrap_or_default()
 }
 
@@ -6487,23 +6559,6 @@ fn apply_edit(before: &str, input: &Value) -> Option<String> {
     })
 }
 
-/// Event marking that the CLI has consumed the queued messages: the message is inserted along with the next tool
-/// result in the main conversation, or becomes a new turn (`init` after the previous turn
-/// finished; the first turn's `init` arrives while `busy`). If the process stops, the message is still
-/// shown in the chat.
-/// Background task list from the CLI's `background_tasks_changed`: (description, start in Unix ms).
-fn background_tasks(tasks: &Value) -> Vec<(String, i64)> {
-    tasks
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|t| {
-            let text = t["description"].as_str().filter(|d| !d.is_empty()).or(t["task_id"].as_str()).unwrap_or("Task");
-            (text.to_string(), t["start_time"].as_i64().unwrap_or_else(|| unix_now() * 1000))
-        })
-        .collect()
-}
-
 /// Compact running duration: `45s`, `3m 12s`, `1h 05m`.
 fn elapsed_label(secs: i64) -> String {
     let secs = secs.max(0);
@@ -6514,6 +6569,10 @@ fn elapsed_label(secs: i64) -> String {
     }
 }
 
+/// Event marking that the CLI has consumed the queued messages: the message is inserted along with the next tool
+/// result in the main conversation, or becomes a new turn (`init` after the previous turn
+/// finished; the first turn's `init` arrives while `busy`). If the process stops, the message is still
+/// shown in the chat.
 fn consumes_queue(event: &Event, busy: bool) -> bool {
     match event {
         Event::Init { .. } => !busy,
@@ -6560,7 +6619,7 @@ fn question_answer(q: &Value, picked: &[usize], other: &str) -> Option<String> {
 
 /// Tool input as text: Bash command as is, otherwise pretty JSON.
 fn input_text(input: &Value) -> String {
-    match input["command"].as_str() {
+    match input["command"].as_str().or(input["script"].as_str()) {
         Some(command) => clip_lines(command),
         None => clip_lines(&serde_json::to_string_pretty(input).unwrap_or_default()),
     }
@@ -6568,6 +6627,8 @@ fn input_text(input: &Value) -> String {
 
 /// Lines of streaming output shown in the tool card.
 const LIVE_LINES: usize = 12;
+/// Latest steps of a running subagent shown while its card is closed.
+const LIVE_STEPS: usize = 4;
 
 /// The last `n` lines of `text` (without trailing empty lines), preceded by the number hidden.
 fn tail_lines(text: &str, n: usize) -> String {
@@ -7170,10 +7231,7 @@ mod tests {
     }
 
     #[test]
-    fn background_tasks_come_from_the_cli_list() {
-        let tasks = json!([{"task_id": "b1", "description": "Build release", "start_time": 1000}, {"task_id": "b2", "start_time": 2000}]);
-        assert_eq!(background_tasks(&tasks), vec![("Build release".to_string(), 1000), ("b2".to_string(), 2000)]);
-        assert!(background_tasks(&json!([])).is_empty());
+    fn elapsed_labels() {
         assert_eq!(elapsed_label(45), "45s");
         assert_eq!(elapsed_label(192), "3m 12s");
         assert_eq!(elapsed_label(3900), "1h 05m");
@@ -7205,6 +7263,9 @@ mod tests {
         assert_eq!(tool_title("Bash", &bash, cwd), ("List files".into(), String::new(), None));
         assert_eq!(tool_title("Bash", &json!({"command": "ls -la\npwd"}), cwd).0, "ls -la", "no description: first line of the command");
         assert_eq!(tool_title("Grep", &json!({"pattern": "fn main", "path": "/proj/src"}), cwd), ("fn main".into(), "src".into(), None));
+        let wrapped = json!({"command": r#""C:\\Windows\\v1.0\\powershell.exe" -Command 'ping -n 60 127.0.0.1'"#});
+        assert_eq!(tool_title("Shell", &wrapped, cwd).0, "ping -n 60 127.0.0.1");
+        assert_eq!(plain_command("grep -c 'x'"), "grep -c 'x'");
         assert!(is_shell("PowerShell") && is_shell("Shell") && !is_shell("Read"));
     }
 

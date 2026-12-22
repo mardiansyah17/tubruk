@@ -213,6 +213,14 @@ impl Session {
         }
     }
 
+    /// Stop one task (subagent, background command, workflow); the conversation goes on.
+    pub(super) fn stop_task(&self, id: &str) -> BoxFuture<'static, Result<Value>> {
+        match self {
+            Session::Claude(s) => s.request("stop_task", serde_json::json!({"task_id": id})).boxed(),
+            Session::Codex(s) => s.stop_task(id),
+        }
+    }
+
     pub(super) fn respond(&self, request_id: &str, decision: &Decision) {
         match self {
             Session::Claude(s) => s.respond(request_id, decision),

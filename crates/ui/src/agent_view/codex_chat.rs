@@ -62,6 +62,7 @@ impl AgentView {
                 match result {
                     Ok(_) => {
                         this.entries.truncate(index);
+                        this.prune_tasks();
                         this.queued.clear();
                         this.last_reply = None;
                         this.input.update(cx, |v, cx| v.set_text(&text, cx));

@@ -32,7 +32,8 @@ use serde_json::{Value, json};
 
 pub mod cli;
 mod history;
-pub use history::{archive_session, delete_session, list_archived_sessions, list_sessions, load_session, parent_uuid, sessions_dir};
+mod tasks;
+pub use history::{archive_session, delete_session, list_archived_sessions, list_sessions, load_session, load_subagent, parent_uuid, sessions_dir};
 
 /// Name of the editor's MCP server ("SDK MCP server": runs in the editor process, its messages go via
 /// the `mcp_message` control request). Its tools appear to Claude as `mcp__tubruk__<name>`.
@@ -230,10 +231,7 @@ pub fn parse(m: &Value) -> Vec<Event> {
                 let tokens = |snake: &str, camel: &str| meta[snake].as_u64().or(meta[camel].as_u64());
                 vec![Event::Compacted { pre: tokens("pre_tokens", "preTokens"), post: tokens("post_tokens", "postTokens") }]
             }
-            // Background tasks (Bash `run_in_background`, subagent) still running; empty list =
-            // all done. Keeps running after the turn ends.
-            Some("background_tasks_changed") => vec![Event::Other(json!({"type": "background_tasks", "tasks": m["tasks"].clone()}))],
-            _ => vec![],
+            _ => tasks::system_event(m).into_iter().collect(),
         },
         "stream_event" => {
             let delta = &m["event"]["delta"];
@@ -287,19 +285,31 @@ pub fn parse(m: &Value) -> Vec<Event> {
                 Value::Null if structured["type"] == "create" => Some(String::new()),
                 _ => None,
             };
+            // A task the tool started: its result text is a note for the model ("Async agent launched...").
+            let launched = structured["status"] == "async_launched" || structured["backgroundTaskId"].is_string();
             blocks(&m["message"]["content"])
                 .into_iter()
                 .filter(|b| b["type"] == "tool_result")
-                .map(|b| Event::ToolResult {
-                    parent: parent.clone(),
-                    tool_use_id: text(&b["tool_use_id"]),
-                    content: match &b["content"] {
+                .flat_map(|b| {
+                    let id = text(&b["tool_use_id"]);
+                    let content = match &b["content"] {
                         Value::String(s) => s.clone(),
                         Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n"),
                         _ => String::new(),
-                    },
-                    is_error: b["is_error"].as_bool().unwrap_or(false),
-                    original: original.clone(),
+                    };
+                    let content = match launched {
+                        true => text(&structured["stdout"]),
+                        false => tasks::agent_report(&content).unwrap_or(content),
+                    };
+                    let task = tasks::from_result(m, structured, &id).map(|t| Event::Task(Box::new(t)));
+                    let result = Event::ToolResult {
+                        parent: parent.clone(),
+                        tool_use_id: id,
+                        content,
+                        is_error: b["is_error"].as_bool().unwrap_or(false),
+                        original: original.clone(),
+                    };
+                    [Some(result), task].into_iter().flatten()
                 })
                 .collect()
         }
@@ -726,8 +736,9 @@ mod tests {
     #[test]
     fn status_carries_permission_mode() {
         // Sent by CLI 2.1.336 after a plan is approved with `setMode acceptEdits`.
-        let m = json!({"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_id": "b1", "description": "Sleep"}]});
-        assert_eq!(parse(&m), vec![Event::Other(json!({"type": "background_tasks", "tasks": [{"task_id": "b1", "description": "Sleep"}]}))]);
+        let m = json!({"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_id": "b1", "description": "Sleep", "start_time": 5}, {"task_id": "x", "ambient": true}]});
+        let Event::TasksRunning(tasks) = &parse(&m)[0] else { panic!() };
+        assert_eq!((tasks.len(), tasks[0].id.as_str(), tasks[0].description.as_deref(), tasks[0].started_at), (1, "b1", Some("Sleep"), Some(5)));
         let m = json!({"type": "system", "subtype": "status", "status": null, "permissionMode": "acceptEdits"});
         assert_eq!(parse(&m), vec![Event::Status(None), Event::PermissionMode("acceptEdits".into())]);
     }

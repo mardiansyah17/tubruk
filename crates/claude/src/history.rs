@@ -110,7 +110,35 @@ fn list_in(dir: Option<PathBuf>, limit: usize) -> Vec<SessionInfo> {
 /// Contents of session `id` as events, ready to display like an ongoing conversation.
 pub fn load_session(cwd: &Path, id: &str) -> io::Result<Vec<Event>> {
     let dir = sessions_dir(cwd).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no home folder"))?;
-    Ok(transcript(&std::fs::read_to_string(dir.join(format!("{id}.jsonl")))?))
+    let mut events = transcript(&std::fs::read_to_string(dir.join(format!("{id}.jsonl")))?);
+    events.extend(workflow_runs(&dir.join(id).join("workflows")));
+    Ok(events)
+}
+
+/// Agents of the workflows a session ran; the transcript itself does not name them.
+fn workflow_runs(dir: &Path) -> Vec<Event> {
+    let runs = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "json"));
+    runs.filter_map(|p| crate::tasks::from_run(&serde_json::from_slice(&std::fs::read(p).ok()?).ok()?)).map(|t| Event::Task(Box::new(t))).collect()
+}
+
+/// Conversation of subagent `agent` of session `id` (also while it runs: the CLI appends every step). Workflow
+/// agents are one folder deeper. `known` = file size at the last read: `Ok(None)` if nothing was added.
+pub fn load_subagent(cwd: &Path, id: &str, agent: &str, known: u64) -> io::Result<Option<(u64, Vec<Event>)>> {
+    let dir = sessions_dir(cwd).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no home folder"))?;
+    check_id(id)?;
+    check_id(agent)?;
+    let path = subagent_file(&dir.join(id).join("subagents"), agent).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "this agent has no transcript"))?;
+    if path.metadata()?.len() == known {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(path)?;
+    Ok(Some((text.len() as u64, events(&text, true))))
+}
+
+fn subagent_file(dir: &Path, agent: &str) -> Option<PathBuf> {
+    let name = format!("agent-{agent}.jsonl");
+    let runs = std::fs::read_dir(dir.join("workflows")).into_iter().flatten().flatten().map(|run| run.path());
+    std::iter::once(dir.to_path_buf()).chain(runs).map(|d| d.join(&name)).find(|p| p.is_file())
 }
 
 /// `parentUuid` of message `uuid` in the transcript of session `id`: the last entry kept if the
@@ -199,9 +227,16 @@ fn is_injected(text: &str) -> bool {
 }
 
 fn transcript(text: &str) -> Vec<Event> {
+    events(text, false)
+}
+
+/// Lines of the main conversation, or (`sidechain`) of a subagent's own transcript.
+fn events(text: &str, sidechain: bool) -> Vec<Event> {
     let mut events = Vec::new();
-    for m in text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
-        if m["isSidechain"] == true {
+    // API request dumps are large and hold nothing to show.
+    let lines = text.lines().filter(|l| !l.starts_with("{\"type\":\"api-request"));
+    for m in lines.filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
+        if (m["isSidechain"] == true) != sidechain {
             continue;
         }
         match m["type"].as_str().unwrap_or_default() {
@@ -225,6 +260,11 @@ fn transcript(text: &str) -> Vec<Event> {
             }
             // Compact boundaries show again when an old session is opened.
             "system" if m["subtype"] == "compact_boundary" => events.extend(parse(&m)),
+            // A background task ended.
+            "queue-operation" if m["operation"] == "enqueue" => {
+                let task = m["content"].as_str().and_then(|t| crate::tasks::from_notification(&m, t));
+                events.extend(task.map(|t| Event::Task(Box::new(t))));
+            }
             _ => {}
         }
     }
@@ -311,6 +351,42 @@ mod tests {
         let titled = jsonl(&[user, json!({"type": "ai-title", "aiTitle": "Old"}), json!({"type": "ai-title", "aiTitle": "New"})]);
         assert_eq!(title(&titled).as_deref(), Some("New"));
         assert_eq!(title(&jsonl(&[json!({"type": "ai-title", "aiTitle": "Empty"})])), None);
+    }
+
+    #[test]
+    fn subagent_transcripts_are_found_and_read() {
+        let root = std::env::temp_dir().join(format!("tubruk-subagents-{}", std::process::id()));
+        let run = root.join("workflows/wf_1");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(root.join("agent-a1.jsonl"), "").unwrap();
+        std::fs::write(run.join("agent-a2.jsonl"), "").unwrap();
+        assert_eq!(subagent_file(&root, "a1"), Some(root.join("agent-a1.jsonl")));
+        assert_eq!(subagent_file(&root, "a2"), Some(run.join("agent-a2.jsonl")));
+        assert_eq!(subagent_file(&root, "a3"), None);
+        std::fs::write(root.join("wf_1.json"), json!({"taskId": "w1", "workflowProgress": [{"type": "workflow_agent", "agentId": "a2", "label": "scan", "state": "done", "startedAt": 1}]}).to_string()).unwrap();
+        assert!(matches!(&workflow_runs(&root)[..], [Event::Task(t)] if t.id == "w1" && t.steps.as_ref().unwrap()[0].id.as_deref() == Some("a2")));
+        std::fs::remove_dir_all(&root).unwrap();
+        let text = jsonl(&[
+            json!({"type": "user", "isSidechain": true, "message": {"content": "the prompt"}}),
+            json!({"type": "assistant", "isSidechain": true, "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {}}]}}),
+            json!({"type": "assistant", "isSidechain": true, "message": {"content": [{"type": "text", "text": "done"}]}}),
+        ]);
+        assert_eq!(transcript(&text), vec![], "not part of the main conversation");
+        // The prompt is shown by the task itself.
+        let expected = [Event::ToolUse { parent: None, id: "t1".into(), name: "Read".into(), input: json!({}) }, Event::TextDelta { parent: None, text: "done".into() }];
+        assert_eq!(events(&text, true), expected);
+    }
+
+    #[test]
+    fn ended_background_tasks_are_known_again() {
+        let text = jsonl(&[
+            json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": "Async agent launched successfully."}]}]}, "toolUseResult": {"status": "async_launched", "agentId": "a1", "description": "Read"}}),
+            json!({"type": "queue-operation", "operation": "enqueue", "content": "<task-notification>\n<task-id>a1</task-id>\n<status>completed</status>\n<result>ok</result>\n</task-notification>"}),
+        ]);
+        let events = transcript(&text);
+        assert!(matches!(&events[0], Event::ToolResult { content, .. } if content.is_empty()), "{events:?}");
+        assert!(matches!(&events[1], Event::Task(t) if t.id == "a1" && t.is_working()));
+        assert!(matches!(&events[2], Event::Task(t) if t.report.as_deref() == Some("ok")));
     }
 
     #[test]

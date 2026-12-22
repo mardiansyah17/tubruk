@@ -16,6 +16,8 @@
 //! `codex app-server generate-ts --experimental --out <dir>`. The `live_app_server` test
 //! (`cargo test -p codex -- --ignored`) checks the real CLI; run it every time the CLI version goes up.
 
+mod agents;
+
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -162,6 +164,10 @@ struct State {
     /// The running turn is a compact/review: new messages are held until it finishes, not
     /// steered in (`turn/steer` into that task gets swallowed).
     task: bool,
+    /// Subagents of this conversation per thread id.
+    agents: HashMap<String, agents::SubAgent>,
+    /// Running commands of the main conversation per item id.
+    commands: HashMap<String, agents::Command>,
 }
 
 struct Shared {
@@ -279,6 +285,9 @@ impl Session {
             if let Some(thread) = &old.0 {
                 st.ignored.insert(thread.clone());
             }
+            let agents: Vec<_> = st.agents.drain().map(|(thread, _)| thread).collect();
+            st.ignored.extend(agents);
+            st.commands.clear();
             (st.inputs, st.text_item, st.thinking_item, st.last_error) = (Vec::new(), None, None, None);
             st.requests.clear();
             st.files.clear();
@@ -747,7 +756,14 @@ impl Shared {
             return callback(result, on_event);
         };
         let params = &m["params"];
-        // Other threads (subagent, separate review thread, thread before a new session) are not shown.
+        // Subagent of this conversation: shown under the tool call that started it.
+        if let Some((thread, tool)) = params["threadId"].as_str().and_then(|t| Some((t, self.agent_tool(t)?))) {
+            return self.in_agent(thread, &tool, on_event, |on_event| match m.get("id") {
+                Some(id) => self.server_request(method, id.clone(), params, on_event),
+                None => self.agent_notification(thread, method, params, on_event),
+            });
+        }
+        // Other threads (separate review thread, thread before a new session) are not shown.
         let st = self.state.lock().unwrap();
         let other_thread = params["threadId"].as_str().is_some_and(|t| st.ignored.contains(t) || st.thread.as_deref().is_some_and(|mine| mine != t));
         drop(st);
@@ -837,11 +853,18 @@ impl Shared {
                 let session_id = st.thread.clone().unwrap_or_default();
                 drop(st);
                 let failed = turn["status"] == "failed";
+                self.commands_left(on_event);
                 on_event(Event::TurnEnd { is_error: failed, text: if failed { error.unwrap_or_else(|| "Codex stopped with an error.".into()) } else { String::new() }, session_id, cost_usd: 0. });
                 self.flush_inputs();
             }
-            "item/started" => self.item_started(&p["item"], p["turnId"].as_str().unwrap_or_default(), true, on_event),
-            "item/completed" => self.item_completed(&p["item"], true, on_event),
+            "item/started" => {
+                self.command_changed(&p["item"], true, on_event);
+                self.item_started(&p["item"], p["turnId"].as_str().unwrap_or_default(), true, on_event);
+            }
+            "item/completed" => {
+                self.item_completed(&p["item"], true, on_event);
+                self.command_changed(&p["item"], false, on_event);
+            }
             "item/agentMessage/delta" => {
                 let id = text(&p["itemId"]);
                 self.state.lock().unwrap().streamed.insert(id.clone());
@@ -976,7 +999,11 @@ impl Shared {
             "mcpToolCall" => tool(&format!("mcp__{}__{}", text(&item["server"]), text(&item["tool"])), item["arguments"].clone()),
             "dynamicToolCall" => tool(&format!("{EDITOR_TOOL_PREFIX}{}", text(&item["tool"])), item["arguments"].clone()),
             "webSearch" => tool("WebSearch", json!({"query": item["query"]})),
-            "collabAgentToolCall" => tool("Agent", json!({"prompt": item["prompt"]})),
+            "collabAgentToolCall" => {
+                let (name, input) = agents::collab_tool(item);
+                tool(name, input);
+            }
+            "subAgentActivity" => self.agent_activity(item, on_event),
             "imageView" => tool("ViewImage", json!({"file_path": relative(&text(&item["path"]), &self.cwd)})),
             "contextCompaction" if live => on_event(Event::Status(Some("compacting".into()))),
             "enteredReviewMode" if live => on_event(Event::Status(Some("reviewing".into()))),
@@ -1038,7 +1065,16 @@ impl Shared {
                 on_event(result(content, error.is_some() || status == "failed"));
             }
             "dynamicToolCall" => on_event(result(content_text(&item["contentItems"], "text"), item["success"] == false)),
-            "webSearch" | "collabAgentToolCall" | "imageView" => on_event(result(String::new(), status == "failed")),
+            "collabAgentToolCall" => {
+                on_event(result(String::new(), status == "failed"));
+                if item["tool"] == "spawnAgent" {
+                    let name = agents::collab_tool(item).1["description"].as_str().unwrap_or_default().to_string();
+                    item["receiverThreadIds"].as_array().into_iter().flatten().filter_map(Value::as_str).for_each(|t| self.agent_spawned(t, item, name.clone(), on_event));
+                }
+            }
+            // The call is done as soon as the agent runs; its state arrives as task updates.
+            "subAgentActivity" if item["kind"] == "started" => on_event(result(String::new(), false)),
+            "webSearch" | "imageView" => on_event(result(String::new(), status == "failed")),
             "imageGeneration" => {
                 let failure = item["failure"]["message"].as_str().or(item["failure"].as_str());
                 let content = failure.map_or_else(|| relative(&text(&item["savedPath"]), &self.cwd), str::to_string);
@@ -1473,6 +1509,60 @@ mod tests {
         assert_eq!(title("Reply OK<ide_opened_file>The user opened a.rs</ide_opened_file>"), "Reply OK");
         assert_eq!(title("<ide_opened_file>x</ide_opened_file>hi"), "hi");
         assert_eq!(title("<ide_selection>cut off befo"), "Untitled");
+    }
+
+    #[test]
+    fn subagents_show_under_the_tool_that_started_them() {
+        let (shared, rx) = shared(MODE_AUTO);
+        let events = feed(&shared, &[
+            json!({"method": "item/started", "params": {"threadId": "t1", "item": {"type": "subAgentActivity", "id": "a", "kind": "started", "agentThreadId": "s1", "agentPath": "/root/read_calc", "model": "luna", "startedAtMs": 5}}}),
+            json!({"method": "item/completed", "params": {"threadId": "t1", "item": {"type": "subAgentActivity", "id": "a", "kind": "started", "agentThreadId": "s1", "agentPath": "/root/read_calc", "model": "luna", "startedAtMs": 5}}}),
+        ]);
+        let task = |e: &Event| if let Event::Task(t) = e { (**t).clone() } else { panic!("{e:?}") };
+        let tools: Vec<_> = events.iter().filter(|e| matches!(e, Event::ToolUse { .. } | Event::ToolResult { .. })).collect();
+        assert!(matches!(&tools[..], [Event::ToolUse { id, name, .. }, Event::ToolResult { tool_use_id, .. }] if id == "a" && name == "Agent" && tool_use_id == "a"), "{events:?}");
+        let started = task(events.iter().find(|e| matches!(e, Event::Task(_))).unwrap());
+        assert_eq!((started.id.as_str(), started.tool_use_id.as_deref(), started.description.as_deref(), started.started_at), ("s1", Some("a"), Some("Read calc"), Some(5)));
+
+        let events = feed(&shared, &[
+            json!({"method": "turn/started", "params": {"threadId": "s1", "turn": {"id": "st"}}}),
+            json!({"method": "item/started", "params": {"threadId": "s1", "item": {"type": "commandExecution", "id": "c", "command": "ls"}}}),
+            json!({"id": 9, "method": "item/commandExecution/requestApproval", "params": {"threadId": "s1", "itemId": "c", "command": "ls"}}),
+            json!({"method": "item/started", "params": {"threadId": "other", "item": {"type": "commandExecution", "id": "x", "command": "rm"}}}),
+        ]);
+        assert!(events.iter().any(|e| matches!(e, Event::ToolUse { parent: Some(p), id, .. } if p == "a" && id == "c")), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, Event::Permission(r) if r.tool_use_id == "c")), "{events:?}");
+        assert!(!events.iter().any(|e| matches!(e, Event::ToolUse { id, .. } if id == "x")));
+        assert_eq!(sent(&rx), Vec::<Value>::new(), "the approval waits for the user");
+
+        let events = feed(&shared, &[
+            json!({"method": "item/completed", "params": {"threadId": "s1", "item": {"type": "agentMessage", "id": "m", "text": "All good"}}}),
+            json!({"method": "turn/completed", "params": {"threadId": "s1", "turn": {"id": "st", "status": "completed"}}}),
+        ]);
+        let done = task(events.last().unwrap());
+        assert_eq!((done.state, done.report.as_deref()), (Some(agent_protocol::TaskState::Finished), Some("All good")));
+        assert!(!events.iter().any(|e| matches!(e, Event::TurnEnd { .. } | Event::TextDelta { .. })), "{events:?}");
+    }
+
+    #[test]
+    fn commands_that_outlive_the_turn_are_tasks() {
+        let (shared, rx) = shared(MODE_AUTO);
+        let item = |method: &str, id: &str, rest: Value| {
+            let mut item = json!({"type": "commandExecution", "id": id, "command": "ping", "processId": format!("p-{id}")});
+            item.as_object_mut().unwrap().extend(rest.as_object().unwrap().clone());
+            json!({"method": method, "params": {"threadId": "t1", "item": item}})
+        };
+        let ended = json!({"method": "turn/completed", "params": {"threadId": "t1", "turn": {"id": "turn1", "status": "completed"}}});
+        let exit = |code: i64| json!({"status": if code == 0 { "completed" } else { "failed" }, "exitCode": code});
+        let events = feed(&shared, &[item("item/started", "quick", json!({})), item("item/completed", "quick", exit(0)), item("item/started", "a", json!({})), item("item/started", "b", json!({})), ended]);
+        let mut left: Vec<_> = events.iter().filter_map(|e| if let Event::Task(t) = e { Some((t.id.as_str(), t.background)) } else { None }).collect();
+        left.sort();
+        assert_eq!(left, [("a", Some(true)), ("b", Some(true))], "not the one that finished in its turn");
+        let _ = session(shared.clone()).stop_task("a");
+        assert_eq!(sent(&rx)[0]["params"], json!({"threadId": "t1", "processId": "p-a"}));
+        let events = feed(&shared, &[item("item/completed", "a", exit(-1)), item("item/completed", "b", exit(2))]);
+        let states: Vec<_> = events.iter().filter_map(|e| if let Event::Task(t) = e { t.state } else { None }).collect();
+        assert_eq!(states, [agent_protocol::TaskState::Stopped, agent_protocol::TaskState::Failed]);
     }
 
     #[test]

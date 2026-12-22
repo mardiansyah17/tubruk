@@ -63,11 +63,102 @@ pub enum Event {
     ContextWindow { model: String, size: u64 },
     /// One turn finished; `text` = final answer or error message.
     TurnEnd { is_error: bool, text: String, session_id: String, cost_usd: f64 },
+    /// News about one task (subagent, background command, workflow), merged into what is known.
+    Task(Box<TaskUpdate>),
+    /// All tasks running in the background right now; background tasks not listed have ended.
+    TasksRunning(Vec<TaskUpdate>),
     /// Other messages: an unknown type (newer CLI version), or extra events tagged with
     /// `type` (`notice`, `tool_output`, `history_loaded`, `account` from the `codex` crate).
     Other(Value),
     /// Process stopped; `stderr` = tail of its error output (reason for failing to start, etc.).
     Exited { stderr: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskKind {
+    Agent,
+    Shell,
+    Workflow,
+    /// Anything else the agent runs in the background (monitors, ...).
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskState {
+    Working,
+    Finished,
+    Failed,
+    Stopped,
+}
+
+/// A task run next to the main conversation, or news about it: `None` = not mentioned. Updates of the
+/// same `id` are combined with [`TaskUpdate::merge`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TaskUpdate {
+    pub id: String,
+    /// The tool call that started it; `parent` = id of the task (agent) that made that call.
+    pub tool_use_id: Option<String>,
+    pub parent: Option<String>,
+    pub kind: Option<TaskKind>,
+    pub description: Option<String>,
+    /// Subagent type (`general-purpose`, `Explore`).
+    pub agent_type: Option<String>,
+    pub model: Option<String>,
+    pub prompt: Option<String>,
+    pub background: Option<bool>,
+    pub state: Option<TaskState>,
+    /// Unix ms.
+    pub started_at: Option<i64>,
+    pub ended_at: Option<i64>,
+    /// What it is doing now (`Reading calc.py`).
+    pub activity: Option<String>,
+    pub tokens: Option<u64>,
+    pub tool_uses: Option<u64>,
+    pub duration_ms: Option<u64>,
+    /// Final answer of an agent (markdown).
+    pub report: Option<String>,
+    pub error: Option<String>,
+    /// File with the output of a background command.
+    pub output_file: Option<String>,
+    /// Agents of a workflow, in order.
+    pub steps: Option<Vec<WorkflowStep>>,
+}
+
+/// One agent of a workflow.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorkflowStep {
+    /// Agent id for its transcript; `None` while queued.
+    pub id: Option<String>,
+    pub label: String,
+    /// Title of the phase it belongs to.
+    pub phase: String,
+    /// `None` = queued.
+    pub state: Option<TaskState>,
+    pub tokens: Option<u64>,
+    pub tool_uses: Option<u64>,
+    pub duration_ms: Option<u64>,
+}
+
+impl TaskUpdate {
+    pub fn is_working(&self) -> bool {
+        matches!(self.state, None | Some(TaskState::Working))
+    }
+
+    /// Take over everything `new` mentions. The first tool call stays the owner; an agent that ended and
+    /// starts working again (woken by a message) loses its old result.
+    pub fn merge(&mut self, new: TaskUpdate) {
+        if new.state == Some(TaskState::Working) && !self.is_working() {
+            (self.ended_at, self.duration_ms, self.report, self.error, self.activity) = (None, None, None, None, None);
+        }
+        macro_rules! take {
+            ($($field:ident),*) => { $(if new.$field.is_some() { self.$field = new.$field; })* };
+        }
+        macro_rules! keep {
+            ($($field:ident),*) => { $(if self.$field.is_none() { self.$field = new.$field; })* };
+        }
+        take!(model, background, state, ended_at, activity, tokens, tool_uses, duration_ms, report, error, output_file, steps);
+        keep!(tool_use_id, parent, kind, description, agent_type, prompt, started_at);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -275,5 +366,19 @@ mod tests {
             assert_eq!(base64(input.as_bytes()), encoded);
         }
         assert_eq!(base64(&[0xff, 0xfe, 0xfd]), "//79");
+    }
+
+    #[test]
+    fn task_updates_merge() {
+        let mut task = TaskUpdate { id: "a".into(), tool_use_id: Some("t1".into()), description: Some("Read".into()), started_at: Some(1), ..Default::default() };
+        assert!(task.is_working(), "just announced");
+        task.merge(TaskUpdate { id: "a".into(), activity: Some("Reading".into()), tokens: Some(5), ..Default::default() });
+        task.merge(TaskUpdate { id: "a".into(), state: Some(TaskState::Finished), ended_at: Some(9), report: Some("ok".into()), description: Some("other".into()), ..Default::default() });
+        assert!(!task.is_working());
+        assert_eq!((task.description.as_deref(), task.tokens, task.report.as_deref()), (Some("Read"), Some(5), Some("ok")));
+        // Woken by a message: works again, still owned by its first tool call.
+        task.merge(TaskUpdate { id: "a".into(), tool_use_id: Some("t2".into()), state: Some(TaskState::Working), ..Default::default() });
+        assert!(task.is_working() && task.report.is_none() && task.ended_at.is_none());
+        assert_eq!(task.tool_use_id.as_deref(), Some("t1"));
     }
 }
