@@ -1,6 +1,8 @@
 # Build the Windows installer and the macOS disk image and publish them as a GitHub Release when a version tag is pushed:
 #   1. bump `version` in Cargo.toml (workspace.package) and commit
 #   2. git tag v<version> && git push origin v<version>
+# Both are built at the same time; the release is only published once both succeeded, with both files. If one
+# fails, fix the cause and use "Re-run failed jobs".
 # The updater (crates/ui/src/workspace/update.rs) reads releases/latest of this repo.
 name: Release
 
@@ -9,19 +11,13 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write # gh release create
+  contents: read
 
 jobs:
-  windows:
-    runs-on: windows-latest
-    timeout-minutes: 120
-    defaults:
-      run:
-        shell: bash
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      # Paths inside the Zed checkout (GPUI) can exceed 260 characters.
-      - run: git config --system core.longpaths true
-
       - uses: actions/checkout@v4
 
       # The tag must match Cargo.toml, otherwise the installed exe reports the old version
@@ -34,6 +30,19 @@ jobs:
             exit 1
           fi
 
+  windows:
+    needs: check
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # Paths inside the Zed checkout (GPUI) can exceed 260 characters.
+      - run: git config --system core.longpaths true
+
+      - uses: actions/checkout@v4
+
       - run: rustup update stable --no-self-update && rustup default stable
 
       - run: choco install innosetup -y --no-progress
@@ -41,14 +50,19 @@ jobs:
       # ponytail: no build cache. Caches saved by tag runs can't be restored by later tags,
       # so a cache only helps with an extra warm-up run on master; add Swatinem/rust-cache plus
       # a master trigger if release builds get too slow.
-      - run: bash release.sh publish
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - run: bash release.sh
 
-  # After `windows`, which checks the tag and creates the release; this adds Tubruk.dmg to it.
+      # Also catches a missing Inno Setup, which release.sh skips quietly without `publish`.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: dist/tubruk-setup.exe
+          if-no-files-found: error
+          compression-level: 0
+
   # Apple Silicon only, ad-hoc signed (see release.sh).
   macos:
-    needs: windows
+    needs: check
     runs-on: macos-latest
     timeout-minutes: 120
     steps:
@@ -59,6 +73,28 @@ jobs:
       # Needed to compile GPUI's shaders; a separate download since Xcode 26, unknown to older versions.
       - run: xcodebuild -downloadComponent MetalToolchain || xcrun metal --version
 
-      - run: bash release.sh publish
+      - run: bash release.sh
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos
+          path: dist/Tubruk.dmg
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # gh release create
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - run: gh release create "$GITHUB_REF_NAME" dist/tubruk-setup.exe dist/Tubruk.dmg --verify-tag --title "Tubruk ${GITHUB_REF_NAME#v}" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
