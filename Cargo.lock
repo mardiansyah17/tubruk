@@ -6201,6 +6201,7 @@ dependencies = [
  "syntax",
  "terminal",
  "theme",
+ "usvg",
 ]
 
 [[package]]

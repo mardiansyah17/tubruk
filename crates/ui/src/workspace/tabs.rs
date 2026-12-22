@@ -378,8 +378,8 @@ impl Workspace {
                 }
             }
         };
-        let markdown = pane.active_item().and_then(Item::editor).is_some_and(|v| v.read(cx).editor.language().is_some_and(|l| l.name == "Markdown"));
-        let preview = matches!(pane.active_item(), Some(Item::Preview(_)));
+        let previewable = pane.active_item().and_then(Item::editor).is_some_and(|v| super::previewable(v.read(cx)).is_some());
+        let preview = pane.active_item().is_some_and(|i| i.preview_source(cx).is_some());
 
         let paths: Vec<Option<PathBuf>> = pane
             .items
@@ -590,7 +590,7 @@ impl Workspace {
                     })))
                     .children(tabs),
             )
-            .child(div().flex().flex_none().items_center().gap_1().px_2().h_full().when(markdown, |d| d.child(self.icon_button(
+            .child(div().flex().flex_none().items_center().gap_1().px_2().h_full().when(previewable, |d| d.child(self.icon_button(
                 ("md-preview", id),
                 Icon::Preview,
                 self.hint(window, "Open Preview", &ShowMarkdownPreview),

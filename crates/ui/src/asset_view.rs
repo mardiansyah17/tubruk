@@ -2,7 +2,8 @@
 //! zoom; decoded by [`PictureLoader`]), video and audio play inside the tab via [`platform::video::Player`] (video frames
 //! drawn as `RenderImage`, audio played by the OS), Lottie animations (`.lottie`, or `.json`
 //! whose contents are Lottie) are rendered by the `lottie` crate (ThorVG in a worker process) on the background executor
-//! and played in a loop. Other files that aren't text get a card saying so.
+//! and played in a loop. SVG files open as text; their preview tab ([`AssetView::svg_preview`]) draws the editor's
+//! contents on the same stage as images. Other files that aren't text get a card saying so.
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -12,8 +13,8 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Asset, Bounds, BoxShadow, ElementId, Rgba, Transformation, Context, Div, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla, ImageAssetLoader, KeyDownEvent, MouseButton,
-    BackgroundExecutor, MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, Point, Render, RenderImage, Resource, ScrollEvent, ScrollHandle, SharedString, Size, Stateful, StyledImage, Task,
+    Animation, AnimationExt, AnyElement, App, Asset, Bounds, BoxShadow, ElementId, Rgba, Transformation, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla, ImageAssetLoader, KeyDownEvent, ParsedSvg, MouseButton,
+    BackgroundExecutor, MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, Point, Render, RenderImage, Resource, ScrollEvent, ScrollHandle, SharedString, Size, Stateful, StyledImage, Subscription, SvgRenderer, SvgSize, Task,
     Window, canvas, div, img, point, prelude::*, px, rgba,
 };
 use platform::audio::{Source, Tap};
@@ -21,6 +22,7 @@ use platform::video::{Player, Status};
 use theme::Theme;
 
 use crate::anim;
+use crate::editor_view::EditorView;
 use crate::icons::{self, Icon, icon};
 use crate::media::{BANDS, ember_track, flicker, glow_shadow, spectrum, spectrum_levels};
 
@@ -30,6 +32,8 @@ pub(crate) enum Kind {
     Image,
     Media,
     Lottie,
+    /// Preview of an SVG document open in an editor; never returned by [`kind`].
+    Svg,
     /// Not text and not something we can show: a card instead of an editor.
     Binary,
 }
@@ -349,6 +353,58 @@ struct Playback {
     _poll: Task<()>,
 }
 
+/// Largest SVG raster in pixels (64 MB).
+const MAX_SVG_PIXELS: f32 = 16. * 1024. * 1024.;
+
+/// Wait for a pause in typing or zooming before an SVG that is already shown is drawn again.
+const SVG_PAUSE: Duration = Duration::from_millis(80);
+
+/// An SVG drawn from the contents of an editor.
+struct SvgPreview {
+    source: Entity<EditorView>,
+    /// Document version and scale of the last attempt; anything else on render starts a new one.
+    drawn: Option<(u64, f32)>,
+    /// Parsed document and its size, kept so zooming doesn't parse again.
+    parsed: Option<(u64, Arc<ParsedSvg>, (f32, f32))>,
+    /// Why the current contents can't be drawn; the last good picture stays.
+    error: Option<SharedString>,
+    /// The attempt in progress, one at a time.
+    task: Option<Task<()>>,
+    _observe: Subscription,
+}
+
+/// Raster scale of an SVG of `dims` shown at `scale` (device pixels per unit), within the texture and memory limits.
+// ponytail: the whole document is one texture, so it softens when zoomed far in; draw only the visible part if that matters.
+fn svg_scale(dims: (f32, f32), scale: f32) -> f32 {
+    scale.min(8192. / dims.0.max(dims.1)).min((MAX_SVG_PIXELS / (dims.0 * dims.1)).sqrt())
+}
+
+type SvgDrawing = (Arc<ParsedSvg>, (f32, f32), f32, Arc<RenderImage>);
+
+/// Parse `text` (unless `parsed` is given) and draw it at the scale `shown_at` returns for its size, on a thread of
+/// its own: usvg and resvg recurse per nesting level (up to 1024), which overflows the stack of a pool thread.
+fn draw_svg(renderer: SvgRenderer, parsed: Option<(Arc<ParsedSvg>, (f32, f32))>, text: String, shown_at: impl FnOnce((f32, f32)) -> f32 + Send + 'static) -> impl Future<Output = Result<SvgDrawing, String>> {
+    let draw = move || {
+        let (parsed, dims) = match parsed {
+            Some(parsed) => parsed,
+            None => {
+                let size = usvg::Tree::from_str(&text, &usvg::Options::default()).map_err(|e| e.to_string())?.size();
+                (Arc::new(renderer.parse_svg(text.as_bytes()).map_err(|e| e.to_string())?), (size.width(), size.height()))
+            }
+        };
+        let scale = svg_scale(dims, shown_at(dims));
+        let side = |s: f32| gpui::DevicePixels((s * scale).round().max(1.) as i32);
+        let image = renderer.render_parsed(&parsed, SvgSize::ExactSize(gpui::size(side(dims.0), side(dims.1)))).map_err(|e| e.to_string())?;
+        Ok((parsed, dims, scale, image))
+    };
+    let (done, result) = futures::channel::oneshot::channel();
+    let thread = std::thread::Builder::new().name("svg".into()).stack_size(64 << 20).spawn(move || done.send(draw()).ok());
+    async move {
+        thread.map_err(|e| e.to_string())?;
+        result.await.unwrap_or_else(|_| Err("This SVG could not be drawn".into()))
+    }
+}
+
 pub(crate) struct AssetView {
     path: PathBuf,
     kind: Kind,
@@ -370,6 +426,7 @@ pub(crate) struct AssetView {
     area: Rc<Cell<Size<gpui::Pixels>>>,
     playback: Option<Playback>,
     lottie: Option<LottiePlayer>,
+    svg: Option<SvgPreview>,
     /// Stage backdrop for images and Lottie.
     backdrop: Backdrop,
     theme: Theme,
@@ -467,7 +524,101 @@ impl AssetView {
                 }),
             }
         });
-        Self { path, kind, bytes, zoom: None, native: None, shown: None, animation: None, drawn: Instant::now(), scroll: ScrollHandle::new(), area: Rc::default(), playback, lottie, backdrop: Backdrop::Checker, theme: theme.clone(), focus: cx.focus_handle() }
+        Self { path, kind, bytes, zoom: None, native: None, shown: None, animation: None, drawn: Instant::now(), scroll: ScrollHandle::new(), area: Rc::default(), playback, lottie, svg: None, backdrop: Backdrop::Checker, theme: theme.clone(), focus: cx.focus_handle() }
+    }
+
+    /// Preview of the SVG in `source`, following its unsaved contents.
+    pub(crate) fn svg_preview(source: &Entity<EditorView>, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let path = source.read(cx).editor.path().unwrap_or_default();
+        let mut this = Self::new(path, Kind::Svg, theme, window, cx);
+        this.set_source(source, cx);
+        this
+    }
+
+    /// The editor an SVG preview is drawn from; may no longer have a tab (closed by the user).
+    pub(crate) fn source(&self) -> Option<&Entity<EditorView>> {
+        self.svg.as_ref().map(|s| &s.source)
+    }
+
+    /// Replace the source editor (another tab of the same document, when its source tab is closed).
+    pub(crate) fn set_source(&mut self, source: &Entity<EditorView>, cx: &mut Context<Self>) {
+        let _observe = cx.observe(source, |this, _, cx| this.refresh(cx));
+        let old = self.svg.take();
+        let (drawn, parsed, error) = old.map_or((None, None, None), |s| (s.drawn, s.parsed, s.error));
+        self.svg = Some(SvgPreview { source: source.clone(), drawn, parsed, error, task: None, _observe });
+        cx.notify();
+    }
+
+    /// Render again if the source document changed. Also called by the workspace when any editor changes, because
+    /// typing in another split of the same document doesn't notify this source editor.
+    pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
+        let Some(svg) = &self.svg else { return };
+        let editor = &svg.source.read(cx).editor;
+        let path = editor.path().filter(|p| *p != self.path);
+        if path.is_some() || svg.drawn.is_none_or(|(version, _)| version != editor.version()) {
+            self.path = path.unwrap_or_else(|| self.path.clone());
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_theme(&mut self, theme: &Theme, cx: &mut Context<Self>) {
+        self.theme = theme.clone();
+        cx.notify();
+    }
+
+    /// Draw the SVG again in the background when its text or the scale it is shown at changed. Called on
+    /// render, so a hidden tab does nothing.
+    fn update_svg(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dpr = window.scale_factor();
+        let Some(svg) = &self.svg else { return };
+        let version = svg.source.read(cx).editor.version();
+        let current = svg.drawn.is_some_and(|(v, scale)| v == version && (svg.error.is_some() || self.native.is_some_and(|d| svg_scale(d, self.scale(d) * dpr) == scale)));
+        if current || svg.task.is_some() {
+            return;
+        }
+        let pause = if self.shown.is_some() { SVG_PAUSE } else { Duration::ZERO };
+        let task = cx.spawn_in(window, async move |this, cx| {
+            if !pause.is_zero() {
+                cx.background_executor().timer(pause).await;
+            }
+            let Ok(Some((version, job))) = this.update_in(cx, |this, window, cx| {
+                let svg = this.svg.as_ref()?;
+                let (zoom, area, dpr) = (this.zoom, this.area.get(), window.scale_factor());
+                let view = svg.source.read(cx);
+                let version = view.editor.version();
+                let parsed = svg.parsed.clone().filter(|p| p.0 == version);
+                let text = if parsed.is_none() { view.text() } else { String::new() };
+                let scale = move |dims| zoom.unwrap_or_else(|| fit_scale(dims, (area.width.into(), area.height.into()))) * dpr;
+                Some((version, draw_svg(cx.svg_renderer(), parsed.map(|(_, parsed, dims)| (parsed, dims)), text, scale)))
+            }) else {
+                return;
+            };
+            let result = job.await;
+            this.update_in(cx, |this, window, cx| {
+                let Some(svg) = &mut this.svg else { return };
+                svg.task = None;
+                match result {
+                    Ok((parsed, dims, scale, image)) => {
+                        svg.drawn = Some((version, scale));
+                        svg.parsed = Some((version, parsed, dims));
+                        svg.error = None;
+                        this.native = Some(dims);
+                        if let Some(old) = this.shown.replace(image) {
+                            window.drop_image(old).ok();
+                        }
+                    }
+                    Err(error) => {
+                        svg.drawn = Some((version, 0.));
+                        svg.error = Some(error.into());
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        if let Some(svg) = &mut self.svg {
+            svg.task = Some(task);
+        }
     }
 
     /// Memory of the decoded image, zero when none is loaded.
@@ -482,6 +633,9 @@ impl AssetView {
         let frames = [self.shown.take(), self.animation.take().and_then(|a| a.frame), self.playback.as_mut().and_then(|p| p.frame.take()), self.lottie.as_mut().and_then(|l| l.image.take())];
         for image in frames.into_iter().flatten() {
             cx.drop_image(image, None);
+        }
+        if let Some(svg) = &mut self.svg {
+            (svg.drawn, svg.parsed, svg.task) = (None, None, None);
         }
     }
 
@@ -648,8 +802,13 @@ impl AssetView {
         &self.path
     }
 
-    pub(crate) fn title(&self) -> SharedString {
+    fn file_name(&self) -> SharedString {
         self.path.file_name().map_or_else(|| "Untitled".into(), |n| n.to_string_lossy().to_string().into())
+    }
+
+    /// Tab title.
+    pub(crate) fn title(&self) -> SharedString {
+        if self.svg.is_some() { format!("Preview {}", self.file_name()).into() } else { self.file_name() }
     }
 
     fn color(&self, key: &str) -> Hsla {
@@ -762,7 +921,7 @@ impl AssetView {
             .h(px(46.))
             .px(px(16.))
             .child(icons::file_icon(&self.path).element(16.))
-            .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(self.title()))
+            .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(self.file_name()))
             .child(
                 div()
                     .flex_none()
@@ -937,7 +1096,7 @@ impl AssetView {
                     .border_color(self.color("widget.border"))
                     .child(icon(Icon::Warning, 30., muted)),
             )
-            .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(self.title()))
+            .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(self.file_name()))
             .child(div().max_w(px(480.)).text_center().text_color(muted).child(error.to_string()))
             .children(action)
     }
@@ -948,10 +1107,20 @@ impl AssetView {
 
     fn render_image(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let reduce = cx.reduce_motion();
-        let picture = match window.use_asset::<PictureLoader>(&self.path.as_path().into(), cx) {
-            Some(Err(error)) => return self.failure(&error, Some(self.open_button(cx))),
-            Some(Ok(picture)) => Some(picture),
-            None => None,
+        self.update_svg(window, cx);
+        let error = self.svg.as_ref().and_then(|s| s.error.clone());
+        let picture = if self.svg.is_some() {
+            match (&self.shown, self.native, &error) {
+                (Some(image), Some(size), _) => Some(Picture { image: image.clone(), size, animation: None }),
+                (_, _, Some(error)) => return self.failure(error, None),
+                _ => None,
+            }
+        } else {
+            match window.use_asset::<PictureLoader>(&self.path.as_path().into(), cx) {
+                Some(Err(error)) => return self.failure(&error, Some(self.open_button(cx))),
+                Some(Ok(picture)) => Some(picture),
+                None => None,
+            }
         };
         let dims = picture.as_ref().map(|p| p.size);
         self.native = dims;
@@ -981,7 +1150,8 @@ impl AssetView {
         if let Some((w, h)) = dims {
             facts.push(format!("{w} × {h}"));
         }
-        facts.extend(self.bytes.map(format_size));
+        // The size on disk says nothing about unsaved contents.
+        facts.extend(self.bytes.filter(|_| self.svg.is_none()).map(format_size));
         let (accent, active) = (self.color("tubruk.media.accent"), self.color("tubruk.media.accent").opacity(0.16));
         let mode = |this: &Self, id: &'static str, label: &'static str, on: bool, zoom: Option<f32>| {
             this.button(id, label, move |this, _| this.zoom = zoom, cx).border_color(gpui::transparent_black()).when(on, |d| d.bg(active).text_color(accent))
@@ -1004,7 +1174,12 @@ impl AssetView {
             .size_full()
             .flex()
             .flex_col()
-            .child(enter(self.header("Image", facts, vec![self.backdrop_picker(cx)]), "asset-header-in", 0., 360, reduce))
+            .child(enter(self.header(if self.svg.is_some() { "SVG" } else { "Image" }, facts, vec![self.backdrop_picker(cx)]), "asset-header-in", 0., 360, reduce))
+            // The last good picture stays while the text is broken halfway through an edit.
+            .children(error.map(|error| {
+                let color = self.color("editorWarning.foreground");
+                div().flex_none().flex().items_center().gap(px(6.)).px(px(16.)).pb(px(6.)).text_size(px(12.)).text_color(color).child(icon(Icon::Warning, 14., color)).child(div().min_w_0().truncate().child(error))
+            }))
             .child(
                 div().flex_1().min_h_0().px(px(28.)).pt(px(8.)).pb(px(12.)).child(
                     div()
@@ -1351,7 +1526,7 @@ impl Render for AssetView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.drawn = Instant::now();
         let body = match self.kind {
-            Kind::Image => self.render_image(window, cx).into_any_element(),
+            Kind::Image | Kind::Svg => self.render_image(window, cx).into_any_element(),
             Kind::Media => self.render_media(window, cx).into_any_element(),
             Kind::Lottie => self.render_lottie(cx).into_any_element(),
             // Revealed rather than opened: opening an `.exe` would run it.
@@ -1365,6 +1540,8 @@ impl Render for AssetView {
             }
         };
         div()
+            // Show Source has the same shortcut in both previews.
+            .when(self.svg.is_some(), |d| d.key_context("MarkdownPreview"))
             .track_focus(&self.focus)
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| window.focus(&this.focus, cx)))
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
@@ -1483,6 +1660,28 @@ mod tests {
         std::fs::File::create(dir.join("huge.log")).unwrap().set_len(MAX_TEXT + 1).unwrap();
         assert!(!opens_as_text(&dir.join("huge.log")));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn svg_raster_is_sharp_but_bounded() {
+        assert_eq!(svg_scale((24., 24.), 32.), 32., "as sharp as it is shown");
+        assert_eq!(svg_scale((16384., 10.), 1.), 0.5, "texture side");
+        let s = svg_scale((8000., 8000.), 1.);
+        assert!((8000. * s).powi(2) <= MAX_SVG_PIXELS * 1.001 && s > 0.5, "memory: {s}");
+    }
+
+    #[test]
+    fn svg_is_drawn_from_text() {
+        let draw = |text: &str, scale: f32| futures::executor::block_on(draw_svg(SvgRenderer::new(Arc::new(())), None, text.into(), move |_| scale));
+        let svg = |body: &str| format!("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 30 20'>{body}</svg>");
+        let (_, dims, scale, image) = draw(&svg("<rect width='30' height='20' fill='red'/>"), 4.).unwrap();
+        assert_eq!((dims, scale), ((30., 20.), 4.));
+        assert_eq!((image.size(0).width.0, image.size(0).height.0), (120, 80), "sharp at the scale shown");
+        assert_eq!(image.as_bytes(0).unwrap()[..4], [0, 0, 255, 255], "BGRA");
+        assert!(draw("<svg", 1.).is_err());
+        // Used to overflow the stack of a pool thread and crash the app.
+        let deep = format!("{}<rect width='9' height='9'/>{}", "<g opacity='0.9'>".repeat(900), "</g>".repeat(900));
+        assert!(draw(&svg(&deep), 1.).is_ok());
     }
 
     #[test]

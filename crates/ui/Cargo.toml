@@ -31,3 +31,5 @@ globset = "0.4"
 anyhow.workspace = true
 # Already compiled for GPUI (same features); used to convert pasted images to PNG, to read TGA and to play animations.
 image = { version = "0.25", default-features = false, features = ["png", "bmp", "jpeg", "gif", "tga", "webp"] }
+# Already compiled for GPUI, whose `ParsedSvg` doesn't tell the size of the document.
+usvg = { version = "0.49", default-features = false }

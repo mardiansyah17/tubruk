@@ -397,10 +397,34 @@ enum Item {
     Asset(Entity<AssetView>),
 }
 
+/// Documents with a preview tab.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Previewable {
+    Markdown,
+    Svg,
+}
+
+fn previewable(view: &EditorView) -> Option<Previewable> {
+    if view.editor.language().is_some_and(|l| l.name == "Markdown") {
+        return Some(Previewable::Markdown);
+    }
+    let svg = view.editor.path().is_some_and(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg")));
+    svg.then_some(Previewable::Svg)
+}
+
 impl Item {
     fn editor(&self) -> Option<&Entity<EditorView>> {
         match self {
             Item::Editor(view) => Some(view),
+            _ => None,
+        }
+    }
+
+    /// The editor a preview tab (Markdown or SVG) is drawn from.
+    fn preview_source(&self, cx: &App) -> Option<Entity<EditorView>> {
+        match self {
+            Item::Preview(view) => Some(view.read(cx).source().clone()),
+            Item::Asset(view) => view.read(cx).source().cloned(),
             _ => None,
         }
     }
@@ -456,6 +480,7 @@ impl Item {
             Item::Claude(view) => crate::icons::FileIcon::Image(view.read(cx).agent().color_logo_path().into()),
             Item::Diff(view) => crate::icons::file_icon(view.read(cx).path()),
             Item::Preview(_) => crate::icons::FileIcon::Glyph(crate::icons::Icon::Preview, crate::icons::MARKDOWN),
+            Item::Asset(view) if view.read(cx).source().is_some() => crate::icons::FileIcon::Glyph(crate::icons::Icon::Preview, crate::icons::MARKDOWN),
             Item::Asset(view) => crate::icons::file_icon(view.read(cx).path()),
         }
     }
@@ -469,6 +494,7 @@ impl Item {
             Item::Claude(view) => view.read(cx).agent().name().into(),
             Item::Diff(view) => view.read(cx).title(),
             Item::Preview(view) => view.read(cx).path().map_or_else(|| "Markdown Preview".into(), |p| format!("Preview of {}", p.display()).into()),
+            Item::Asset(view) if view.read(cx).source().is_some() => format!("Preview of {}", view.read(cx).path().display()).into(),
             Item::Asset(view) => view.read(cx).path().display().to_string().into(),
         }
     }
@@ -1209,17 +1235,25 @@ impl Workspace {
         self.panes.iter().flat_map(|p| p.items.iter().filter_map(preview)).collect()
     }
 
-    /// Markdown Preview for the active editor: a new tab in the same pane, or in the next pane
+    fn asset_views(&self) -> Vec<Entity<AssetView>> {
+        let asset = |item: &Item| match item {
+            Item::Asset(view) => Some(view.clone()),
+            _ => None,
+        };
+        self.panes.iter().flat_map(|p| p.items.iter().filter_map(asset)).collect()
+    }
+
+    /// Preview for the active editor (Markdown or SVG): a new tab in the same pane, or in the next pane
     /// (`to_side`; a new pane on the right if there is none) with focus staying in the editor. A preview
     /// already open for that editor is shown again.
     pub(super) fn open_markdown_preview(&mut self, to_side: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(view) = self.active_view() else { return };
-        if view.read(cx).editor.language().is_none_or(|l| l.name != "Markdown") {
-            return self.show_message("Markdown Preview is only available for Markdown files".into(), cx);
-        }
+        let Some(kind) = previewable(view.read(cx)) else {
+            return self.show_message("Preview is only available for Markdown and SVG files".into(), cx);
+        };
         let source = self.active;
         let open = self.panes.iter().find_map(|p| {
-            let i = p.items.iter().position(|item| matches!(item, Item::Preview(m) if m.read(cx).source() == &view))?;
+            let i = p.items.iter().position(|item| item.preview_source(cx).as_ref() == Some(&view))?;
             Some((p.id, i))
         });
         if let Some((pane, i)) = open {
@@ -1229,13 +1263,19 @@ impl Workspace {
             }
             return;
         }
-        let search = self.find.active_query();
-        let preview = cx.new(|cx| {
-            let mut preview = MarkdownPreview::new(&view, &self.settings, &self.theme, cx);
-            preview.set_search(search, cx);
-            preview
-        });
-        cx.subscribe_in(&preview, window, |this, _, e: &OpenFile, window, cx| this.open_path(e.path.clone(), window, cx)).detach();
+        let item = match kind {
+            Previewable::Svg => Item::Asset(cx.new(|cx| AssetView::svg_preview(&view, &self.theme, window, cx))),
+            Previewable::Markdown => {
+                let search = self.find.active_query();
+                let preview = cx.new(|cx| {
+                    let mut preview = MarkdownPreview::new(&view, &self.settings, &self.theme, cx);
+                    preview.set_search(search, cx);
+                    preview
+                });
+                cx.subscribe_in(&preview, window, |this, _, e: &OpenFile, window, cx| this.open_path(e.path.clone(), window, cx)).detach();
+                Item::Preview(preview)
+            }
+        };
         if to_side {
             let order = self.layout.panes();
             self.active = match order.iter().position(|p| *p == source).and_then(|i| order.get(i + 1)) {
@@ -1249,7 +1289,7 @@ impl Workspace {
                 }
             };
         }
-        self.add_item(Item::Preview(preview), window, cx);
+        self.add_item(item, window, cx);
         if to_side {
             self.activate(source, None, window, cx);
         }
@@ -1258,23 +1298,23 @@ impl Workspace {
     /// Show Source from the active preview tab: its source editor tab is activated (mounted again in this pane
     /// if already closed) with the cursor at the visible/selected block.
     pub(super) fn show_markdown_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Item::Preview(preview)) = self.pane(self.active).active_item().cloned() else { return };
-        let (source, at) = {
-            let p = preview.read(cx);
-            (p.source().clone(), p.source_offset())
-        };
+        let Some(item) = self.pane(self.active).active_item().cloned() else { return };
+        let Some(source) = item.preview_source(cx) else { return };
         if self.views().contains(&source) {
             self.reveal(&source, window, cx);
         } else {
             self.add_item(Item::Editor(source.clone()), window, cx);
         }
-        source.update(cx, |v, cx| v.select_range(at..at, cx));
+        if let Item::Preview(preview) = item {
+            let at = preview.read(cx).source_offset();
+            source.update(cx, |v, cx| v.select_range(at..at, cx));
+        }
     }
 
     /// Preview source editors that no longer have a tab (their tab closed, the preview still open).
     fn hidden_preview_sources(&self, cx: &App) -> Vec<Entity<EditorView>> {
         let views = self.views();
-        let mut hidden: Vec<Entity<EditorView>> = self.markdown_previews().iter().map(|p| p.read(cx).source().clone()).filter(|s| !views.contains(s)).collect();
+        let mut hidden: Vec<Entity<EditorView>> = self.panes.iter().flat_map(|p| &p.items).filter_map(|i| i.preview_source(cx)).filter(|s| !views.contains(s)).collect();
         hidden.dedup();
         hidden
     }
@@ -1690,6 +1730,9 @@ impl Workspace {
             // A preview whose source is another split of the same document also needs the new text.
             for preview in this.markdown_previews() {
                 preview.update(cx, |p, cx| p.refresh(cx));
+            }
+            for asset in this.asset_views() {
+                asset.update(cx, |a, cx| a.refresh(cx));
             }
             cx.notify();
         })
@@ -2201,14 +2244,18 @@ impl Workspace {
     /// document, or keep holding `view` without a tab. Unsaved changes (the user chose
     /// Don't Save) are discarded by reloading the contents from disk.
     fn detach_preview_source(&mut self, view: &Entity<EditorView>, cx: &mut Context<Self>) {
-        let previews: Vec<_> = self.markdown_previews().into_iter().filter(|p| p.read(cx).source() == view).collect();
+        let previews: Vec<Item> = self.panes.iter().flat_map(|p| &p.items).filter(|i| i.preview_source(cx).as_ref() == Some(view)).cloned().collect();
         if previews.is_empty() {
             return;
         }
         let editor = &view.read(cx).editor;
         let other = self.views().into_iter().find(|v| v != view && v.read(cx).editor.same_document(editor));
         match other {
-            Some(other) => previews.iter().for_each(|p| p.update(cx, |p, cx| p.set_source(&other, cx))),
+            Some(other) => previews.iter().for_each(|p| match p {
+                Item::Preview(p) => p.update(cx, |p, cx| p.set_source(&other, cx)),
+                Item::Asset(a) => a.update(cx, |a, cx| a.set_source(&other, cx)),
+                _ => {}
+            }),
             None if editor.is_dirty() => {
                 if let Some(text) = editor.path().and_then(|path| std::fs::read_to_string(path).ok()) {
                     view.update(cx, |v, cx| v.reload_from_disk(&text, cx));
@@ -2309,6 +2356,9 @@ impl Workspace {
         }
         for m in self.markdown_previews() {
             m.update(cx, |m, cx| m.set_theme(&theme, cx));
+        }
+        for a in self.asset_views() {
+            a.update(cx, |a, cx| a.set_theme(&theme, cx));
         }
         self.media.update(cx, |m, cx| m.set_theme(&theme, cx));
         // The theme's `semanticHighlighting` flag can turn semantic tokens on/off.
