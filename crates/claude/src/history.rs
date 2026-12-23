@@ -260,9 +260,9 @@ fn events(text: &str, sidechain: bool) -> Vec<Event> {
             }
             // Compact boundaries show again when an old session is opened.
             "system" if m["subtype"] == "compact_boundary" => events.extend(parse(&m)),
-            // A background task ended.
+            // A background task ended, or an agent handed its report back.
             "queue-operation" if m["operation"] == "enqueue" => {
-                let task = m["content"].as_str().and_then(|t| crate::tasks::from_notification(&m, t));
+                let task = m["content"].as_str().and_then(|t| crate::tasks::from_notification(&m, t).or_else(|| crate::tasks::from_message(t)));
                 events.extend(task.map(|t| Event::Task(Box::new(t))));
             }
             _ => {}

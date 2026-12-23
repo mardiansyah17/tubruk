@@ -86,6 +86,22 @@ fn in_background(t: &TaskUpdate) -> bool {
     t.background == Some(true)
 }
 
+/// Label and tooltip of the composer pill, and whether something runs. As in the VS Code extension a number means
+/// "running now": agents first, otherwise commands and workflows. Afterwards only a session that had agents keeps
+/// the pill (without a number); the output of ended commands is reached from their cards.
+fn pill_words(tasks: &[TaskUpdate], now: i64) -> Option<(String, String, bool)> {
+    let count = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
+    let working: Vec<&TaskUpdate> = tasks.iter().filter(|t| listed(t) && t.is_working()).collect();
+    let agents = working.iter().filter(|t| t.kind == Some(TaskKind::Agent)).count();
+    let words: Vec<String> = [(agents, "agent"), (working.len() - agents, "task")].into_iter().filter(|(n, _)| *n > 0).map(|(n, word)| count(n, word)).collect();
+    let Some(first) = words.first() else {
+        let had_agents = tasks.iter().any(|t| matches!(t.kind, Some(TaskKind::Agent | TaskKind::Workflow)));
+        return had_agents.then(|| ("Agents".into(), "No agents are working".into(), false));
+    };
+    let time = working.iter().filter_map(|t| t.started_at).min().map(|oldest| format!(" · {}", elapsed_label((now - oldest) / 1000)));
+    Some((format!("{first}{}", time.unwrap_or_default()), format!("{} running", words.join(" and ")), true))
+}
+
 /// Merge news about a task. News about something never announced (the CLI's own tasks) is dropped.
 fn merge(tasks: &mut Vec<TaskUpdate>, update: TaskUpdate, now: i64) {
     match tasks.iter_mut().find(|t| t.id == update.id) {
@@ -199,6 +215,27 @@ pub(super) fn preview_line(report: &str) -> String {
     let lines = || report.lines().map(str::trim).filter(|l| !l.is_empty());
     let line = lines().find(|l| !l.starts_with('#')).or(lines().next()).unwrap_or_default();
     line.trim_start_matches(['#', '>', '-', '*', ' ']).replace("**", "").replace('`', "")
+}
+
+/// Tool with which an agent hands its report back to the one that started it.
+const HANDBACK: &str = "SubagentHandback";
+
+/// Split an agent's transcript into its own steps and the report it handed back. A fork's transcript begins with
+/// the call that started it (`owner`): as a step it would link to the details it is shown in.
+fn own_steps(events: Vec<Event>, owner: Option<&str>) -> (Vec<Event>, Option<String>) {
+    let mut report = None;
+    let steps = events
+        .into_iter()
+        .filter(|e| match e {
+            Event::ToolUse { name, input, .. } if name == HANDBACK => {
+                report = input["message"].as_str().map(str::to_string).or(report.take());
+                false
+            }
+            Event::ToolUse { id, .. } => owner != Some(id.as_str()),
+            _ => true,
+        })
+        .collect();
+    (steps, report)
 }
 
 /// Entries of an agent's own transcript. Cards already in `old` keep the state the user gave them.
@@ -434,18 +471,22 @@ impl AgentView {
     }
 
     fn task_loaded(&mut self, ended: bool, result: Result<Loaded>, cx: &mut Context<Self>) {
+        let selected = self.task_panel.as_ref().and_then(|p| p.selected.clone());
+        let task = selected.as_deref().and_then(|id| find(&self.tasks, id));
         let Some(panel) = &mut self.task_panel else { return };
         panel.settled = ended;
         panel.unread = None;
-        let mut nested = Vec::new();
+        let (mut nested, mut handed) = (Vec::new(), None);
         match result {
             Ok(Loaded::Steps(None)) => {}
             Ok(Loaded::Steps(Some((size, events)))) => {
                 panel.known = size;
                 // Agents this one started: in a reopened session its own transcript is the only place that names them.
                 let ended = |e: &Event| if let Event::Task(t) = e { (!t.is_working()).then(|| (**t).clone()) } else { None };
-                nested = events.iter().filter_map(ended).map(|t| TaskUpdate { parent: panel.selected.clone(), ..t }).collect();
-                panel.entries = transcript_entries(events, &panel.entries);
+                nested = events.iter().filter_map(ended).filter(|t| Some(&t.id) != selected.as_ref()).map(|t| TaskUpdate { parent: selected.clone(), ..t }).collect();
+                let (steps, report) = own_steps(events, task.as_ref().and_then(|t| t.tool_use_id.as_deref()));
+                panel.entries = transcript_entries(steps, &panel.entries);
+                handed = report.filter(|r| task.as_ref().is_some_and(|t| t.report.as_ref() != Some(r)));
             }
             Ok(Loaded::Output(text)) => panel.output = Some(text),
             // A new agent has no transcript for a moment.
@@ -453,6 +494,11 @@ impl AgentView {
             Err(_) => {}
         }
         nested.into_iter().for_each(|t| merge(&mut self.tasks, t, now_ms()));
+        if let (Some(report), Some(id)) = (handed, selected.filter(|id| self.tasks.iter().any(|t| t.id == *id))) {
+            self.on_task(TaskUpdate { id, report: Some(report), ..Default::default() });
+            // Its card in the chat shows the first line of the report.
+            cx.notify();
+        }
         self.refresh(cx);
     }
 
@@ -524,23 +570,16 @@ impl AgentView {
         }
     }
 
-    /// Composer pill: how many tasks run and for how long (also after the turn ended); click = the map. Dim when
-    /// nothing runs but the session has tasks to look back at. Updated once a second by `clock`.
+    /// Composer pill ([`pill_words`]); click = the map. Dim when nothing runs. Updated once a second by `clock`.
     pub(super) fn render_task_pill(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
-        let shown: Vec<&TaskUpdate> = self.tasks.iter().filter(|t| listed(t)).collect();
-        let working: Vec<&TaskUpdate> = shown.iter().copied().filter(|t| t.is_working()).collect();
-        let count = |n: usize| format!("{n} task{}", if n == 1 { "" } else { "s" });
-        let (label, color, tip) = match working.iter().filter_map(|t| t.started_at).min() {
-            _ if shown.is_empty() => return None,
-            Some(oldest) => {
-                let label = format!("{} · {}", count(working.len()), elapsed_label((now_ms() - oldest) / 1000));
-                (label, rgba(self.palette().accent), format!("{} running", count(working.len())))
-            }
-            None => (count(shown.len()), self.color("descriptionForeground"), format!("{} in this session", count(shown.len()))),
+        let (label, tip, running) = pill_words(&self.tasks, now_ms())?;
+        let color = if running { rgba(self.palette().accent) } else { self.color("descriptionForeground") };
+        // Little space: only the number, or only the icon when nothing runs.
+        let label = match self.narrow() {
+            true => label.split(' ').next().filter(|_| running).map(str::to_string),
+            false => Some(label),
         };
-        let label = if self.narrow() { label.split(' ').next().unwrap_or_default().to_string() } else { label };
         let tip = crate::workspace::tooltip(format!("{tip} · Click to open the agent map").into(), platform::default_ui_font().into(), &self.theme);
-        let running = !working.is_empty();
         Some(
             self.chip("tasks", cx, |this, cx| this.open_tasks(None, cx))
                 .h(px(22.))
@@ -549,7 +588,7 @@ impl AgentView {
                 .text_color(color)
                 .when(running, |d| d.bg(Rgba { a: 0.12, ..color }))
                 .child(icon(Icon::ListTree, 12., color))
-                .child(label)
+                .children(label)
                 .tooltip(tip),
         )
     }
@@ -1021,6 +1060,19 @@ mod tests {
     }
 
     #[test]
+    fn pill_counts_only_what_runs() {
+        let shell = |id: &str| TaskUpdate { kind: Some(TaskKind::Shell), background: Some(true), ..agent(id, None) };
+        let done = |t: TaskUpdate| TaskUpdate { state: Some(TaskState::Finished), ..t };
+        let label = |tasks: &[TaskUpdate]| pill_words(tasks, 6000).map(|(label, ..)| label.split(" · ").next().unwrap().to_string());
+        assert_eq!(label(&[shell("a"), shell("b"), done(shell("c"))]).as_deref(), Some("2 tasks"));
+        assert_eq!(label(&[done(shell("a")), done(shell("b"))]), None, "only ended commands: no pill");
+        assert_eq!(label(&[done(agent("a", None)), done(shell("b"))]).as_deref(), Some("Agents"));
+        assert_eq!(label(&[done(agent("a", None)), shell("b")]).as_deref(), Some("1 task"));
+        let (_, tip, running) = pill_words(&[agent("a", None), shell("b"), shell("c")], 6000).unwrap();
+        assert_eq!((tip.as_str(), running), ("1 agent and 2 tasks running", true));
+    }
+
+    #[test]
     fn ended_tasks_are_noticed() {
         let mut tasks = Vec::new();
         merge(&mut tasks, TaskUpdate { id: "x".into(), activity: Some("?".into()), ..Default::default() }, 5);
@@ -1069,6 +1121,15 @@ mod tests {
         assert!(!listed(&TaskUpdate { kind: Some(TaskKind::Shell), background: Some(false), ..Default::default() }));
         assert_eq!(preview_line("\n# Title\n\n- **Read** `calc`\nmore"), "Read calc");
         assert_eq!(preview_line("# Only a title"), "Only a title");
+    }
+
+    #[test]
+    fn own_steps_leave_out_the_start_and_the_handback() {
+        let tool = |id: &str, name: &str, input: Value| Event::ToolUse { parent: None, id: id.into(), name: name.into(), input };
+        let events = vec![tool("t0", "Agent", json!({})), tool("t1", "Bash", json!({})), tool("t2", "Agent", json!({})), tool("t3", HANDBACK, json!({"message": "Done"}))];
+        let (steps, report) = own_steps(events, Some("t0"));
+        let ids: Vec<_> = steps.iter().map(|e| if let Event::ToolUse { id, .. } = e { id.as_str() } else { "" }).collect();
+        assert_eq!((ids, report.as_deref()), (vec!["t1", "t2"], Some("Done")));
     }
 
     #[test]

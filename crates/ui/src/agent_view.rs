@@ -4750,9 +4750,12 @@ impl AgentView {
                     .size_full()
                     .occlude()
                     .bg(self.color("editor.background"))
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                        this.close_overlay();
-                        cx.notify();
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                        // The second press of a double click on the button that opened this card lands here.
+                        if e.click_count == 1 {
+                            this.close_overlay();
+                            cx.notify();
+                        }
                     }))
                     // The chat behind is dimmed so the card in front gets the focus.
                     .map(|d| match exit {

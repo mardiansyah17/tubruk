@@ -107,7 +107,7 @@ pub(crate) fn system_event(m: &Value) -> Option<Event> {
             let base = base(m);
             TaskUpdate {
                 state,
-                report: text(&m["summary"]).filter(|_| report && state == Some(TaskState::Finished)),
+                report: text(&m["summary"]).filter(|s| report && state == Some(TaskState::Finished) && !handed_back(s)),
                 error: text(&m["summary"]).filter(|_| state == Some(TaskState::Failed)),
                 output_file: text(&m["output_file"]),
                 duration_ms: base.duration_ms.or(m["duration_ms"].as_u64()),
@@ -173,7 +173,7 @@ pub(crate) fn from_notification(m: &Value, text: &str) -> Option<TaskUpdate> {
         Some(body[start..end].trim())
     };
     let state = tag("status").and_then(state);
-    let result = tag("result").map(str::to_string);
+    let result = tag("result").map(unescape).filter(|r| !handed_back(r));
     let number = |name: &str| tag(name).and_then(|n| n.parse().ok());
     // Only an agent's result is prose; a workflow returns data.
     let agent = tag("task-id")?.starts_with('a');
@@ -183,13 +183,33 @@ pub(crate) fn from_notification(m: &Value, text: &str) -> Option<TaskUpdate> {
         state,
         ended_at: time(m, "timestamp"),
         report: result.filter(|_| agent && state == Some(TaskState::Finished)),
-        error: tag("summary").filter(|_| state == Some(TaskState::Failed)).map(str::to_string),
+        error: tag("summary").filter(|_| state == Some(TaskState::Failed)).map(unescape),
         output_file: tag("output-file").map(str::to_string),
         tokens: number("subagent_tokens"),
         tool_uses: number("tool_uses"),
         duration_ms: number("duration_ms"),
         ..Default::default()
     })
+}
+
+/// Report an agent handed back as a message (`<agent-message from="id">`); its notification then only points there.
+pub(crate) fn from_message(text: &str) -> Option<TaskUpdate> {
+    let (id, body) = text.trim().strip_prefix("<agent-message from=\"")?.split_once("\">")?;
+    let report = agent_report(body.trim_end().strip_suffix("</agent-message>")?)?;
+    Some(TaskUpdate { id: id.to_string(), report: Some(report), ..Default::default() })
+}
+
+/// The CLI's note to the model in place of a report that was handed back as a message.
+fn handed_back(report: &str) -> bool {
+    report.starts_with("This agent's report was delivered to you as a message")
+}
+
+/// Newer CLIs escape the texts inside a notification, older ones left them as they were (a bare `<` tells).
+fn unescape(text: &str) -> String {
+    match text.contains('<') {
+        true => text.to_string(),
+        false => text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&apos;", "'").replace("&amp;", "&"),
+    }
 }
 
 /// The report inside an `Agent` tool result. The CLI wraps it for the model: a frame line, every other line
@@ -278,6 +298,23 @@ mod tests {
         assert_eq!((t.tokens, t.tool_uses, t.duration_ms), (Some(33697), Some(1), Some(3192)));
         assert!(t.ended_at.is_some());
         assert_eq!(from_notification(&json!({}), "hi <task-notification>"), None);
+    }
+
+    #[test]
+    fn notification_results_are_unescaped() {
+        let report = |result: &str| from_notification(&json!({}), &format!("<task-notification>\n<task-id>a1</task-id>\n<status>completed</status>\n<result>{result}</result>\n</task-notification>")).unwrap().report;
+        assert_eq!(report("f(&amp;Path) -&gt; Vec&lt;T&gt;, &amp;lt;").as_deref(), Some("f(&Path) -> Vec<T>, &lt;"));
+        assert_eq!(report("Vec<T> is &amp; here").as_deref(), Some("Vec<T> is &amp; here"), "not escaped by an older CLI");
+    }
+
+    #[test]
+    fn handed_back_reports_come_from_the_message() {
+        let message = "<agent-message from=\"a1\">\n[Subagent hand-back] The report follows:\n  Done.\n  \n  - a\n</agent-message>";
+        let mut t = from_message(message).unwrap();
+        let note = "<task-notification>\n<task-id>a1</task-id>\n<status>completed</status>\n<result>This agent's report was delivered to you as a message from \"a1\" (its SubagentHandback call). Read it there; it is not repeated here.\n</result>\n</task-notification>";
+        t.merge(from_notification(&json!({}), note).unwrap());
+        assert_eq!((t.id.as_str(), t.state, t.report.as_deref()), ("a1", Some(TaskState::Finished), Some("Done.\n\n- a")));
+        assert_eq!(from_message("<agent-message from=\"a1\">\nhi\n</agent-message>"), None);
     }
 
     #[test]
