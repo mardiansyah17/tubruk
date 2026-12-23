@@ -299,6 +299,16 @@ mod tests {
     }
 
     #[test]
+    fn color_logos_have_small_intrinsic_size() {
+        // `img()` rasterizes at 2x the intrinsic size and the GPU shrinks it without mipmaps:
+        // much larger than the displayed size (14-32 px) gives jagged edges.
+        for icon in [Icon::ClaudeColor, Icon::CodexColor, Icon::LogoAccent] {
+            let bytes = Assets.load(icon.path()).unwrap().unwrap();
+            assert!(std::str::from_utf8(&bytes).unwrap().contains(r#"width="20" height="20""#), "{icon:?}");
+        }
+    }
+
+    #[test]
     fn file_glyphs_by_name_and_extension() {
         assert_eq!(file_glyph(Path::new("src/main.RS")).0, Icon::FileCode);
         assert_eq!(file_glyph(Path::new("Cargo.lock")).0, Icon::Lock, "special name beats extension");

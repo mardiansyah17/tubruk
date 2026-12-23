@@ -357,7 +357,7 @@ struct Playback {
 const MAX_SVG_PIXELS: f32 = 16. * 1024. * 1024.;
 
 /// Wait for a pause in typing or zooming before an SVG that is already shown is drawn again.
-const SVG_PAUSE: Duration = Duration::from_millis(80);
+pub(crate) const SVG_PAUSE: Duration = Duration::from_millis(80);
 
 /// An SVG drawn from the contents of an editor.
 struct SvgPreview {
@@ -375,15 +375,15 @@ struct SvgPreview {
 
 /// Raster scale of an SVG of `dims` shown at `scale` (device pixels per unit), within the texture and memory limits.
 // ponytail: the whole document is one texture, so it softens when zoomed far in; draw only the visible part if that matters.
-fn svg_scale(dims: (f32, f32), scale: f32) -> f32 {
+pub(crate) fn svg_scale(dims: (f32, f32), scale: f32) -> f32 {
     scale.min(8192. / dims.0.max(dims.1)).min((MAX_SVG_PIXELS / (dims.0 * dims.1)).sqrt())
 }
 
-type SvgDrawing = (Arc<ParsedSvg>, (f32, f32), f32, Arc<RenderImage>);
+pub(crate) type SvgDrawing = (Arc<ParsedSvg>, (f32, f32), f32, Arc<RenderImage>);
 
 /// Parse `text` (unless `parsed` is given) and draw it at the scale `shown_at` returns for its size, on a thread of
 /// its own: usvg and resvg recurse per nesting level (up to 1024), which overflows the stack of a pool thread.
-fn draw_svg(renderer: SvgRenderer, parsed: Option<(Arc<ParsedSvg>, (f32, f32))>, text: String, shown_at: impl FnOnce((f32, f32)) -> f32 + Send + 'static) -> impl Future<Output = Result<SvgDrawing, String>> {
+pub(crate) fn draw_svg(renderer: SvgRenderer, parsed: Option<(Arc<ParsedSvg>, (f32, f32))>, text: String, shown_at: impl FnOnce((f32, f32)) -> f32 + Send + 'static) -> impl Future<Output = Result<SvgDrawing, String>> {
     let draw = move || {
         let (parsed, dims) = match parsed {
             Some(parsed) => parsed,
@@ -1493,7 +1493,7 @@ fn format_time(d: Duration) -> String {
 }
 
 /// Scale so image `dims` fits in `area`, no larger than the original size.
-fn fit_scale(dims: (f32, f32), area: (f32, f32)) -> f32 {
+pub(crate) fn fit_scale(dims: (f32, f32), area: (f32, f32)) -> f32 {
     if dims.0 <= 0. || dims.1 <= 0. || area.0 <= 0. || area.1 <= 0. {
         return 1.;
     }

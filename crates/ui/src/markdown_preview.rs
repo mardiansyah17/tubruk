@@ -7,24 +7,27 @@
 //! Markdown source): matches are highlighted, F3/Enter selects and scrolls to the next match. The source editor is held by the preview, so the preview keeps following the file
 //! even if its editor tab is closed (the workspace reloads it from disk and attaches it again). Code blocks are colored from the source editor's highlights (the
 //! Markdown grammar already injects the code block languages). Local images are drawn directly; https images
-//! are first downloaded to a cache folder (the OS's built-in `curl`).
+//! are first downloaded to a cache folder (the OS's built-in `curl`). SVG images are drawn at the width they are shown at.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, FontStyle, FontWeight, HighlightStyle, Hsla, InteractiveText,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollEvent, ScrollHandle, SharedString, StyledText,
-    Subscription, TextLayout, Window, combine_highlights, div, img, prelude::*, px, rgba,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParsedSvg, Pixels, Point, Render, RenderImage, ScrollEvent, ScrollHandle, SharedString, StyledText,
+    Subscription, Task, TextLayout, Window, canvas, combine_highlights, div, img, prelude::*, px, rgba,
 };
 use editor::{Editor, Query};
 use settings::Settings;
 use theme::Theme;
 
 use crate::agent_view::OpenFile;
+use crate::asset_view::{SVG_PAUSE, draw_svg, fit_scale, svg_scale};
 use crate::editor_view::{Copy, EditorView, SelectAll};
 use crate::icons::{Icon, icon};
 use crate::markdown::{self, Block, Inline, Source};
@@ -42,6 +45,20 @@ enum Remote {
     Loading,
     Ready(PathBuf),
     Failed,
+}
+
+/// An SVG image drawn at the size it is shown at: `img(path)` always draws at twice the SVG's own size, and the GPU
+/// shrinks that without mipmaps, so a large diagram loses its thin lines.
+#[derive(Default)]
+struct SvgImage {
+    /// Parsed document and its size, kept so resizing doesn't parse again.
+    parsed: Option<(Arc<ParsedSvg>, (f32, f32))>,
+    /// The picture and its raster scale.
+    drawn: Option<(f32, Arc<RenderImage>)>,
+    /// Not an SVG, or a broken one: left to `img(path)`.
+    failed: bool,
+    /// The drawing in progress, one at a time.
+    task: Option<Task<()>>,
 }
 
 pub(crate) struct MarkdownPreview {
@@ -69,6 +86,9 @@ pub(crate) struct MarkdownPreview {
     /// turn a mouse position into a [`Spot`].
     layouts: RefCell<Vec<Vec<(usize, TextLayout)>>>,
     remote: HashMap<String, Remote>,
+    svgs: HashMap<PathBuf, SvgImage>,
+    /// Width available to images at the last frame.
+    image_width: Rc<Cell<f32>>,
     /// Find bar query and its matches (block, byte in the block's plain text), sorted.
     search: Option<Query>,
     matches: Vec<(usize, Range<usize>)>,
@@ -81,6 +101,7 @@ pub(crate) struct MarkdownPreview {
     code_scroll: HashMap<usize, ScrollHandle>,
     scroll_drag: scrollbar::Drag,
     _observe: Subscription,
+    _release: Subscription,
 }
 
 impl MarkdownPreview {
@@ -100,6 +121,8 @@ impl MarkdownPreview {
             selecting: false,
             layouts: RefCell::default(),
             remote: HashMap::new(),
+            svgs: HashMap::new(),
+            image_width: Rc::default(),
             search: None,
             matches: Vec::new(),
             theme: theme.clone(),
@@ -111,6 +134,11 @@ impl MarkdownPreview {
             code_scroll: HashMap::new(),
             scroll_drag: scrollbar::Drag::default(),
             _observe: cx.observe(source, |this, source, cx| this.sync(&source, cx)),
+            _release: cx.on_release(|this, cx| {
+                for (_, image) in this.svgs.drain().filter_map(|(_, svg)| svg.drawn) {
+                    cx.drop_image(image, None);
+                }
+            }),
         };
         this.sync(source, cx);
         this
@@ -261,6 +289,74 @@ impl MarkdownPreview {
                 .ok();
             })
             .detach();
+        }
+    }
+
+    /// File shown for image `url`; `None` while downloading, or if it isn't available.
+    fn image_path(&self, url: &str) -> Option<PathBuf> {
+        match self.remote.get(url) {
+            Some(Remote::Ready(path)) => Some(path.clone()),
+            Some(_) => None,
+            None => self.resolve(url).filter(|p| p.is_file()),
+        }
+    }
+
+    /// Draw the SVG images that are new or shown at another scale than they were drawn at, in the background, and
+    /// free those no longer in the document. Called on render, so a hidden tab does nothing.
+    fn update_svgs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let urls = self.blocks.iter().filter_map(|b| if let Block::Image { url, .. } = b { Some(url) } else { None });
+        let paths: Vec<PathBuf> = urls.filter_map(|url| self.image_path(url)).filter(|p| may_be_svg(p)).collect();
+        for (_, svg) in self.svgs.extract_if(|p, _| !paths.contains(p)) {
+            if let Some((_, image)) = svg.drawn {
+                cx.drop_image(image, Some(window));
+            }
+        }
+        let (width, dpr) = (self.image_width.get(), window.scale_factor());
+        if width <= 0. {
+            return;
+        }
+        for path in paths {
+            let svg = self.svgs.entry(path.clone()).or_default();
+            let current = svg.parsed.as_ref().zip(svg.drawn.as_ref()).is_some_and(|((_, dims), (scale, _))| svg_scale(*dims, shown_scale(*dims, width, dpr)) == *scale);
+            if current || svg.failed || svg.task.is_some() {
+                continue;
+            }
+            let pause = if svg.drawn.is_some() { SVG_PAUSE } else { Duration::ZERO };
+            svg.task = Some(cx.spawn_in(window, async move |this, cx| {
+                if !pause.is_zero() {
+                    cx.background_executor().timer(pause).await;
+                }
+                let Ok((parsed, width, dpr, renderer)) = this.update_in(cx, |this, window, cx| {
+                    (this.svgs.get(&path).and_then(|s| s.parsed.clone()), this.image_width.get(), window.scale_factor(), cx.svg_renderer())
+                }) else {
+                    return;
+                };
+                let text = if parsed.is_some() {
+                    Ok(String::new())
+                } else {
+                    let path = path.clone();
+                    cx.background_executor().spawn(async move { std::fs::read_to_string(path) }).await
+                };
+                let result = match text {
+                    Ok(text) => draw_svg(renderer, parsed, text, move |dims| shown_scale(dims, width, dpr)).await,
+                    Err(e) => Err(e.to_string()),
+                };
+                this.update_in(cx, |this, window, cx| {
+                    let Some(svg) = this.svgs.get_mut(&path) else { return };
+                    svg.task = None;
+                    match result {
+                        Ok((parsed, dims, scale, image)) => {
+                            svg.parsed = Some((parsed, dims));
+                            if let Some((_, old)) = svg.drawn.replace((scale, image)) {
+                                cx.drop_image(old, Some(window));
+                            }
+                        }
+                        Err(_) => svg.failed = true,
+                    }
+                    cx.notify();
+                })
+                .ok();
+            }));
         }
     }
 
@@ -586,14 +682,31 @@ impl MarkdownPreview {
                     Inline { links: vec![(0..text.len(), url.clone())], text, ..Default::default() }
                 };
                 // http images (not https) and those that failed to download are shown as links.
-                let local = || self.resolve(url).filter(|p| p.is_file());
-                let path = match self.remote.get(url) {
-                    Some(Remote::Ready(path)) => Some(path.clone()),
-                    Some(Remote::Loading) => return div().h(px(22.)).text_color(muted).child(format!("Loading {url}…")).into_any_element(),
-                    Some(Remote::Failed) => None,
-                    None => local(),
-                };
-                match path {
+                if matches!(self.remote.get(url), Some(Remote::Loading)) {
+                    return div().h(px(22.)).text_color(muted).child(format!("Loading {url}…")).into_any_element();
+                }
+                match self.image_path(url) {
+                    Some(path) if may_be_svg(&path) && self.svgs.get(&path).is_none_or(|s| !s.failed) => {
+                        let (view, width) = (cx.weak_entity(), self.image_width.clone());
+                        let measure = canvas(
+                            move |bounds, _, cx| {
+                                // The width is only known after layout: render again to draw at the new one.
+                                if width.replace(bounds.size.width.into()) != f32::from(bounds.size.width) {
+                                    cx.defer(move |cx| {
+                                        view.update(cx, |_, cx| cx.notify()).ok();
+                                    });
+                                }
+                            },
+                            |_, _, _, _| {},
+                        );
+                        let picture = self.svgs.get(&path).and_then(|s| Some((s.parsed.as_ref()?.1.0, s.drawn.as_ref()?.1.clone())));
+                        div()
+                            .relative()
+                            .w_full()
+                            .child(measure.absolute().size_full())
+                            .children(picture.map(|(w, image)| img(image).w(px(w)).max_w_full()))
+                            .into_any_element()
+                    }
                     Some(path) => {
                         let alt = alt.clone();
                         div()
@@ -671,6 +784,16 @@ pub(crate) fn selected_range((a, b): (Spot, Spot), block: usize, len: usize) -> 
     (from < to).then_some(from..to)
 }
 
+/// Whether `path` is worth trying as an SVG: by extension, or a download whose URL has none (badges).
+fn may_be_svg(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg") || e == "img")
+}
+
+/// Device pixels per SVG unit for an image of `dims` in a column `width` wide (shrunk to fit, never enlarged).
+fn shown_scale(dims: (f32, f32), width: f32, dpr: f32) -> f32 {
+    fit_scale(dims, (width, f32::INFINITY)) * dpr
+}
+
 /// Cache path for https image `url` (name = URL hash, extension from its path if any); `None`
 /// for other URLs. GPUI recognizes the format from the file contents, so the extension is optional.
 fn remote_image_path(url: &str) -> Option<PathBuf> {
@@ -697,7 +820,8 @@ impl Focusable for MarkdownPreview {
 }
 
 impl Render for MarkdownPreview {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.update_svgs(window, cx);
         *self.layouts.borrow_mut() = vec![Vec::new(); self.blocks.len()];
         let blocks = self.blocks.iter().enumerate().map(|(i, block)| {
             // List items are packed tightly; full spacing after other blocks.
@@ -866,6 +990,19 @@ mod tests {
         assert_eq!(selected_range(((2, 4), (2, 4)), 2, 10), None, "click without drag");
         let table = Block::Table(vec![vec![Inline { text: "A".into(), ..Default::default() }, Inline { text: "B".into(), ..Default::default() }]]);
         assert_eq!(plain(&table), "A\tB");
+    }
+
+    #[test]
+    fn svg_images_are_drawn_at_the_width_shown() {
+        let draw = |w: u32, h: u32| {
+            let svg = format!("<svg xmlns='http://www.w3.org/2000/svg' width='{w}' height='{h}'><rect width='9' height='9'/></svg>");
+            let (_, _, _, image) = futures::executor::block_on(draw_svg(gpui::SvgRenderer::new(Arc::new(())), None, svg, |dims| shown_scale(dims, 700., 1.25))).unwrap();
+            (image.size(0).width.0, image.size(0).height.0)
+        };
+        assert_eq!(draw(3500, 1000), (875, 250), "a wide diagram is drawn at the column width, not shrunk by the GPU");
+        assert_eq!(draw(100, 2000), (125, 2500), "one that fits keeps its size, however tall");
+        assert!(may_be_svg(Path::new("a/B.SVG")) && may_be_svg(&remote_image_path("https://img.shields.io/badge/x").unwrap()));
+        assert!(!may_be_svg(Path::new("a.png")));
     }
 
     #[test]
