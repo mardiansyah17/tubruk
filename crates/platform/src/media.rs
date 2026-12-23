@@ -89,14 +89,58 @@ mod imp {
         GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
     };
     use windows::Storage::Streams::DataReader;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    /// After a failure the value isn't made again for this long.
+    const RETRY: Duration = Duration::from_secs(60);
+
+    /// A value made once and then handed out again, remade at most once per `RETRY`.
+    pub(super) struct Kept<T> {
+        value: Option<T>,
+        failed: Option<Instant>,
+    }
+
+    impl<T: Clone> Kept<T> {
+        pub(super) const fn new() -> Self {
+            Self { value: None, failed: None }
+        }
+
+        pub(super) fn get(&mut self, make: impl FnOnce() -> Option<T>) -> Option<T> {
+            if self.value.is_none() && !self.failed.is_some_and(|at| at.elapsed() < RETRY) {
+                self.value = make();
+                self.failed = self.value.is_none().then(Instant::now);
+            }
+            self.value.clone()
+        }
+
+        /// The value stopped working: drop it, and wait `RETRY` before making another.
+        pub(super) fn forget(&mut self) {
+            (self.value, self.failed) = (None, Some(Instant::now()));
+        }
+    }
+
+    /// The only manager of this process. A manager keeps listening to the media service (NPSMSvc) after it
+    /// is dropped, and each one calls the service back on every session change: a new manager per poll
+    /// (one a second) ended, after 7 hours, with ±9,500 threads here waiting on the service, as many in the
+    /// service, and both burning CPU. Hence also the pause before replacing a manager that fails.
+    static MANAGER: Mutex<Kept<Manager>> = Mutex::new(Kept::new());
+
+    fn manager() -> Option<Manager> {
+        let mut kept = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+        kept.get(|| Manager::RequestAsync().ok()?.join().ok())
+    }
 
     /// The session that is playing; if none: Windows' "current" session (the one the user touched last,
     /// could be a paused browser tab while Spotify is playing).
     fn session() -> Option<Session> {
-        let manager = Manager::RequestAsync().ok()?.join().ok()?;
-        let playing = manager.GetSessions().ok().and_then(|all| {
-            all.into_iter().find(|s| s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).ok() == Some(Status::Playing))
-        });
+        let manager = manager()?;
+        let Ok(all) = manager.GetSessions() else {
+            // The service was restarted (or is stuck): this manager's connection is gone.
+            MANAGER.lock().unwrap_or_else(|e| e.into_inner()).forget();
+            return None;
+        };
+        let playing = all.into_iter().find(|s| s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).ok() == Some(Status::Playing));
         playing.or_else(|| manager.GetCurrentSession().ok())
     }
 
@@ -345,6 +389,24 @@ mod tests {
         let ticks = FILETIME_UNIX_OFFSET + 1_797_000_000 * 10_000_000;
         assert_eq!(filetime_to_system(ticks), SystemTime::UNIX_EPOCH + Duration::from_secs(1_797_000_000));
         assert_eq!(ticks_to_duration(-5), Duration::ZERO);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn manager_is_made_once_and_not_remade_right_after_a_failure() {
+        let mut made = 0;
+        let mut kept = imp::Kept::new();
+        for _ in 0..3 {
+            assert_eq!(kept.get(|| { made += 1; Some(7) }), Some(7));
+        }
+        assert_eq!(made, 1);
+        kept.forget();
+        assert_eq!(kept.get(|| { made += 1; Some(7) }), None);
+        let mut failing = imp::Kept::<u8>::new();
+        for _ in 0..3 {
+            assert_eq!(failing.get(|| { made += 1; None }), None);
+        }
+        assert_eq!(made, 2);
     }
 
     #[cfg(target_os = "macos")]
