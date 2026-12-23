@@ -1210,6 +1210,11 @@ impl AgentView {
         self.title.as_deref()
     }
 
+    /// Tooltip where [`Self::title`] is shown.
+    pub(crate) fn title_tip(&self) -> String {
+        title_tip(self.title.as_deref().unwrap_or(self.agent.name()))
+    }
+
     pub(crate) fn title(&self) -> SharedString {
         match &self.title {
             Some(t) if t.chars().count() > 32 => format!("{}…", t.chars().take(31).collect::<String>()).into(),
@@ -5234,6 +5239,14 @@ impl AgentView {
 impl Focusable for AgentView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.input.focus_handle(cx)
+    }
+}
+
+/// Session title for a tooltip: whole, unless it is a pasted prompt.
+pub(crate) fn title_tip(title: &str) -> String {
+    match title.char_indices().nth(300) {
+        Some((end, _)) => format!("{}…", &title[..end]),
+        None => title.to_string(),
     }
 }
 

@@ -491,7 +491,7 @@ impl Item {
                 let view = view.read(cx);
                 view.editor.path().map_or_else(|| view.title().into(), |p| p.display().to_string().into())
             }
-            Item::Claude(view) => view.read(cx).agent().name().into(),
+            Item::Claude(view) => view.read(cx).title_tip().into(),
             Item::Diff(view) => view.read(cx).title(),
             Item::Preview(view) => view.read(cx).path().map_or_else(|| "Markdown Preview".into(), |p| format!("Preview of {}", p.display()).into()),
             Item::Asset(view) if view.read(cx).source().is_some() => format!("Preview of {}", view.read(cx).path().display()).into(),

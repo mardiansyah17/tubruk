@@ -84,6 +84,7 @@ impl Render for Tooltip {
             .text_color(self.fg)
             .text_size(px(12.))
             .shadow_md()
+            .max_w(px(420.))
             .child(self.text.clone())
             .with_animation(
                 "tooltip-in",
@@ -431,12 +432,14 @@ impl Workspace {
                     .gap_2()
                     .child(
                         div()
+                            .id("dock-title")
                             .min_w_0()
                             .truncate()
                             .text_size(px(11.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(self.color("sideBarTitle.foreground"))
-                            .child(view.read(cx).title().to_uppercase()),
+                            .child(view.read(cx).title().to_uppercase())
+                            .tooltip(self.tooltip(view.read(cx).title_tip().into())),
                     )
                     .child(
                         div()

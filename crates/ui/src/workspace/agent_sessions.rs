@@ -9,7 +9,7 @@ use agent_protocol::{Limit, SessionInfo, Usage};
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, BoxShadow, Context, Entity, Focusable, FontWeight, Hsla, IntoElement, KeyDownEvent,
+    Animation, AnimationExt, AnyElement, App, BoxShadow, Context, Entity, Focusable, FontWeight, IntoElement, KeyDownEvent,
     PromptLevel, SharedString, SpringAnimation, Task, Window, div, point, prelude::*, px, relative,
 };
 
@@ -187,6 +187,17 @@ fn day_label(secs: i64, offset: i64, group: Group) -> String {
     let mp = (5 * doy + 2) / 153;
     let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
     format!("{} {d}", MONTHS[(m - 1) as usize])
+}
+
+/// Tooltip of a row: the whole title and the local time of the last activity.
+fn row_tip(row: &Row, offset: i64) -> String {
+    let when = row.modified.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| {
+        let secs = d.as_secs() as i64;
+        let minute = (secs + offset).rem_euclid(86400) / 60;
+        format!("Last active {}, {:02}:{:02}", day_label(secs, offset, Group::Older), minute / 60, minute % 60)
+    });
+    let state = if row.busy { Some("Working now".to_string()) } else { when };
+    [Some(crate::agent_view::title_tip(&row.title)), state].into_iter().flatten().collect::<Vec<_>>().join("\n")
 }
 
 /// Group rows: those open in the editor on top, the rest per local calendar day
@@ -1007,7 +1018,7 @@ impl Workspace {
         let s = self.sessions(agent);
         let (fg, muted) = (self.color("foreground"), self.color("descriptionForeground"));
         let hover = self.color("list.hoverBackground");
-        let icon_fg = self.color("icon.foreground");
+        let accent = icons::color(agent.palette().accent);
         let query = s.search.read(cx).text();
         // The search box stays open while focused or non-empty; empty + blur = back to the icon.
         let searching = s.search_open && (s.search.focus_handle(cx).is_focused(window) || !query.trim().is_empty());
@@ -1033,9 +1044,9 @@ impl Workspace {
                 .pl(px(8.))
                 .rounded(px(6.))
                 .border_1()
-                .border_color(self.hairline())
+                .border_color(accent.opacity(0.3))
                 .bg(self.color("input.background"))
-                .child(icon(Icon::Search, 13., muted))
+                .child(icon(Icon::Search, 13., accent))
                 .w(relative(0.15 + 0.85 * t))
                 .opacity(t);
             toolbar.child(div().flex().flex_1().min_w_0().justify_end().child(ghost))
@@ -1054,8 +1065,8 @@ impl Workspace {
                 .child(icon(Icon::X, 11., muted))
                 .tooltip(self.tooltip("Close search (Esc)".into()))
                 .on_click(cx.listener(move |this, _, _, cx| this.close_search(agent, cx)));
-            let (idle, ring) = (self.hairline(), self.color("focusBorder"));
-            let glow: Hsla = ring.into();
+            // The agent's color, like the search button it grows out of.
+            let (idle, ring) = (gpui::Rgba::from(accent.opacity(0.3)), gpui::Rgba::from(accent));
             let field = div()
                 .id("claude-search-field")
                 .flex()
@@ -1070,7 +1081,7 @@ impl Workspace {
                 .border_1()
                 .bg(self.color("input.background"))
                 .cursor_text()
-                .child(icon(Icon::Search, 13., if focused { icon_fg } else { muted }))
+                .child(icon(Icon::Search, 13., accent))
                 .child(div().flex_1().min_w_0().h(px(19.)).overflow_hidden().child(s.search.clone()))
                 .child(close)
                 // Click outside: empty = back to the icon, non-empty = blur but keep the filter.
@@ -1087,7 +1098,7 @@ impl Workspace {
                     move |d, phase| {
                         let t = phase.0.clamp(0., 1.);
                         d.border_color(anim::mix(idle, ring, 0.8 * t)).shadow(vec![BoxShadow {
-                            color: glow.opacity(0.18 * t),
+                            color: accent.opacity(0.18 * t),
                             offset: point(px(0.), px(0.)),
                             blur_radius: px(6. * t),
                             spread_radius: px(1. * t),
@@ -1095,8 +1106,9 @@ impl Workspace {
                         }])
                     },
                 );
-            // The box extends from the icon position (right) to the left while fading in.
-            let input = div().flex().flex_1().child(field).with_animation(
+            // The box extends from the icon position (right) to the left while fading in. Not `flex_1`: that would
+            // ignore the animated width.
+            let input = div().flex().flex_none().child(field).with_animation(
                 "claude-search-in",
                 Animation::new(Duration::from_millis(240)).with_easing(anim::ease_out_cubic),
                 |d, t| d.w(relative(0.15 + 0.85 * t)).opacity(t),
@@ -1161,7 +1173,6 @@ impl Workspace {
                 .child(icon(Icon::Plus, 14., ink))
                 .child(div().truncate().child("New session"))
                 .on_click(cx.listener(move |this, _, window, cx| this.new_session(agent, window, cx)));
-            let accent = icons::color(p.accent);
             let search = div()
                 .id("claude-search")
                 .flex()
@@ -1196,7 +1207,6 @@ impl Workspace {
             )
         };
         let palette = agent.palette();
-        let accent = icons::color(palette.accent);
         // Tab track styled as a segmented control: one pill tinted with the agent gradient sliding
         // under the labels, clickable or draggable (snaps to the nearest side on release).
         let target = s.tab as f32;
@@ -1369,9 +1379,11 @@ impl Workspace {
                     }
                 };
                 let bar = div().absolute().left_0().top(px(7.)).bottom(px(7.)).w(px(2.)).rounded_full().bg(accent);
+                let tip = row_tip(&row, offset);
                 let id = row.id;
                 div()
                     .id(("claude-session", index))
+                    .tooltip(self.tooltip(tip.into()))
                     .relative()
                     .flex()
                     .flex_none()
@@ -1500,6 +1512,15 @@ mod tests {
             expect(Group::Month, &["month"]),
             expect(Group::Older, &["older"]),
         ]);
+    }
+
+    #[test]
+    fn row_tooltip_has_the_whole_title_and_time() {
+        let row = |title: &str, busy| Row { id: "a".into(), title: title.into(), modified: Some(UNIX_EPOCH + Duration::from_secs(1_796_551_500)), open: busy, busy };
+        assert_eq!(row_tip(&row("A long title", false), 7 * 3600), "A long title\nLast active Dec 6, 17:05");
+        assert_eq!(row_tip(&row("A", true), 0), "A\nWorking now");
+        assert_eq!(row_tip(&Row { modified: None, ..row("New", false) }, 0), "New");
+        assert!(row_tip(&row(&"é".repeat(301), false), 0).starts_with(&format!("{}…\n", "é".repeat(300))));
     }
 
     #[test]
