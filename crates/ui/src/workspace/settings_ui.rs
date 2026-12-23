@@ -211,7 +211,7 @@ impl Workspace {
         let mut blur = Vec::new();
         let mut inputs = Vec::new();
         for spec in settings::schema() {
-            if !matches!(spec.kind, SettingKind::Number { .. } | SettingKind::Text) {
+            if !matches!(spec.kind, SettingKind::Number { .. } | SettingKind::Text | SettingKind::Font) {
                 continue;
             }
             let text = display_value(&self.settings.value(spec.key));
@@ -709,9 +709,9 @@ impl Workspace {
                     }))
                     .into_any_element()
             }
-            SettingKind::Number { .. } | SettingKind::Text => {
+            SettingKind::Number { .. } | SettingKind::Text | SettingKind::Font => {
                 let input = ui.input(key).expect("input for a number/text setting");
-                let width = if spec.kind == SettingKind::Text { 360. } else { 120. };
+                let width = if matches!(spec.kind, SettingKind::Number { .. }) { 120. } else { 360. };
                 let error = self.color("errorForeground");
                 div()
                     .flex()
@@ -720,10 +720,13 @@ impl Workspace {
                     .child(
                         div()
                             .flex()
+                            .items_center()
+                            .gap_1()
                             .w(px(width))
                             .max_w_full()
                             .on_action(cx.listener(move |this, _: &Newline, _, cx| this.commit_setting_input(key, cx)))
-                            .child(self.input_box(input, window, cx)),
+                            .child(self.input_box(input, window, cx))
+                            .when(spec.kind == SettingKind::Font, |d| d.child(self.bundled_font_menu(key, window, cx))),
                     )
                     .when_some(ui.errors.get(key), |d, e| {
                         d.child(
@@ -901,6 +904,41 @@ impl Workspace {
             .when(spec.kind != SettingKind::Bool, |d| d.child(div().text_color(muted).child(spec.description)))
             .child(div().pt_1().child(control))
             .into_any_element()
+    }
+
+    /// Button next to a font input: menu of the fonts bundled with Tubruk. Installed fonts are typed.
+    fn bundled_font_menu(&self, key: &'static str, window: &Window, cx: &Context<Self>) -> AnyElement {
+        let open = self.settings_ui.as_ref().is_some_and(|ui| ui.dropdown == Some(key));
+        let hover = self.color("toolbar.hoverBackground");
+        let button = div()
+            .id("bundled-fonts")
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(28.))
+            .rounded_md()
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .child(icon(Icon::ChevronDown, 14., self.color("icon.foreground")))
+            .on_click(cx.listener(move |this, _, _, cx| this.set_settings_dropdown(Some(key), cx)));
+        let entries = || {
+            crate::bundled_families()
+                .map(|family| -> MenuEntry {
+                    Some((
+                        family.into(),
+                        Some("Included with Tubruk".into()),
+                        Box::new(move |this: &mut Workspace, _: &mut Window, cx: &mut Context<Workspace>| {
+                            this.set_settings_dropdown(None, cx);
+                            this.write_setting(key, family.into(), cx);
+                            this.refresh_setting_inputs(cx);
+                        }),
+                    ))
+                })
+                .collect()
+        };
+        self.settings_popup(open, button.into_any_element(), "bundled-fonts-menu", entries, px(32.), window, cx, |this, cx| {
+            this.set_settings_dropdown(None, cx)
+        })
     }
 
     /// Dropdown button for setting `key`.

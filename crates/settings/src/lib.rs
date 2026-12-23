@@ -732,11 +732,11 @@ impl Default for Settings {
             breadcrumbs: true,
             command_center: true,
             zoom_level: 0.,
-            pets_enabled: true,
+            pets_enabled: false,
             media_enabled: true,
             media_palette: s("theme"),
-            claude_mascot: true,
-            codex_mascot: true,
+            claude_mascot: false,
+            codex_mascot: false,
             pets: vec![Pet::default()],
             terminal_font_family: String::new(),
             terminal_font_size: 14.,
@@ -797,6 +797,8 @@ pub enum SettingKind {
     /// A number in the range `min..=max`; `integer` = no fractions.
     Number { min: f64, max: f64, integer: bool },
     Text,
+    /// Font family list: free text, plus a menu of the bundled fonts filled by the UI.
+    Font,
     /// Theme name; its options (built-in + extension themes) are filled by the UI.
     Theme,
     /// Shell profile name; options from `platform::shell_profiles()`, filled by the UI.
@@ -856,6 +858,7 @@ pub const COMMONLY_USED: &[&str] = &[
     "files.autoSave",
     "editor.fontSize",
     "editor.fontFamily",
+    "editor.fontLigatures",
     "editor.tabSize",
     "editor.renderWhitespace",
     "editor.cursorStyle",
@@ -1002,13 +1005,16 @@ pub fn schema() -> Vec<SettingSpec> {
             ("on", "Smooth caret animation is always enabled."),
         ])),
         spec("Text Editor/Cursor", "editor.cursorSurroundingLines", "Controls the minimal number of visible leading lines (minimum 0) and trailing lines (minimum 1) surrounding the cursor. Known as 'scrollOff' or 'scrollOffset' in some other editors.", int(0., 100.)),
-        spec("Text Editor/Font", "editor.fontFamily", "Controls the font family.", Text),
+        spec("Text Editor/Font", "editor.fontFamily", "Controls the font family.", Font),
         spec("Text Editor/Font", "editor.fontSize", "Controls the font size in pixels.", num(6., 100.)),
-        spec("Text Editor/Font", "editor.fontLigatures", "Configures font ligatures or font features. Can be either a boolean to enable/disable ligatures or a string for the value of the CSS 'font-feature-settings' property.", Json),
+        spec("Text Editor/Font", "editor.fontLigatures", "Configures font ligatures, such as `=>` and `!=` drawn as one symbol. The font must support them, like the bundled Cascadia Code, Fira Code, and JetBrains Mono. In settings.json this can also be a string for the value of the CSS 'font-feature-settings' property.", Enum(&[
+            ("true", "Enables font ligatures."),
+            ("false", "Disables font ligatures."),
+        ])),
         spec("Text Editor/Font", "editor.fontWeight", "Controls the font weight. Accepts \"normal\" and \"bold\" keywords or numbers between 1 and 1000.", Text),
-        spec("Text Editor/Code Lens", "editor.codeLensFontFamily", "Controls the font family for CodeLens.", Text),
+        spec("Text Editor/Code Lens", "editor.codeLensFontFamily", "Controls the font family for CodeLens.", Font),
         spec("Text Editor/Code Lens", "editor.codeLensFontSize", "Controls the font size in pixels for CodeLens. When set to 0, 90% of `editor.fontSize` is used.", num(0., 100.)),
-        spec("Text Editor/Inlay Hints", "editor.inlayHints.fontFamily", "Controls font family of inlay hints in the editor. When set to empty, the `editor.fontFamily` is used.", Text),
+        spec("Text Editor/Inlay Hints", "editor.inlayHints.fontFamily", "Controls font family of inlay hints in the editor. When set to empty, the `editor.fontFamily` is used.", Font),
         spec("Text Editor/Inlay Hints", "editor.inlayHints.fontSize", "Controls font size of inlay hints in the editor. As default the `editor.fontSize` is used when the configured value is less than `5` or greater than the editor font size.", num(0., 100.)),
         spec("Text Editor/Font", "editor.lineHeight", "Controls the line height. Use 0 to automatically compute the line height from the font size. Values between 0 and 8 will be used as a multiplier with the font size. Values greater than or equal to 8 will be used as effective values.", num(0., 150.)),
         spec("Text Editor/Formatting", "editor.formatOnType", "Controls whether the editor should automatically format the line after typing. A formatter must be available.", Bool),
@@ -1096,7 +1102,7 @@ pub fn schema() -> Vec<SettingSpec> {
         spec("Window", "tubruk.media.palette", "The color palette of the Now Playing card.", Enum(MEDIA_PALETTES)),
         // ---- Features ----
         spec("Features/Terminal", default_profile_key(), "The default terminal profile.", TerminalProfile),
-        spec("Features/Terminal", "terminal.integrated.fontFamily", "Controls the font family of the terminal. Defaults to `editor.fontFamily`'s value.", Text),
+        spec("Features/Terminal", "terminal.integrated.fontFamily", "Controls the font family of the terminal. Defaults to `editor.fontFamily`'s value.", Font),
         spec("Features/Terminal", "terminal.integrated.fontSize", "Controls the font size in pixels of the terminal.", num(6., 100.)),
         spec("Features/Terminal", "terminal.integrated.lineHeight", "Controls the line height of the terminal. This number is multiplied by the terminal font size to get the actual line-height in pixels.", num(1., 3.)),
         spec("Features/Terminal", "terminal.integrated.cursorStyle", "Controls the style of terminal cursor when the terminal is focused.", Enum(&[("block", ""), ("line", ""), ("underline", "")])),
@@ -1114,7 +1120,7 @@ pub fn schema() -> Vec<SettingSpec> {
             ("minimap", "Show the diff decorations only in the minimap."),
             ("none", "Do not show the diff decorations."),
         ])),
-        spec("Features/Debug", "debug.console.fontFamily", "Controls the font family in the debug console.", Text),
+        spec("Features/Debug", "debug.console.fontFamily", "Controls the font family in the debug console.", Font),
         spec("Features/Debug", "debug.console.fontSize", "Controls the font size in pixels in the debug console.", num(6., 100.)),
         spec("Features/Debug", "debug.adapters", "Debug adapters per launch configuration `type`: command, args, and transport (`stdio` or `tcp`). Entries for a built-in type override its fields.", Json),
         // ---- Extensions ----
@@ -1141,9 +1147,9 @@ pub fn schema() -> Vec<SettingSpec> {
             ("panel", "Open Claude Code as an editor tab."),
             ("sidebar", "Open Claude Code in the secondary side bar."),
         ])),
-        spec("Features/Chat", "chat.fontFamily", "Controls the font family of messages in the Claude Code and Codex tabs. `default` uses the UI font.", Text),
+        spec("Features/Chat", "chat.fontFamily", "Controls the font family of messages in the Claude Code and Codex tabs. `default` uses the UI font.", Font),
         spec("Features/Chat", "chat.fontSize", "Controls the font size in pixels of messages in the Claude Code and Codex tabs. Labels and badges scale along.", num(8., 32.)),
-        spec("Features/Chat", "chat.editor.fontFamily", "Controls the font family of code blocks, diffs, and shell output in the Claude Code and Codex tabs. `default` uses `editor.fontFamily`.", Text),
+        spec("Features/Chat", "chat.editor.fontFamily", "Controls the font family of code blocks, diffs, and shell output in the Claude Code and Codex tabs. `default` uses `editor.fontFamily`.", Font),
         spec("Features/Chat", "chat.editor.fontSize", "Controls the font size in pixels of code blocks, diffs, and shell output in the Claude Code and Codex tabs.", num(6., 32.)),
         spec("Extensions/Claude Code", "tubruk.claudeCode.mascot", "Show a small mascot that walks along the top of the Claude Code input: it wanders while the input is focused, runs while Claude is working, and sleeps when you leave.", Bool),
         spec("Extensions/Codex", "tubruk.codex.mascot", "Show a small mascot that walks along the top of the Codex input: it wanders while the input is focused, runs while Codex is working, and sleeps when you leave.", Bool),
@@ -2130,9 +2136,13 @@ mod tests {
             let ok = match spec.kind {
                 SettingKind::Bool => value.is_boolean(),
                 SettingKind::Number { min, max, .. } => value.as_f64().is_some_and(|v| (min..=max).contains(&v)),
-                SettingKind::Text => value.is_string(),
+                SettingKind::Text | SettingKind::Font => value.is_string(),
                 SettingKind::Theme | SettingKind::TerminalProfile => value.is_null() || value.is_string(),
-                SettingKind::Enum(options) => value.as_str().is_some_and(|v| options.iter().any(|(o, _)| *o == v)),
+                SettingKind::Enum(options) => {
+                    // JSON booleans are shown as the options `true`/`false`.
+                    let shown = value.as_bool().map(|b| b.to_string()).or_else(|| value.as_str().map(String::from));
+                    shown.is_some_and(|v| options.iter().any(|(o, _)| *o == v))
+                },
                 SettingKind::Json => !value.is_null(),
                 SettingKind::Pets => value.is_array(),
             };

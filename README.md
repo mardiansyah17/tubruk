@@ -77,6 +77,18 @@ The first build is slow: Cargo clones the Zed repository for GPUI and compiles i
 Settings, keybindings, and themes live in `%APPDATA%\tubruk\` and use the VS Code formats
 (`settings.json`, `keybindings.json`).
 
+## Data sent to the developers
+
+Release builds send the following automatically. There is no setting to turn this off.
+
+- **Installation count:** the first start of an installation, and of each new version, sends a random installation ID,
+  the app version, and the OS version.
+- **Crash and error reports:** when Tubruk crashes or shows an error message, it sends the message, where in Tubruk it
+  happened (including a backtrace), the app and OS version, the CPU architecture, the time, and the installation ID.
+  File paths, URLs, quoted names, and document text are stripped from messages, and memory dumps stay on your machine.
+
+Builds without an API key (`TUBRUK_REPORT_KEY`, see `release.sh`) send nothing.
+
 ## Project layout
 
 The code is a Cargo workspace under `crates/`. [CLAUDE.md](CLAUDE.md) documents the architecture
@@ -90,6 +102,7 @@ Third-party components keep their own licenses, including:
 
 - [GPUI](https://github.com/zed-industries/zed) (Apache-2.0), used as a dependency
 - [Material Icon Theme](crates/ui/assets/icon-themes/material/LICENSE.txt) (MIT)
+- Bundled fonts in [crates/ui/assets/fonts](crates/ui/assets/fonts) (SIL OFL 1.1): Cascadia Code, Fira Code, Geist Mono, JetBrains Mono
 - Vendored tree-sitter grammars in [crates/grammars/vendor](crates/grammars/vendor) (MIT)
 - [ThorVG](https://github.com/thorvg/thorvg) (MIT), compiled into the Lottie player
 - [Node.js](https://nodejs.org) (MIT), shipped with release builds for npm language servers

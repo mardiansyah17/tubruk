@@ -3,3 +3,4 @@ target/
 /ui-screenshots
 /docs/plans
 .DS_Store
+/.release.env

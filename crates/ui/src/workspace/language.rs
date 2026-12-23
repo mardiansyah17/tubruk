@@ -1363,7 +1363,7 @@ impl Workspace {
                 // Info (3) is logged too: that's where servers report indexing progress (number of files,
                 // duration). Log (4) is too noisy.
                 match params["type"].as_u64() {
-                    Some(1) if method != "window/logMessage" => self.show_message(text, cx),
+                    Some(1) if method != "window/logMessage" => self.toast(text, false, cx),
                     Some(1..=3) => self.panel.log(&text),
                     _ => {}
                 }

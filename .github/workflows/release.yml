@@ -51,6 +51,8 @@ jobs:
       # so a cache only helps with an extra warm-up run on master; add Swatinem/rust-cache plus
       # a master trigger if release builds get too slow.
       - run: bash release.sh
+        env:
+          TUBRUK_REPORT_KEY: ${{ secrets.TUBRUK_REPORT_KEY }}
 
       # Also catches a missing Inno Setup, which release.sh skips quietly without `publish`.
       - uses: actions/upload-artifact@v7
@@ -74,6 +76,8 @@ jobs:
       - run: xcodebuild -downloadComponent MetalToolchain || xcrun metal --version
 
       - run: bash release.sh
+        env:
+          TUBRUK_REPORT_KEY: ${{ secrets.TUBRUK_REPORT_KEY }}
 
       - uses: actions/upload-artifact@v7
         with:

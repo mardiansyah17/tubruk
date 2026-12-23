@@ -417,6 +417,7 @@ impl Workspace {
     }
 
     /// An error that stops debugging (adapter missing, etc.): status bar, Output, and Debug Console.
+    #[track_caller]
     fn debug_error(&mut self, message: String, cx: &mut Context<Self>) {
         self.debug.push_console(&message, "errorForeground");
         self.show_message(format!("Debug: {message}"), cx);

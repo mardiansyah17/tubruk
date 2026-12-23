@@ -28,6 +28,8 @@ serde.workspace = true
 serde_json.workspace = true
 # Already pulled in via `ignore`; matches `workspace/didChangeWatchedFiles` patterns from language servers.
 globset = "0.4"
+# Already pulled in via GPUI; ids of crash reports.
+uuid = { version = "1", features = ["v4"] }
 anyhow.workspace = true
 # Already compiled for GPUI (same features); used to convert pasted images to PNG, to read TGA and to play animations.
 image = { version = "0.25", default-features = false, features = ["png", "bmp", "jpeg", "gif", "tga", "webp"] }

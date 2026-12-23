@@ -434,7 +434,7 @@ impl Workspace {
         }
         // After `open_path`, because opening a tab clears the status bar message.
         if !messages.is_empty() {
-            self.show_message(format!("{name}: {}", messages.join(" | ")), cx);
+            self.toast(format!("{name}: {}", messages.join(" | ")), false, cx);
         }
     }
 

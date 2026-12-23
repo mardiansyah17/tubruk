@@ -40,12 +40,23 @@ fn log_panics(log: PathBuf) {
     std::panic::set_hook(Box::new(move |info| {
         default(info);
         let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let report = crash_report(secs, &info.to_string(), &std::backtrace::Backtrace::force_capture().to_string());
+        let backtrace = std::backtrace::Backtrace::force_capture().to_string();
+        let report = crash_report(secs, &info.to_string(), &backtrace);
         let fresh = std::fs::metadata(&log).is_ok_and(|m| m.len() > CRASH_LOG_MAX);
         let file = std::fs::OpenOptions::new().create(true).append(!fresh).write(true).truncate(fresh).open(&log);
         if let Ok(mut file) = file {
             let _ = file.write_all(report.as_bytes());
         }
+        let payload = info.payload();
+        let message = payload.downcast_ref::<&str>().copied().or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+        ui::crash_reports::record(&ui::crash_reports::Crash {
+            kind: "panic",
+            fatal: std::thread::current().name() == Some("main"),
+            message: message.unwrap_or("panic without a message"),
+            location: info.location().map(|l| l.to_string()),
+            backtrace: &backtrace,
+            secs,
+        });
     }));
 }
 
@@ -54,16 +65,23 @@ fn main() {
     if let Some(code) = ui::askpass_main() {
         std::process::exit(code);
     }
+    // Started by a crashing editor to send its report; before the crash hooks, so it never reports itself.
+    if let Some(code) = ui::crash_reports::sender_main() {
+        std::process::exit(code);
+    }
     if let Some(dir) = platform::config_dir() {
         log_panics(dir.join("crash.log"));
         // Native crashes (C/C++, stack overflow) don't go through the panic hook: minidump + its own report.
-        platform::crash::install(&dir, |secs, message| crash_report(secs, message, ""));
+        platform::crash::install(&dir, |secs, message| crash_report(secs, message, ""), |secs, message| {
+            ui::crash_reports::record(&ui::crash_reports::Crash { kind: "native", fatal: true, message, location: None, backtrace: "", secs });
+        });
     }
     // ThorVG worker (its crashes are recorded as above, the editor stays alive).
     if std::env::args().nth(1).as_deref() == Some("--lottie-worker") {
         platform::crash::quiet();
         std::process::exit(ui::lottie_worker_main());
     }
+    ui::crash_reports::start();
     if let Ok(exe) = std::env::current_exe() {
         ui::set_lottie_worker(exe, &["--lottie-worker"]);
     }
@@ -90,6 +108,11 @@ fn main() {
     app.run(move |cx: &mut App| {
         let mut problems = Vec::new();
         let config = platform::config_dir().unwrap_or_default();
+
+        // Bundled fonts first: the text system caches a family the first time it is used.
+        if let Err(e) = cx.text_system().add_fonts(ui::bundled_fonts()) {
+            problems.push(format!("Failed to load the bundled fonts: {e:#}"));
+        }
 
         // Native macOS menu (Cmd+Q/H/M) first, so the default and user keymaps can override it.
         ui::install_app_menu(cx);
@@ -119,6 +142,22 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Needs the OS text system: `cargo test -p app -- --ignored bundled_fonts`.
+    #[test]
+    #[ignore]
+    fn bundled_fonts_resolve_in_the_os_text_system() {
+        // Not headless: that has a no-op text system. No window is opened.
+        let text = gpui_platform::current_platform(false).text_system();
+        text.add_fonts(ui::bundled_fonts()).unwrap();
+        let names = text.all_font_names();
+        for family in ui::bundled_families() {
+            assert!(names.iter().any(|n| n == family), "{family} is listed");
+            let regular = gpui::font(family);
+            let ids = [regular.clone(), regular.clone().bold(), regular.italic()].map(|f| text.font_id(&f).unwrap());
+            assert!(ids[0] != ids[1] && ids[0] != ids[2], "{family} has its own bold and italic");
+        }
+    }
 
     #[test]
     fn formats_crash_reports_with_utc_dates() {

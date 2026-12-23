@@ -18,6 +18,12 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+# API key for crash reports (crates/ui/src/crash_reports.rs), compiled into the exe: from the environment
+# (GitHub Actions secret) or the gitignored `.release.env`. Without it the build doesn't record reports.
+[[ ! -f .release.env ]] || source ./.release.env
+export TUBRUK_REPORT_KEY="${TUBRUK_REPORT_KEY:-}"
+[[ -n "$TUBRUK_REPORT_KEY" ]] || echo "warning: TUBRUK_REPORT_KEY is not set, crash reports are disabled in this build" >&2
+
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
 
 if [[ "$(uname)" == Darwin ]]; then

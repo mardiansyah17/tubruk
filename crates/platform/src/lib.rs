@@ -455,6 +455,32 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     })
 }
 
+/// OS name and version for bug reports, e.g. `Windows 11 (10.0.26300)`. Runs an OS tool; without its answer
+/// only the OS name.
+pub fn os_description() -> String {
+    #[cfg(windows)]
+    {
+        let output = background_command(&system_tool("cmd")).args(["/d", "/c", "ver"]).output();
+        windows_name(&output.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default())
+    }
+    #[cfg(not(windows))]
+    {
+        let version = background_command("sw_vers").arg("-productVersion").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+        let name = if MACOS { "macOS" } else { std::env::consts::OS };
+        format!("{name} {}", version.unwrap_or_default()).trim_end().to_string()
+    }
+}
+
+/// `Windows 11 (10.0.26300)` from the output of `ver`; the words around the version are localized. Windows 11
+/// still calls itself 10.0, only the build number tells them apart.
+#[cfg(windows)]
+fn windows_name(ver: &str) -> String {
+    let version = ver.split(|c: char| !(c.is_ascii_digit() || c == '.')).find(|v| v.split('.').count() >= 3);
+    let Some(version) = version else { return "Windows".into() };
+    let build = version.split('.').nth(2).and_then(|b| b.parse::<u32>().ok()).unwrap_or(0);
+    format!("Windows {} ({version})", if build >= 22000 { "11" } else { "10" })
+}
+
 /// Current offset of local time from UTC, in seconds (WIB = 25200).
 pub fn utc_offset_seconds() -> i64 {
     #[cfg(windows)]
@@ -608,6 +634,15 @@ mod tests {
         assert!(old.exists());
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(migrate_dir(&old, new.clone()), new, "without an old folder: the new folder");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_name_from_ver() {
+        assert_eq!(windows_name("\r\nMicrosoft Windows [Version 10.0.26300.1]\r\n"), "Windows 11 (10.0.26300.1)");
+        assert_eq!(windows_name("Microsoft Windows [Versi 10.0.19045]"), "Windows 10 (10.0.19045)");
+        assert_eq!(windows_name(""), "Windows");
+        assert!(os_description().starts_with("Windows 1"));
     }
 
     #[test]

@@ -15,10 +15,14 @@ const KEEP_DUMPS: usize = 3;
 /// panic reports.
 pub type Report = fn(u64, &str) -> String;
 
-/// Install the native crash recorder: dump to `dir`, report appended to `dir/crash.log`.
+/// Called after the dump and `crash.log` are written, with Unix seconds and the crash description (without
+/// the dump path).
+pub type Recorded = fn(u64, &str);
+
+/// Install the native crash recorder: dump to `dir`, report appended to `dir/crash.log`, then `recorded`.
 /// Not available outside Windows yet (no-op).
-pub fn install(dir: &Path, report: Report) {
-    imp::install(dir.to_path_buf(), report);
+pub fn install(dir: &Path, report: Report, recorded: Recorded) {
+    imp::install(dir.to_path_buf(), report, recorded);
 }
 
 /// For windowless helper processes (Lottie workers): recording the crash above is enough, without
@@ -84,7 +88,7 @@ fn describe(code: u32, address: usize, module: Option<(&str, usize)>, access: Op
 
 #[cfg(windows)]
 mod imp {
-    use super::{KEEP_DUMPS, Report, describe, dump_name, stale_dumps};
+    use super::{KEEP_DUMPS, Recorded, Report, describe, dump_name, stale_dumps};
     use std::io::Write;
     use std::os::windows::io::AsRawHandle;
     use std::path::PathBuf;
@@ -104,6 +108,7 @@ mod imp {
     struct Config {
         dir: PathBuf,
         report: Report,
+        recorded: Recorded,
     }
 
     static CONFIG: OnceLock<Config> = OnceLock::new();
@@ -123,8 +128,8 @@ mod imp {
         unsafe { SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS) };
     }
 
-    pub fn install(dir: PathBuf, report: Report) {
-        if CONFIG.set(Config { dir, report }).is_ok() {
+    pub fn install(dir: PathBuf, report: Report, recorded: Recorded) {
+        if CONFIG.set(Config { dir, report, recorded }).is_ok() {
             unsafe { SetUnhandledExceptionFilter(Some(filter)) };
         }
     }
@@ -180,6 +185,7 @@ mod imp {
         if let Ok(mut log) = log {
             let _ = log.write_all((config.report)(secs, &text).as_bytes());
         }
+        (config.recorded)(secs, text.lines().next().unwrap_or_default());
     }
 
     fn write_dump(path: &std::path::Path, crash: &Crash) -> Result<(), String> {
@@ -211,7 +217,7 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
-    pub fn install(_dir: std::path::PathBuf, _report: super::Report) {}
+    pub fn install(_dir: std::path::PathBuf, _report: super::Report, _recorded: super::Recorded) {}
     pub fn quiet() {}
 }
 
@@ -259,7 +265,7 @@ mod tests {
             // No "has stopped working" dialog from WER.
             unsafe { SetErrorMode(SEM_NOGPFAULTERRORBOX) };
             let dir = PathBuf::from(std::env::var("TUBRUK_CRASH_DIR").unwrap());
-            install(&dir, |secs, msg| format!("=== {secs}\n{msg}\n"));
+            install(&dir, |secs, msg| format!("=== {secs}\n{msg}\n"), |_, _| {});
             if kind == "overflow" {
                 #[allow(unconditional_recursion)]
                 fn deep(n: u64) -> u64 {

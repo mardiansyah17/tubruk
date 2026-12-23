@@ -1886,8 +1886,11 @@ impl Workspace {
     }
 
     /// Show `message` as a toast (and log it in Output). The toast disappears by itself after
-    /// [`TOAST_TIMEOUT`], except while the mouse is over it.
+    /// [`TOAST_TIMEOUT`], except while the mouse is over it. Failures are also reported to the developers with the caller's
+    /// location; text that doesn't come from Tubruk goes to [`Self::toast`] instead.
+    #[track_caller]
     fn show_message(&mut self, message: String, cx: &mut Context<Self>) {
+        crate::crash_reports::record_error(&message, std::panic::Location::caller());
         self.toast(message, false, cx);
     }
 

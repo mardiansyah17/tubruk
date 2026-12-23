@@ -96,6 +96,14 @@ the `COMMANDS` table in `crates/ui/src/lib.rs` maps those names to GPUI actions.
   `platform::update::installer_asset()` to temp, and "Restart to Update" runs it via
   `platform::update::run_installer` (macOS: `Tubruk.dmg`; the new bundle is prepared next to the running
   one by `prepare_installer`, then swapped by a script after the app quits). Don't change the `AppId` in `installer.iss` or the installer asset name.
+- Crash reports (`ui/src/crash_reports.rs`): the panic hook and
+  `platform::crash` write `<config>/reports/<id>.json`, then start `tubruk.exe --send-reports`, which sends
+  it without asking (no setting, by design; disclosed in the README); leftovers are retried at the next start. Failures shown via
+  `Workspace::show_message` are reported as `error` (`record_error`, by wording); text from language servers/extensions must use `toast`. `ping` counts installations
+  (first start per version, marker `reports/pinged`). The API key
+  comes from `TUBRUK_REPORT_KEY` at compile time (GitHub Actions secret, or the gitignored `.release.env` read by `release.sh`): never
+  commit it, the repo is public. Without the key the feature is off (all dev builds). New fields must not carry file contents or
+  user paths, and must be added to the README section. The API accepts only the types `crash` and `error`.
 - Deliberate shortcuts are marked with a `ponytail:` comment along with their limits and how to upgrade.
 - Code comments are written in English; UI text and user-facing messages (menus, labels, tooltips, errors) are English too.
 
@@ -120,6 +128,8 @@ the `COMMANDS` table in `crates/ui/src/lib.rs` maps those names to GPUI actions.
   UI colors always go through VS Code theme keys (`theme.color("activityBar.background")`); new keys
   are added to **all** built-in themes (`crates/theme/default-dark.json`, `default-light.json`,
   `themes/*.json`); the test `builtin_themes_are_complete_and_unique` checks this.
+- Bundled fonts (`crates/ui/src/fonts.rs`, files + `OFL.txt` per family in `crates/ui/assets/fonts`) are embedded and
+  registered in `main.rs` before the first window; font settings use `SettingKind::Font` (text input + menu of these fonts).
 - Animation: appearing elements use `with_animation` (runs once, repeats when the element is
   mounted again), values whose target changes use `with_spring` or `anim::Tween`. Decorations
   that run continuously use `anim::looped` (shared clock, 50 ms steps), not
