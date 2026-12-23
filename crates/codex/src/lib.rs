@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use agent_protocol::{Decision, Event, McpTool, PermissionRequest, SessionInfo, ToolCall, Usage, Window, base64};
+use agent_protocol::{Decision, Event, McpTool, PermissionRequest, SessionInfo, ToolCall, Usage, Window, base64, without_ide_blocks};
 use anyhow::{Result, anyhow};
 use futures::FutureExt;
 use futures::channel::oneshot;
@@ -1397,23 +1397,6 @@ fn init_value(account: &Value, models: &Value) -> Value {
 }
 
 /// One thread from `thread/list` as a history entry.
-/// `text` without `<ide_x>...</ide_x>` blocks; a truncated block (short preview) is dropped to the end.
-fn without_ide_blocks(text: &str) -> String {
-    let mut out = String::new();
-    let mut rest = text;
-    while let Some(start) = rest.find("<ide_") {
-        out.push_str(&rest[..start]);
-        let tag = rest[start + 1..].split(['>', ' ']).next().unwrap_or_default();
-        let close = format!("</{tag}>");
-        rest = match rest[start..].find(&close) {
-            Some(end) => &rest[start + end + close.len()..],
-            None => "",
-        };
-    }
-    out.push_str(rest);
-    out.trim().to_string()
-}
-
 fn session_info(thread: &Value) -> Option<SessionInfo> {
     let id = thread["id"].as_str()?.to_string();
     // The preview concatenates all input text, including editor context blocks (`<ide_...>`).

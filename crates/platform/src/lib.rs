@@ -279,13 +279,48 @@ pub fn reap(mut child: std::process::Child, grace: std::time::Duration) -> std::
 
 /// Location of the program [`background_command`] will run: a path pointing to a file, or
 /// a name looked up in PATH. On Windows names without an extension are only matched with PATHEXT
-/// extensions (files without an extension can't be run there).
+/// extensions (files without an extension can't be run there), and a program missing from this process's PATH is
+/// looked up in the PATH saved in the registry: one installed after the editor (or the terminal it was started from)
+/// was opened is only there.
 pub fn find_program(program: &str) -> Option<PathBuf> {
     let p = Path::new(program);
     if p.components().count() > 1 {
         return p.is_file().then(|| p.to_path_buf());
     }
-    find_program_in(&std::env::split_paths(&std::env::var_os("PATH")?).collect::<Vec<_>>(), program)
+    let in_path = |path: std::ffi::OsString| find_program_in(&std::env::split_paths(&path).collect::<Vec<_>>(), program);
+    std::env::var_os("PATH").and_then(in_path).or_else(|| saved_paths().into_iter().find_map(in_path))
+}
+
+/// The user and machine PATH as saved in the registry, with `%VARIABLES%` expanded.
+#[cfg(windows)]
+fn saved_paths() -> Vec<std::ffi::OsString> {
+    use std::os::windows::ffi::OsStringExt;
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegGetValueW(key: isize, subkey: *const u16, value: *const u16, flags: u32, kind: *mut u32, data: *mut u16, size: *mut u32) -> i32;
+    }
+    const HKEY_CURRENT_USER: isize = 0x8000_0001_u32 as i32 as isize;
+    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002_u32 as i32 as isize;
+    /// `RRF_RT_REG_SZ`; `REG_EXPAND_SZ` values are expanded into it.
+    const STRING: u32 = 2;
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let read = |key: isize, subkey: &str| {
+        // The longest value an environment variable can have.
+        let mut data = vec![0u16; 32_768];
+        let mut size = (data.len() * 2) as u32;
+        let (subkey, value) = (wide(subkey), wide("Path"));
+        // SAFETY: both names end in NUL, and `size` is the size of `data` in bytes.
+        let status = unsafe { RegGetValueW(key, subkey.as_ptr(), value.as_ptr(), STRING, std::ptr::null_mut(), data.as_mut_ptr(), &mut size) };
+        let end = data.iter().position(|c| *c == 0).unwrap_or(data.len());
+        (status == 0 && end > 0).then(|| std::ffi::OsString::from_wide(&data[..end]))
+    };
+    let machine = read(HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment");
+    read(HKEY_CURRENT_USER, "Environment").into_iter().chain(machine).collect()
+}
+
+#[cfg(not(windows))]
+fn saved_paths() -> Vec<std::ffi::OsString> {
+    Vec::new()
 }
 
 /// Program named `program` in one of `dirs`, with the extension rules of [`find_program`].
@@ -529,6 +564,14 @@ pub fn utc_offset_seconds() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn saved_path_is_read_and_expanded() {
+        // The machine PATH always contains `%SystemRoot%\system32`.
+        let dirs: Vec<PathBuf> = saved_paths().iter().flat_map(std::env::split_paths).collect();
+        assert!(find_program_in(&dirs, "cmd").is_some(), "{dirs:?}");
+    }
 
     #[test]
     fn curl_config_quotes_values() {

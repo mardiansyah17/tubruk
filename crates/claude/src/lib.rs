@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use agent_protocol::{Decision, Event, Limit, McpTool, PermissionRequest, ToolCall, Usage, Window, base64};
+use agent_protocol::{Decision, Event, Limit, McpTool, PermissionRequest, ToolCall, Usage, Window, base64, parse_iso8601};
 use anyhow::{Result, anyhow};
 use futures::channel::oneshot;
 use serde_json::{Value, json};
@@ -152,33 +152,6 @@ fn limits_from_get_usage(response: &Value) -> Vec<Limit> {
             Some(Limit { kind: kind.into(), model: None, percent: w.percent, resets_at: Some(w.resets_at) })
         })
         .collect()
-}
-
-/// `2026-12-05T12:09:59.906603+00:00` (or `Z` suffix) → Unix seconds; fractional seconds dropped.
-fn parse_iso8601(s: &str) -> Option<i64> {
-    let (date, rest) = s.split_once('T')?;
-    let mut d = date.splitn(3, '-').map(str::parse::<i64>);
-    let (year, month, day) = (d.next()?.ok()?, d.next()?.ok()?, d.next()?.ok()?);
-    let (time, zone) = rest.split_at(rest.find(['Z', '+', '-']).unwrap_or(rest.len()));
-    let mut t = time.split(':');
-    let hour: i64 = t.next()?.parse().ok()?;
-    let minute: i64 = t.next()?.parse().ok()?;
-    let second: i64 = t.next().unwrap_or("0").split('.').next()?.parse().ok()?;
-    let offset = match zone {
-        "" | "Z" => 0,
-        _ => {
-            let digits = zone[1..].replace(':', "");
-            let minutes = digits.get(..2)?.parse::<i64>().ok()? * 60 + digits.get(2..4).unwrap_or("0").parse::<i64>().ok()?;
-            if zone.starts_with('-') { -minutes } else { minutes }
-        }
-    };
-    // Number of days since 1970-01-01 (days_from_civil algorithm, proleptic Gregorian calendar).
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
-    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
-    Some(days * 86_400 + hour * 3600 + minute * 60 + second - offset * 60)
 }
 
 /// User message for the CLI's stdin: context text blocks first, then images (`(MIME type, data)`),
@@ -665,15 +638,6 @@ mod tests {
         let image = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "Zm9v"}});
         assert_eq!(user_message("", &[], &[("image/png", png)])["message"]["content"], json!([image]));
         assert_eq!(user_message("hi", &[], &[("image/png", png)])["message"]["content"], json!([image, {"type": "text", "text": "hi"}]));
-    }
-
-    #[test]
-    fn iso8601_to_unix() {
-        assert_eq!(parse_iso8601("1970-01-01T00:00:00Z"), Some(0));
-        assert_eq!(parse_iso8601("2026-12-05T12:10:00.906603+00:00"), Some(1_796_472_600));
-        assert_eq!(parse_iso8601("2026-12-05T19:10:00+07:00"), Some(1_796_472_600));
-        assert_eq!(parse_iso8601("2024-02-29T00:00:00-0130"), Some(1_709_170_200));
-        assert_eq!(parse_iso8601("tomorrow"), None);
     }
 
     #[test]

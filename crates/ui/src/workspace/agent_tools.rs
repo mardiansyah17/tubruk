@@ -1,4 +1,4 @@
-//! Editor tools for agents (Claude: the `tubruk` MCP server, Codex: `dynamicTools`; the list is in `agent_view::editor_tools`):
+//! Editor tools for agents (Claude: the `tubruk` MCP server, Codex: `dynamicTools`, Gemini: an HTTP MCP server; the list is in `agent_view::editor_tools`):
 //! diagnostics, definition/references/hover/call hierarchy at a position, file symbols and workspace
 //! symbols. All of them
 //! read-only. Files not open in a tab can still be queried: their content from disk is registered with the

@@ -1,6 +1,7 @@
 //! Agent mascot on the composer's top edge: Claude Code (`tubruk.claudeCode.mascot`) a round orange
 //! four-legged creature, Codex (`tubruk.codex.mascot`) a small robot with a blue cloud head and a
-//! dark visor (cyan eyes, `>_` while working).
+//! dark visor (cyan eyes, `>_` while working), Gemini (`tubruk.gemini.mascot`) its four-pointed star in Google's colors,
+//! with little legs.
 //!
 //! Behavior: walks while humming now and then, looks around, sits, jumps for joy;
 //! nods along with typing, startles then runs while the agent works, jumps happily when the
@@ -42,6 +43,12 @@ const TORSO: u32 = 0x3A55E0;
 const VISOR: u32 = 0x18215E;
 const GLOW: u32 = 0x7CEBFF;
 const CHEST: u32 = 0xE4EAFF;
+/// Gemini star: body (and left point), the top, right, and bottom points, and legs and arms.
+const STAR: u32 = 0x4C94FF;
+const STAR_TIPS: [(f32, u32); 3] = [(0., 0xFF5E50), (1., 0xFFCB2E), (2., 0x4CCB74)];
+const LIMB: u32 = 0x2F78EA;
+/// Half the star's width and height.
+const STAR_SIZE: (f32, f32) = (25., 22.);
 /// Blushing cheeks, heart, and sparkle.
 const BLUSH: u32 = 0xFF8FA3;
 const HEART: u32 = 0xFF5C8A;
@@ -406,6 +413,21 @@ impl Pen {
         }
     }
 
+    /// Fill the polygon `pts`.
+    fn polygon(&self, pts: impl Iterator<Item = (f32, f32)>, c: u32, window: &mut Window) {
+        let mut b = PathBuilder::fill();
+        for (i, (x, y)) in pts.enumerate() {
+            match i {
+                0 => b.move_to(self.at(x, y)),
+                _ => b.line_to(self.at(x, y)),
+            }
+        }
+        b.close();
+        if let Ok(path) = b.build() {
+            window.paint_path(path, color(c, 1.));
+        }
+    }
+
     /// A pair of eyes centered at `cx` (center-to-center distance `gap`), middle row `cy`.
     fn eyes(&self, face: Face, cx: f32, cy: f32, gap: f32, (w, h): (f32, f32), c: u32, window: &mut Window) {
         for ex in [cx - gap / 2., cx + gap / 2.] {
@@ -418,6 +440,18 @@ impl Pen {
             }
         }
     }
+}
+
+/// Outline of the Gemini star around its center at `t`: 0 = top point, then clockwise, one point per whole number.
+fn star_point(t: f32) -> (f32, f32) {
+    /// How far the sides bulge: 0.5 = straight (a diamond), less = curved inwards. High enough to leave room for a face.
+    const BULGE: f32 = 0.27;
+    let tips = [(0., -1.), (1., 0.), (0., 1.), (-1., 0.)];
+    let (i, k) = (t.rem_euclid(4.) as usize % 4, t.rem_euclid(1.));
+    let (a, b) = (tips[i], tips[(i + 1) % 4]);
+    let side = 2. * k * (1. - k) * BULGE;
+    let at = |a: f32, b: f32| (1. - k) * (1. - k) * a + side * (a + b) + k * k * b;
+    (at(a.0, b.0) * STAR_SIZE.0, at(a.1, b.1) * STAR_SIZE.1)
 }
 
 fn color(c: u32, alpha: f32) -> gpui::Rgba {
@@ -575,6 +609,35 @@ fn paint(agent: Agent, m: &Mascot, mood: Mood, origin: gpui::Point<gpui::Pixels>
                 pen.rect(cx - 1.5, body_top + 17., 3., 3., 1.5, EYE, window);
             }
         }
+        Agent::Gemini => {
+            let cy = feet - bob - STAR_SIZE.1 - if sleep || sitting { 0. } else { 4. };
+            head_top = cy - STAR_SIZE.1;
+            let cx = WIDTH / 2.;
+            if !sleep {
+                for (i, lx) in [cx - 9.5, cx + 4.5].into_iter().enumerate() {
+                    let lift = if walking && (i == 0) == phase { 3. } else { 0. };
+                    pen.rect(lx, cy + 6., 5., feet - lift - cy - 6., 2.5, LIMB, window);
+                }
+                let (al, ar) = arms(cy);
+                pen.rect(cx - 16., al, 5., 10., 2.5, LIMB, window);
+                pen.rect(cx + 11., ar, 5., 10., 2.5, LIMB, window);
+            }
+            const STEPS: usize = 12;
+            let outline = |from: f32, to: f32| (0..=STEPS).map(move |i| star_point(from + (to - from) * i as f32 / STEPS as f32)).map(move |(x, y)| (cx + x, cy + y));
+            pen.polygon((0..4).flat_map(|i| outline(i as f32, i as f32 + 1.)), STAR, window);
+            for (tip, c) in STAR_TIPS {
+                pen.polygon(outline(tip - 0.32, tip + 0.32), c, window);
+            }
+            let fx = cx + look * 0.7;
+            pen.eyes(face, fx, cy, 10., (4., 7.), EYE, window);
+            if blush {
+                pen.rect_a(fx - 11.5, cy + 3., 5., 3., 1.5, BLUSH, 0.85, window);
+                pen.rect_a(fx + 6.5, cy + 3., 5., 3., 1.5, BLUSH, 0.85, window);
+            }
+            if face == Face::Surprised {
+                pen.rect(fx - 1.5, cy + 5.5, 3., 3., 1.5, EYE, window);
+            }
+        }
         Agent::Codex => {
             let torso = feet - bob - if sleep { 11. } else if sitting { 13. } else { 17. };
             if !sleep {
@@ -617,6 +680,7 @@ fn paint(agent: Agent, m: &Mascot, mood: Mood, origin: gpui::Point<gpui::Pixels>
     let accent = match agent {
         Agent::Claude => BODY,
         Agent::Codex => CLOUD,
+        Agent::Gemini => STAR,
     };
     // Emotes and "z" are drawn without squash, on the facing side.
     let plain = Pen { origin, x0: m.left_px(), anchor: (0., 0.), scale: (1., 1.) };
@@ -680,6 +744,18 @@ mod tests {
         assert_eq!(frame_interval(Agent::Codex, true, true, true), Some(crate::anim::AMBIENT_FRAME));
         assert_eq!(frame_interval(Agent::Codex, false, false, true), Some(crate::anim::AMBIENT_FRAME));
         assert_eq!(frame_interval(Agent::Codex, false, false, false), None);
+    }
+
+    #[test]
+    fn gemini_star_has_four_points_and_room_for_a_face() {
+        let (w, h) = STAR_SIZE;
+        assert_eq!([0., 1., 2., 3.].map(star_point), [(0., -h), (w, 0.), (0., h), (-w, 0.)]);
+        for side in [0.5, 1.5, 2.5, 3.5] {
+            let (x, y) = star_point(side);
+            let r = (x.abs() / w, y.abs() / h);
+            assert!((r.0 - r.1).abs() < 1e-4 && r.0 < 0.5, "sides curve inwards: {r:?}");
+            assert!(x.abs() > 9. && y.abs() > 7., "the eyes fit inside: {x} {y}");
+        }
     }
 
     fn run(m: &mut Mascot, secs: f32, mood: Mood) -> bool {

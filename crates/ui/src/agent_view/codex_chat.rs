@@ -39,8 +39,8 @@ impl AgentView {
         codex::Session::spawn("codex", &options, send).map(|(s, init)| (Session::Codex(s), init))
     }
 
-    pub(super) fn resume_codex(&mut self, info: SessionInfo, cx: &mut Context<Self>) {
-        // Thread contents come from the Codex process that resumes it (`thread/resume`).
+    /// Codex and Gemini: the conversation comes from the process that resumes it (`thread/resume`, `session/load`).
+    pub(super) fn resume_in_process(&mut self, info: SessionInfo, cx: &mut Context<Self>) {
         self.session_id = Some(info.id.clone());
         self.title = Some(info.title);
         self.switch_thread(Some(info.id), cx);

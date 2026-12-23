@@ -441,7 +441,7 @@ impl AgentView {
         let background = cx.background_executor().clone();
         let request = match (task.kind, self.agent) {
             // A Codex command's output streams into its card.
-            (Some(TaskKind::Workflow), _) | (Some(TaskKind::Shell), Agent::Codex) => return None,
+            (_, Agent::Gemini) | (Some(TaskKind::Workflow), _) | (Some(TaskKind::Shell), Agent::Codex) => return None,
             (Some(TaskKind::Agent), Agent::Codex) => {
                 let steps = self.codex()?.agent_transcript(&task.id);
                 async move { Ok(Loaded::Steps(Some((0, steps.await?)))) }.boxed()

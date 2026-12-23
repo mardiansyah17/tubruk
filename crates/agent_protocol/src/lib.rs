@@ -1,4 +1,4 @@
-//! Shared language between agent clients (crates `claude`, `codex`) and the chat tab (`ui::agent_view`).
+//! Shared language between agent clients (crates `claude`, `codex`, `acp`) and the chat tab (`ui::agent_view`).
 //! Each client translates its own process protocol into [`Event`] and the types here, so the UI
 //! does not need to know which agent is running. The shapes follow Claude Code because the chat tab
 //! was built for Claude first; the `initialize` answer (read by [`ModelInfo::list`] and
@@ -68,7 +68,7 @@ pub enum Event {
     /// All tasks running in the background right now; background tasks not listed have ended.
     TasksRunning(Vec<TaskUpdate>),
     /// Other messages: an unknown type (newer CLI version), or extra events tagged with
-    /// `type` (`notice`, `tool_output`, `history_loaded`, `account` from the `codex` crate).
+    /// `type` (`notice`, `tool_output`, `history_loaded`, `account` from the `codex` crate; `agent_options` = models, commands, and effort changed, `acp`).
     Other(Value),
     /// Process stopped; `stderr` = tail of its error output (reason for failing to start, etc.).
     Exited { stderr: String },
@@ -311,10 +311,63 @@ pub fn base64(data: &[u8]) -> String {
     out
 }
 
+/// `2026-12-05T12:09:59.906603+00:00` (or `Z` suffix) → Unix seconds; fractional seconds dropped.
+pub fn parse_iso8601(s: &str) -> Option<i64> {
+    let (date, rest) = s.split_once('T')?;
+    let mut d = date.splitn(3, '-').map(str::parse::<i64>);
+    let (year, month, day) = (d.next()?.ok()?, d.next()?.ok()?, d.next()?.ok()?);
+    let (time, zone) = rest.split_at(rest.find(['Z', '+', '-']).unwrap_or(rest.len()));
+    let mut t = time.split(':');
+    let hour: i64 = t.next()?.parse().ok()?;
+    let minute: i64 = t.next()?.parse().ok()?;
+    let second: i64 = t.next().unwrap_or("0").split('.').next()?.parse().ok()?;
+    let offset = match zone {
+        "" | "Z" => 0,
+        _ => {
+            let digits = zone[1..].replace(':', "");
+            let minutes = digits.get(..2)?.parse::<i64>().ok()? * 60 + digits.get(2..4).unwrap_or("0").parse::<i64>().ok()?;
+            if zone.starts_with('-') { -minutes } else { minutes }
+        }
+    };
+    // Number of days since 1970-01-01 (days_from_civil algorithm, proleptic Gregorian calendar).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second - offset * 60)
+}
+
+/// `text` without `<ide_x>...</ide_x>` blocks; a truncated block (short preview) is dropped to the end.
+pub fn without_ide_blocks(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("<ide_") {
+        out.push_str(&rest[..start]);
+        let tag = rest[start + 1..].split(['>', ' ']).next().unwrap_or_default();
+        let close = format!("</{tag}>");
+        rest = match rest[start..].find(&close) {
+            Some(end) => &rest[start + end + close.len()..],
+            None => "",
+        };
+    }
+    out.push_str(rest);
+    out.trim().to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn iso8601_to_unix() {
+        assert_eq!(parse_iso8601("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_iso8601("2026-12-05T12:10:00.906603+00:00"), Some(1_796_472_600));
+        assert_eq!(parse_iso8601("2026-12-05T19:10:00+07:00"), Some(1_796_472_600));
+        assert_eq!(parse_iso8601("2024-02-29T00:00:00-0130"), Some(1_709_170_200));
+        assert_eq!(parse_iso8601("tomorrow"), None);
+    }
 
     #[test]
     fn usage_resets_to_zero_once_reset_time_passes() {

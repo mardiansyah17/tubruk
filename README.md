@@ -21,8 +21,10 @@ Tubruk primarily targets **Windows**. A macOS port is in progress (see [ROADMAP.
 - **Git:** source control panel, inline and side-by-side diffs, hunk staging, blame, branches,
   stash, merge conflict resolution, GitHub/GitLab sign-in, clone, and publish.
 - **Debugging:** Debug Adapter Protocol client reading `.vscode/launch.json`.
-- **AI agents:** built-in chat tabs for [Claude Code](https://docs.anthropic.com/en/docs/claude-code)
-  and [Codex](https://github.com/openai/codex) (each CLI is installed separately by the user).
+- **AI agents:** built-in chat tabs for [Claude Code](https://docs.anthropic.com/en/docs/claude-code),
+  [Codex](https://github.com/openai/codex), and Gemini through Google's
+  [Antigravity CLI](https://antigravity.google/docs/getting-started?tab=cli) (each CLI is installed
+  separately by the user).
 - **Extensions:** `extension.json` manifests with themes, language servers, and sandboxed WASM
   commands (see [extensions/examples/hello-ext](extensions/examples/hello-ext)).
 - **Media:** image, video, audio, and Lottie animation viewers.

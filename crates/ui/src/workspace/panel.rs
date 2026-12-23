@@ -575,6 +575,9 @@ impl Workspace {
                 .child(self.icon_button("panel-split-terminal", Icon::Split, self.hint(window, "Split Terminal", &SplitTerminal), cx, |this, window, cx| {
                     this.split_terminal(None, window, cx)
                 }))
+                .child(self.icon_button("panel-kill-terminal", Icon::Trash, self.hint(window, "Kill Terminal", &super::KillTerminal), cx, |this, window, cx| {
+                    this.kill_terminal(window, cx)
+                }))
                 .child(self.render_menu_button(
                     PanelMenu::More,
                     self.icon_button("panel-more", Icon::More, "More Actions…".into(), cx, |this, _, cx| {

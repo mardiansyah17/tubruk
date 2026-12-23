@@ -66,6 +66,8 @@ pub(super) struct AgentSessions {
     tab_track: std::rc::Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
     /// Codex: thread-less `app-server` connection (list, archive, account) and its working folder.
     codex: Option<(PathBuf, codex::Session)>,
+    /// Gemini: session-less `agy acp` connection (list) and its working folder.
+    gemini: Option<(PathBuf, acp::Session)>,
 }
 
 impl AgentSessions {
@@ -93,6 +95,7 @@ impl AgentSessions {
             tab_press: None,
             tab_track: Default::default(),
             codex: None,
+            gemini: None,
         }
     }
 }
@@ -232,9 +235,9 @@ fn group_rows(rows: Vec<Row>, now: i64, offset: i64) -> Vec<(Group, Vec<Row>)> {
 /// Interval between shines on the quota bar.
 const SHINE_EVERY: Duration = Duration::from_secs(4);
 
-/// Fill of the quota bar in row `index`: grows from zero when it appears, then every round `round` a white
+/// Fill `bar` of the quota bar in row `index`: grows from zero when it appears, then every round `round` a white
 /// shine sweeps left to right (the next row follows slightly behind).
-fn usage_fill(fill: gpui::Background, part: f32, index: usize, round: u32, reduce: bool) -> impl IntoElement {
+fn usage_fill(bar: gpui::Div, part: f32, index: usize, round: u32, reduce: bool) -> impl IntoElement {
     let clear = gpui::Rgba { r: 1., g: 1., b: 1., a: 0. };
     let white = gpui::Rgba { a: 0.55, ..clear };
     let grad = |a, b| gpui::linear_gradient(90., gpui::linear_color_stop(a, 0.), gpui::linear_color_stop(b, 1.));
@@ -252,12 +255,10 @@ fn usage_fill(fill: gpui::Background, part: f32, index: usize, round: u32, reduc
             Animation::new(Duration::from_millis(1300)).with_max_fps(anim::LOOP_FPS).with_easing({ let delay = (index as f32 * 0.18).min(0.5); anim::staggered(delay, 1. - delay) }),
             move |d, t| d.left(relative(-0.45 + 1.45 * t)).opacity(if t >= 1. { 0. } else { 1. }),
         );
-    div()
-        .relative()
+    bar.relative()
         .h_full()
         .rounded_full()
         .overflow_hidden()
-        .bg(fill)
         .when(!reduce && round > 0, |d| d.child(shine))
         .with_animation(
             gpui::ElementId::Name(format!("usage-fill-{index}").into()),
@@ -315,7 +316,7 @@ fn short_limit_label(limit: &Limit) -> String {
     }
 }
 
-/// Codex quota windows (5-hour session, weekly) as limits in the Sessions view.
+/// Codex and Gemini quota windows (5-hour session, weekly) as limits in the Sessions view.
 fn codex_limits(usage: Usage) -> Vec<Limit> {
     [("session", usage.five_hour), ("weekly_all", usage.seven_day)]
         .into_iter()
@@ -338,6 +339,7 @@ impl Workspace {
         match agent {
             Agent::Claude => &self.claude_sessions,
             Agent::Codex => &self.codex_sessions,
+            Agent::Gemini => &self.gemini_sessions,
         }
     }
 
@@ -345,6 +347,7 @@ impl Workspace {
         match agent {
             Agent::Claude => &mut self.claude_sessions,
             Agent::Codex => &mut self.codex_sessions,
+            Agent::Gemini => &mut self.gemini_sessions,
         }
     }
 
@@ -368,11 +371,24 @@ impl Workspace {
         Ok(&s.codex.as_ref().expect("just created").1)
     }
 
-    /// Login/logout from a Codex tab: the side bar process keeps the old account in memory, so
+    /// Session-less `agy acp` connection for the "Gemini: Sessions" view, like [`Self::codex_client`].
+    fn gemini_client(&mut self) -> Result<&acp::Session, String> {
+        let cwd = self.claude_cwd();
+        let s = &mut self.gemini_sessions;
+        if s.gemini.as_ref().is_none_or(|(at, _)| *at != cwd) {
+            let (client, init) = crate::agent_view::spawn_detached_gemini(&cwd).map_err(|e| format!("Could not start Gemini ({e}). {}", Agent::Gemini.install_hint()))?;
+            drop(init);
+            s.gemini = Some((cwd, client));
+        }
+        Ok(&s.gemini.as_ref().expect("just created").1)
+    }
+
+    /// Login/logout from an `agent` tab: the side bar process keeps the old account in memory, so
     /// it is restarted and then the account and its quota are read again.
-    pub(super) fn account_changed(&mut self, cx: &mut Context<Self>) {
-        self.codex_sessions.codex = None;
-        self.refresh_sessions(Agent::Codex, true, cx);
+    pub(super) fn account_changed(&mut self, agent: Agent, cx: &mut Context<Self>) {
+        let s = self.sessions_mut(agent);
+        (s.codex, s.gemini) = (None, None);
+        self.refresh_sessions(agent, true, cx);
     }
 
     /// History and archive of `agent` sessions in this project.
@@ -387,6 +403,14 @@ impl Workspace {
                 Ok(client) => {
                     let (history, archived) = (client.list_threads(MAX_SESSIONS, false), client.list_threads(MAX_SESSIONS, true));
                     async move { (history.await.unwrap_or_default(), archived.await.unwrap_or_default()) }.boxed_local()
+                }
+                Err(_) => futures::future::ready(Default::default()).boxed_local(),
+            },
+            // ACP has no archive.
+            Agent::Gemini => match self.gemini_client() {
+                Ok(client) => {
+                    let history = client.list_sessions(MAX_SESSIONS);
+                    async move { (history.await.unwrap_or_default(), Vec::new()) }.boxed_local()
                 }
                 Err(_) => futures::future::ready(Default::default()).boxed_local(),
             },
@@ -422,6 +446,22 @@ impl Workspace {
                 }
                 .boxed_local()
             }
+            Agent::Gemini => match self.gemini_client() {
+                Ok(client) => {
+                    let account = client.account();
+                    let cwd = self.claude_cwd();
+                    async move {
+                        let account = account.await.map_err(|e| format!("{e:#}"))?;
+                        let usage = match account {
+                            Some(_) => crate::agent_view::gemini_usage(&cwd).await.ok().flatten(),
+                            None => None,
+                        };
+                        Ok((account, usage.map(codex_limits).unwrap_or_default()))
+                    }
+                    .boxed_local()
+                }
+                Err(e) => futures::future::ready(Err(e)).boxed_local(),
+            },
         }
     }
 
@@ -458,6 +498,7 @@ impl Workspace {
                         s.error = Some(e);
                         // A failed Codex process is restarted on the next refresh.
                         s.codex = None;
+                        s.gemini = None;
                     }
                 }
                 if s._shine_task.is_none() {
@@ -583,15 +624,22 @@ impl Workspace {
                 let command = match agent {
                     Agent::Claude => format!("claude --resume {resume}"),
                     Agent::Codex => format!("codex resume {resume}"),
+                    Agent::Gemini => format!("agy --conversation {resume}"),
                 };
                 this.run_in_terminal(Some(cwd), command, window, cx)
             }));
         }
-        if saved {
+        // Gemini: no archive, and deleting only if its CLI can.
+        let can_delete = agent != Agent::Gemini || s.gemini.as_ref().is_some_and(|(_, c)| c.can_delete());
+        if saved && can_delete {
             menu.push(None);
+        }
+        if saved && agent != Agent::Gemini {
             menu.push(item(if archived { "Unarchive Session" } else { "Archive Session" }, None, move |this, _, cx| {
                 this.archive_session(agent, &archive, !archived, cx).detach();
             }));
+        }
+        if saved && can_delete {
             menu.push(item("Delete Session…", None, move |this, window, cx| this.delete_session(agent, &delete, window, cx)));
         }
         menu.extend([None, copy_item("Copy Session ID", id.to_string())]);
@@ -635,6 +683,8 @@ impl Workspace {
                 }
                 Err(e) => futures::future::ready(Err(e)).boxed_local(),
             },
+            // Not in the menu for Gemini.
+            Agent::Gemini => futures::future::ready(Err("Gemini has no archive".to_string())).boxed_local(),
         };
         cx.spawn(async move |this, cx| {
             let result = request.await;
@@ -665,6 +715,13 @@ impl Workspace {
                 match agent {
                     Agent::Claude => futures::future::ready(claude::delete_session(&this.claude_cwd(), &id).map_err(|e| e.to_string())).boxed_local(),
                     Agent::Codex => match this.codex_client() {
+                        Ok(client) => {
+                            let request = client.delete(&id);
+                            async move { request.await.map(drop).map_err(|e| format!("{e:#}")) }.boxed_local()
+                        }
+                        Err(e) => futures::future::ready(Err(e)).boxed_local(),
+                    },
+                    Agent::Gemini => match this.gemini_client() {
                         Ok(client) => {
                             let request = client.delete(&id);
                             async move { request.await.map(drop).map_err(|e| format!("{e:#}")) }.boxed_local()
@@ -749,9 +806,9 @@ impl Workspace {
         let summary = (!s.usage_open && s.error.is_none() && !s.limits.is_empty()).then(|| {
             div().flex().gap_3().mt(px(10.)).children(s.limits.iter().map(|l| {
                 let percent = l.percent_at(now);
-                let fill: gpui::Background = match percent >= 90. {
-                    true => error.into(),
-                    false => crate::agent_view::accent_gradient(agent.palette(), 90., 1.),
+                let bar = match percent >= 90. {
+                    true => div().bg(error),
+                    false => crate::agent_view::accent_bar(div(), agent.palette()),
                 };
                 div()
                     .flex()
@@ -768,7 +825,7 @@ impl Workspace {
                             .h(px(4.))
                             .rounded_full()
                             .bg(self.hairline())
-                            .child(div().h_full().rounded_full().bg(fill).w(relative((percent / 100.).clamp(0., 1.) as f32))),
+                            .child(bar.h_full().rounded_full().w(relative((percent / 100.).clamp(0., 1.) as f32))),
                     )
                     .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(if percent >= 90. { error } else { fg }).child(format!("{percent:.0}%")))
             }))
@@ -801,15 +858,18 @@ impl Workspace {
                 return body.text_size(px(12.)).text_color(error).child(e.clone());
             }
             if s.loaded_at.is_some() && s.limits.is_empty() {
-                return body.text_size(px(12.)).text_color(muted).child("No plan usage limits for this account.");
+                return body.text_size(px(12.)).text_color(muted).child(match agent {
+                    Agent::Gemini => "Type /usage in the chat to see your quota.",
+                    _ => "No plan usage limits for this account.",
+                });
             }
             let reduce = cx.reduce_motion();
             let limits = s.limits.iter().enumerate().map(|(i, l)| {
                 // A reset time already passed shows 0% right away, before new data arrives.
                 let percent = l.percent_at(now);
-                let fill: gpui::Background = match percent >= 90. {
-                    true => error.into(),
-                    false => crate::agent_view::accent_gradient(agent.palette(), 90., 1.),
+                let bar = match percent >= 90. {
+                    true => div().bg(error),
+                    false => crate::agent_view::accent_bar(div(), agent.palette()),
                 };
                 let resets = l.resets_at.filter(|_| percent > 0.).map(|at| format!("Resets {}", crate::agent_view::reset_time(at, now)));
                 div()
@@ -825,7 +885,7 @@ impl Workspace {
                             .child(div().flex_1().min_w_0().truncate().child(limit_label(l)))
                             .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(if percent >= 90. { error } else { fg }).child(format!("{percent:.0}%"))),
                     )
-                    .child(div().h(px(5.)).w_full().rounded_full().bg(self.hairline()).child(usage_fill(fill, (percent / 100.).clamp(0., 1.) as f32, i, s.shine, reduce)))
+                    .child(div().h(px(5.)).w_full().rounded_full().bg(self.hairline()).child(usage_fill(bar, (percent / 100.).clamp(0., 1.) as f32, i, s.shine, reduce)))
                     .children(resets.map(|r| div().text_size(px(11.)).text_color(muted).child(r)))
             });
             // ponytail: the usage page is only for Claude subscriptions; Codex has no link until
@@ -1131,7 +1191,8 @@ impl Workspace {
             // Bright pill in the agent's gradient color (dark `on_accent` text, AA contrast) glowing underneath;
             // the glow strengthens on hover.
             let p = agent.palette();
-            let (white, ink) = (icons::color(0xFFFFFFFF), icons::color(p.on_accent));
+            let ring = p.spectrum.is_some();
+            let (white, ink) = (icons::color(0xFFFFFFFF), if ring { self.color("foreground").into() } else { icons::color(p.on_accent) });
             let glow = icons::color(p.accent);
             let halo = move |a: f32, blur: f32| {
                 vec![BoxShadow { color: glow.opacity(a), offset: point(px(0.), px(4.)), blur_radius: px(blur), spread_radius: px(-2.), inset: false }]
@@ -1150,6 +1211,7 @@ impl Workspace {
                 .rounded_full()
                 .cursor_pointer()
                 .bg(crate::agent_view::button_gradient(p))
+                .children(crate::agent_view::button_ring(p, self.color("sideBar.background")))
                 // Glass sheen on the top half; the button contents are drawn afterwards, so on top. Full
                 // height with the same radius (the gradient fades out), so its corners follow the pill's curve:
                 // a shorter layer gets a smaller radius and pokes out at the corners.
@@ -1336,7 +1398,7 @@ impl Workspace {
         let empty = if !rows.is_empty() {
             None
         } else if s.tab == TAB_ARCHIVED && s.archived.is_empty() {
-            Some((Icon::Archive, "No archived sessions. Right-click a session to archive it.".to_string()))
+            Some((Icon::Archive, if agent == Agent::Gemini { "Gemini sessions cannot be archived." } else { "No archived sessions. Right-click a session to archive it." }.to_string()))
         } else if !query.trim().is_empty() {
             Some((Icon::Search, format!("No sessions match \u{201c}{}\u{201d}.", query.trim())))
         } else {

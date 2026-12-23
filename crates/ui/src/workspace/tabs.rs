@@ -14,7 +14,7 @@ use gpui::{
 
 use super::chrome::{MenuEntry, item};
 use super::context_menu::Target;
-use super::{CloseActiveEditor, Item, OpenClaude, OpenCodex, Pane, ShowMarkdownPreview, ShowMarkdownPreviewToSide, ShowMarkdownSource, SplitDown, SplitRight, Workspace};
+use super::{CloseActiveEditor, Item, OpenClaude, OpenCodex, OpenGemini, Pane, ShowMarkdownPreview, ShowMarkdownPreviewToSide, ShowMarkdownSource, SplitDown, SplitRight, Workspace};
 use crate::anim;
 use crate::icons::{Icon, icon};
 
@@ -634,6 +634,15 @@ impl Workspace {
                 move |this, window, cx| {
                     this.activate(id, None, window, cx);
                     this.open_agent_preferred(crate::agent_view::Agent::Codex, window, cx);
+                },
+            )).child(self.icon_button(
+                ("gemini", id),
+                Icon::Gemini,
+                self.hint(window, "Open Gemini", &OpenGemini),
+                cx,
+                move |this, window, cx| {
+                    this.activate(id, None, window, cx);
+                    this.open_agent_preferred(crate::agent_view::Agent::Gemini, window, cx);
                 },
             )).child(self.icon_button(
                 ("split", id),

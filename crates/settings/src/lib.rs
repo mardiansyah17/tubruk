@@ -364,9 +364,15 @@ pub struct Settings {
     /// Same as `claude_mascot`, for the Codex input.
     #[serde(rename = "tubruk.codex.mascot")]
     pub codex_mascot: bool,
+    /// Same as `claude_mascot`, for the Gemini input.
+    #[serde(rename = "tubruk.gemini.mascot")]
+    pub gemini_mascot: bool,
     /// Where Codex opens, same values as `claude_location`.
     #[serde(rename = "codex.preferredLocation")]
     pub codex_location: String,
+    /// Where Gemini opens, same values as `claude_location`.
+    #[serde(rename = "gemini.preferredLocation")]
+    pub gemini_location: String,
     /// Keys the editor doesn't know (e.g. `rust-analyzer.check.command`), kept for
     /// language servers; see `language_server_settings`.
     #[serde(flatten)]
@@ -737,6 +743,7 @@ impl Default for Settings {
             media_palette: s("theme"),
             claude_mascot: false,
             codex_mascot: false,
+            gemini_mascot: false,
             pets: vec![Pet::default()],
             terminal_font_family: String::new(),
             terminal_font_size: 14.,
@@ -776,6 +783,7 @@ impl Default for Settings {
             disabled_extensions: Vec::new(),
             claude_location: "panel".into(),
             codex_location: "panel".into(),
+            gemini_location: "panel".into(),
             other: serde_json::Map::new(),
         }
     }
@@ -1147,15 +1155,20 @@ pub fn schema() -> Vec<SettingSpec> {
             ("panel", "Open Claude Code as an editor tab."),
             ("sidebar", "Open Claude Code in the secondary side bar."),
         ])),
-        spec("Features/Chat", "chat.fontFamily", "Controls the font family of messages in the Claude Code and Codex tabs. `default` uses the UI font.", Font),
-        spec("Features/Chat", "chat.fontSize", "Controls the font size in pixels of messages in the Claude Code and Codex tabs. Labels and badges scale along.", num(8., 32.)),
-        spec("Features/Chat", "chat.editor.fontFamily", "Controls the font family of code blocks, diffs, and shell output in the Claude Code and Codex tabs. `default` uses `editor.fontFamily`.", Font),
-        spec("Features/Chat", "chat.editor.fontSize", "Controls the font size in pixels of code blocks, diffs, and shell output in the Claude Code and Codex tabs.", num(6., 32.)),
+        spec("Features/Chat", "chat.fontFamily", "Controls the font family of messages in the Claude Code, Codex, and Gemini tabs. `default` uses the UI font.", Font),
+        spec("Features/Chat", "chat.fontSize", "Controls the font size in pixels of messages in the Claude Code, Codex, and Gemini tabs. Labels and badges scale along.", num(8., 32.)),
+        spec("Features/Chat", "chat.editor.fontFamily", "Controls the font family of code blocks, diffs, and shell output in the Claude Code, Codex, and Gemini tabs. `default` uses `editor.fontFamily`.", Font),
+        spec("Features/Chat", "chat.editor.fontSize", "Controls the font size in pixels of code blocks, diffs, and shell output in the Claude Code, Codex, and Gemini tabs.", num(6., 32.)),
         spec("Extensions/Claude Code", "tubruk.claudeCode.mascot", "Show a small mascot that walks along the top of the Claude Code input: it wanders while the input is focused, runs while Claude is working, and sleeps when you leave.", Bool),
         spec("Extensions/Codex", "tubruk.codex.mascot", "Show a small mascot that walks along the top of the Codex input: it wanders while the input is focused, runs while Codex is working, and sleeps when you leave.", Bool),
         spec("Extensions/Codex", "codex.preferredLocation", "Where Codex opens.", Enum(&[
             ("panel", "Open Codex as an editor tab."),
             ("sidebar", "Open Codex in the secondary side bar."),
+        ])),
+        spec("Extensions/Gemini", "tubruk.gemini.mascot", "Show a small mascot that walks along the top of the Gemini input: it wanders while the input is focused, runs while Gemini is working, and sleeps when you leave.", Bool),
+        spec("Extensions/Gemini", "gemini.preferredLocation", "Where Gemini opens.", Enum(&[
+            ("panel", "Open Gemini as an editor tab."),
+            ("sidebar", "Open Gemini in the secondary side bar."),
         ])),
     ]
 }

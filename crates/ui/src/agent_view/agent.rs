@@ -1,5 +1,5 @@
-//! The agent behind a chat tab: Claude Code (crate `claude`) or Codex (crate `codex`, which
-//! translates its protocol into Claude events). The view is the same; what differs is the process, modes, and
+//! The agent behind a chat tab: Claude Code (crate `claude`), Codex (crate `codex`), or Gemini (crate
+//! `acp` running the Antigravity CLI); the last two translate their protocol into Claude events. The view is the same; what differs is the process, modes, and
 //! available actions ([`Agent::supports`]).
 
 use anyhow::Result;
@@ -15,19 +15,24 @@ use crate::icons::Icon;
 pub(crate) enum Agent {
     Claude,
     Codex,
+    /// Google's Antigravity CLI (`agy acp`), the successor of the Gemini CLI.
+    Gemini,
 }
 
 impl Agent {
+    pub(crate) const ALL: [Agent; 3] = [Agent::Claude, Agent::Codex, Agent::Gemini];
+
     /// Key in the folder session file (`recent::SavedAgent::agent`).
     pub(crate) fn key(self) -> &'static str {
         match self {
             Agent::Claude => "claude",
             Agent::Codex => "codex",
+            Agent::Gemini => "gemini",
         }
     }
 
     pub(crate) fn from_key(key: &str) -> Option<Self> {
-        [Agent::Claude, Agent::Codex].into_iter().find(|a| a.key() == key)
+        Self::ALL.into_iter().find(|a| a.key() == key)
     }
 
     /// Product name for the tab title, start screen, and messages.
@@ -35,6 +40,7 @@ impl Agent {
         match self {
             Agent::Claude => "Claude Code",
             Agent::Codex => "Codex",
+            Agent::Gemini => "Gemini",
         }
     }
 
@@ -43,6 +49,7 @@ impl Agent {
         match self {
             Agent::Claude => "Claude",
             Agent::Codex => "Codex",
+            Agent::Gemini => "Gemini",
         }
     }
 
@@ -51,6 +58,7 @@ impl Agent {
         match self {
             Agent::Claude => super::CLAUDE_PALETTE,
             Agent::Codex => super::CODEX_PALETTE,
+            Agent::Gemini => super::GEMINI_PALETTE,
         }
     }
 
@@ -58,6 +66,7 @@ impl Agent {
         match self {
             Agent::Claude => Icon::ClaudeLogo,
             Agent::Codex => Icon::Codex,
+            Agent::Gemini => Icon::Gemini,
         }
     }
 
@@ -71,6 +80,7 @@ impl Agent {
         match self {
             Agent::Claude => Icon::ClaudeColor.path(),
             Agent::Codex => Icon::CodexColor.path(),
+            Agent::Gemini => Icon::GeminiColor.path(),
         }
     }
 
@@ -78,6 +88,7 @@ impl Agent {
         match self {
             Agent::Claude => super::claude_chat::MODES,
             Agent::Codex => super::codex_chat::MODES,
+            Agent::Gemini => super::gemini_chat::MODES,
         }
     }
 
@@ -86,6 +97,7 @@ impl Agent {
         match self {
             Agent::Claude => 0,
             Agent::Codex => 1,
+            Agent::Gemini => 0,
         }
     }
 
@@ -94,6 +106,7 @@ impl Agent {
         match self {
             Agent::Claude => "CLAUDE.md",
             Agent::Codex => "AGENTS.md",
+            Agent::Gemini => "AGENTS.md",
         }
     }
 
@@ -102,13 +115,15 @@ impl Agent {
         match self {
             Agent::Claude => "claude-choices.json",
             Agent::Codex => "codex-choices.json",
+            Agent::Gemini => "gemini-choices.json",
         }
     }
 
-    pub(super) fn install_hint(self) -> &'static str {
+    pub(crate) fn install_hint(self) -> &'static str {
         match self {
             Agent::Claude => "Install it from https://claude.com/claude-code and make sure `claude` is on PATH.",
             Agent::Codex => "Install the Codex CLI (npm install -g @openai/codex) and make sure `codex` is on PATH.",
+            Agent::Gemini => "Install the Antigravity CLI from https://antigravity.google/docs/getting-started?tab=cli and make sure `agy` is on PATH.",
         }
     }
 
@@ -119,34 +134,52 @@ impl Agent {
         match action {
             Action::Thinking | Action::Permissions | Action::Hooks | Action::Plugins | Action::Config => self == Agent::Claude,
             Action::Review | Action::Compact | Action::Fast => self == Agent::Codex,
+            // ACP cannot cut a conversation at a message.
+            Action::Rewind => self != Agent::Gemini,
             _ => true,
         }
     }
 
     /// Dialog commands (`dialog::DIALOG_COMMANDS`, per subtype) this agent can answer.
     pub(super) fn supports_dialog(self, subtype: &str) -> bool {
-        self == Agent::Claude || matches!(subtype, "mcp_status" | "get_skills_dialog")
+        match self {
+            Agent::Claude => true,
+            Agent::Codex => matches!(subtype, "mcp_status" | "get_skills_dialog"),
+            Agent::Gemini => false,
+        }
     }
+}
+
+fn unavailable(agent: Agent) -> BoxFuture<'static, Result<Value>> {
+    futures::future::ready(Err(anyhow::anyhow!("Not available in {}", agent.name()))).boxed()
 }
 
 /// The running agent process.
 pub(super) enum Session {
     Claude(claude::Session),
     Codex(codex::Session),
+    Gemini(acp::Session),
 }
 
 impl Session {
     pub(super) fn claude(&self) -> Option<&claude::Session> {
         match self {
             Session::Claude(s) => Some(s),
-            Session::Codex(_) => None,
+            _ => None,
         }
     }
 
     pub(super) fn codex(&self) -> Option<&codex::Session> {
         match self {
             Session::Codex(s) => Some(s),
-            Session::Claude(_) => None,
+            _ => None,
+        }
+    }
+
+    pub(super) fn gemini(&self) -> Option<&acp::Session> {
+        match self {
+            Session::Gemini(s) => Some(s),
+            _ => None,
         }
     }
 
@@ -154,6 +187,7 @@ impl Session {
         match self {
             Session::Claude(s) => s.send_message(text, context, images),
             Session::Codex(s) => s.send_message(text, context, images),
+            Session::Gemini(s) => s.send_message(text, context, images),
         }
     }
 
@@ -161,6 +195,7 @@ impl Session {
         match self {
             Session::Claude(s) => s.interrupt().boxed(),
             Session::Codex(s) => s.interrupt(),
+            Session::Gemini(s) => s.interrupt(),
         }
     }
 
@@ -168,6 +203,8 @@ impl Session {
         match self {
             Session::Claude(s) => s.usage().boxed(),
             Session::Codex(s) => s.usage(),
+            // ACP has no quota request; see `AgentView::refresh_gemini_usage`.
+            Session::Gemini(_) => futures::future::ready(Err(anyhow::anyhow!("Not part of ACP"))).boxed(),
         }
     }
 
@@ -175,6 +212,7 @@ impl Session {
         match self {
             Session::Claude(s) => s.set_model(model).boxed(),
             Session::Codex(s) => s.set_model(model),
+            Session::Gemini(s) => s.set_model(model),
         }
     }
 
@@ -182,6 +220,7 @@ impl Session {
         match self {
             Session::Claude(s) => s.effort().boxed(),
             Session::Codex(s) => s.effort(),
+            Session::Gemini(s) => s.effort(),
         }
     }
 
@@ -189,6 +228,7 @@ impl Session {
         match self {
             Session::Claude(s) => s.set_effort(level).boxed(),
             Session::Codex(s) => s.set_effort(level),
+            Session::Gemini(s) => s.set_effort(level),
         }
     }
 
@@ -197,6 +237,7 @@ impl Session {
         match self {
             Session::Claude(s) => s.set_permission_mode(mode).boxed(),
             Session::Codex(s) => s.set_mode(mode),
+            Session::Gemini(s) => s.set_mode(mode),
         }
     }
 
@@ -208,8 +249,9 @@ impl Session {
             Session::Codex(s) => match subtype {
                 "mcp_status" => s.mcp_status(),
                 "get_skills_dialog" => s.skills_dialog(),
-                _ => futures::future::ready(Err(anyhow::anyhow!("Not available in Codex"))).boxed(),
+                _ => unavailable(Agent::Codex),
             },
+            Session::Gemini(_) => unavailable(Agent::Gemini),
         }
     }
 
@@ -218,6 +260,7 @@ impl Session {
         match self {
             Session::Claude(s) => s.request("stop_task", serde_json::json!({"task_id": id})).boxed(),
             Session::Codex(s) => s.stop_task(id),
+            Session::Gemini(_) => unavailable(Agent::Gemini),
         }
     }
 
@@ -225,6 +268,7 @@ impl Session {
         match self {
             Session::Claude(s) => s.respond(request_id, decision),
             Session::Codex(s) => s.respond(request_id, decision),
+            Session::Gemini(s) => s.respond(request_id, decision),
         }
     }
 
@@ -232,6 +276,7 @@ impl Session {
         match self {
             Session::Claude(s) => s.answer(call, result),
             Session::Codex(s) => s.answer(call, result),
+            Session::Gemini(s) => s.answer(call, result),
         }
     }
 }

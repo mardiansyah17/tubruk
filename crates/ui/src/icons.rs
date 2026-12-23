@@ -46,6 +46,9 @@ icons! {
     // Logo in its original colors: rendered by `img()`, not as a mask.
     ClaudeColor => "claude-color",
     CodexColor => "codex-color",
+    GeminiColor => "gemini-color",
+    // Gemini star (© Google), only for Gemini markers.
+    Gemini => "gemini",
     // Official Codex logo (cloud + `>_`, © OpenAI), only for Codex markers.
     Codex => "codex",
     Clock => "clock",
@@ -302,7 +305,7 @@ mod tests {
     fn color_logos_have_small_intrinsic_size() {
         // `img()` rasterizes at 2x the intrinsic size and the GPU shrinks it without mipmaps:
         // much larger than the displayed size (14-32 px) gives jagged edges.
-        for icon in [Icon::ClaudeColor, Icon::CodexColor, Icon::LogoAccent] {
+        for icon in [Icon::ClaudeColor, Icon::CodexColor, Icon::GeminiColor, Icon::LogoAccent] {
             let bytes = Assets.load(icon.path()).unwrap().unwrap();
             assert!(std::str::from_utf8(&bytes).unwrap().contains(r#"width="20" height="20""#), "{icon:?}");
         }

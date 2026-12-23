@@ -449,13 +449,12 @@ impl Workspace {
                             .gap_0p5()
                             .child({
                                 // Switch to another agent in the same place (created if it doesn't exist yet).
-                                let other = match view.read(cx).agent() {
-                                    Agent::Claude => Agent::Codex,
-                                    Agent::Codex => Agent::Claude,
-                                };
-                                self.icon_button("dock-switch", other.logo(), format!("Show {}", other.name()).into(), cx, move |this, window, cx| {
-                                    this.open_agent_sidebar(other, window, cx);
-                                })
+                                let current = view.read(cx).agent();
+                                div().flex().gap_0p5().children(Agent::ALL.into_iter().filter(|a| *a != current).map(|other| {
+                                    self.icon_button(("dock-switch", other as usize), other.logo(), format!("Show {}", other.name()).into(), cx, move |this, window, cx| {
+                                        this.open_agent_sidebar(other, window, cx);
+                                    })
+                                }))
                             })
                             .child(self.icon_button("dock-hide", Icon::X, "Hide Secondary Side Bar".into(), cx, |this, window, cx| {
                                 this.toggle_claude_sidebar(window, cx)
@@ -1001,6 +1000,13 @@ impl Workspace {
                         self.hint(window, "Codex: Sessions", &super::ShowCodexSessions),
                         on(SidebarView::Sessions(Agent::Codex)),
                         |this, window, cx| this.activity_click(SidebarView::Sessions(Agent::Codex), window, cx),
+                    ))
+                    .child(item(
+                        "act-gemini",
+                        Icon::Gemini,
+                        self.hint(window, "Gemini: Sessions", &super::ShowGeminiSessions),
+                        on(SidebarView::Sessions(Agent::Gemini)),
+                        |this, window, cx| this.activity_click(SidebarView::Sessions(Agent::Gemini), window, cx),
                     )),
             )
             .child(

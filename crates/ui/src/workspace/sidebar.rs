@@ -40,7 +40,7 @@ pub(super) enum SidebarView {
     Git,
     Debug,
     Extensions,
-    /// "Claude Code: Sessions" / "Codex: Sessions".
+    /// "Claude Code: Sessions" / "Codex: Sessions" / "Gemini: Sessions".
     Sessions(crate::agent_view::Agent),
     /// Call/type hierarchy; no activity bar icon, opened through its commands.
     Hierarchy,
@@ -62,7 +62,7 @@ impl SidebarView {
 
     pub(super) fn from_key(key: &str) -> Option<Self> {
         use crate::agent_view::Agent;
-        [Self::Explorer, Self::Search, Self::Git, Self::Debug, Self::Extensions, Self::Sessions(Agent::Claude), Self::Sessions(Agent::Codex), Self::Hierarchy]
+        [Self::Explorer, Self::Search, Self::Git, Self::Debug, Self::Extensions, Self::Sessions(Agent::Claude), Self::Sessions(Agent::Codex), Self::Sessions(Agent::Gemini), Self::Hierarchy]
             .into_iter()
             .find(|v| v.key() == key)
     }
@@ -621,6 +621,7 @@ impl Workspace {
             SidebarView::Extensions => ("EXTENSIONS", self.render_extensions(cx)),
             SidebarView::Sessions(crate::agent_view::Agent::Claude) => ("CLAUDE CODE: SESSIONS", self.render_sessions(crate::agent_view::Agent::Claude, window, cx)),
             SidebarView::Sessions(crate::agent_view::Agent::Codex) => ("CODEX: SESSIONS", self.render_sessions(crate::agent_view::Agent::Codex, window, cx)),
+            SidebarView::Sessions(crate::agent_view::Agent::Gemini) => ("GEMINI: SESSIONS", self.render_sessions(crate::agent_view::Agent::Gemini, window, cx)),
             SidebarView::Hierarchy => (self.hierarchy_title(), self.render_hierarchy(cx)),
         };
         let actions = match (self.sidebar_view, self.project.is_some()) {
@@ -1659,7 +1660,7 @@ mod tests {
     fn sidebar_view_keys_roundtrip() {
         use super::SidebarView;
         use crate::agent_view::Agent;
-        for v in [SidebarView::Explorer, SidebarView::Git, SidebarView::Sessions(Agent::Claude), SidebarView::Sessions(Agent::Codex), SidebarView::Hierarchy] {
+        for v in [SidebarView::Explorer, SidebarView::Git, SidebarView::Sessions(Agent::Claude), SidebarView::Sessions(Agent::Codex), SidebarView::Sessions(Agent::Gemini), SidebarView::Hierarchy] {
             assert_eq!(SidebarView::from_key(&v.key()), Some(v));
         }
         assert_eq!(SidebarView::from_key("sessions:nope"), None);

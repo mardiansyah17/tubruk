@@ -51,6 +51,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "acp"
+version = "0.2.3"
+dependencies = [
+ "agent_protocol",
+ "anyhow",
+ "futures",
+ "platform",
+ "serde_json",
+]
+
+[[package]]
 name = "addr2line"
 version = "0.26.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6178,6 +6189,7 @@ dependencies = [
 name = "ui"
 version = "0.2.3"
 dependencies = [
+ "acp",
  "agent_protocol",
  "anyhow",
  "claude",

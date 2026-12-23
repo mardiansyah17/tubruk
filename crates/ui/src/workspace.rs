@@ -242,10 +242,13 @@ actions!(
         ReloadExtensions,
         OpenClaude,
         OpenCodex,
+        OpenGemini,
         OpenClaudeSidebar,
         OpenCodexSidebar,
+        OpenGeminiSidebar,
         ShowClaudeSessions,
         ShowCodexSessions,
+        ShowGeminiSessions,
         FocusClaude,
         InsertAtMention,
         SendTerminalOutput,
@@ -581,10 +584,12 @@ pub struct Workspace {
     /// Codex in the right side bar (`codex.preferredLocation: "sidebar"`); it shares its place with
     /// `claude_dock`, the one shown is chosen by `dock_agent`.
     codex_dock: Option<Entity<AgentView>>,
+    gemini_dock: Option<Entity<AgentView>>,
     dock_agent: Agent,
-    /// The "Claude Code: Sessions" and "Codex: Sessions" views in the left sidebar.
+    /// The "Sessions" view of each agent in the left sidebar.
     claude_sessions: AgentSessions,
     codex_sessions: AgentSessions,
+    gemini_sessions: AgentSessions,
     dock_visible: bool,
     dock_anim: Tween,
     dock_open: f32,
@@ -809,6 +814,12 @@ impl Workspace {
             v.use_ui_font(platform::default_ui_font().into(), 12.5, cx);
         });
         cx.observe(&codex_search, |_, _, cx| cx.notify()).detach();
+        let gemini_search = input(cx);
+        gemini_search.update(cx, |v, cx| {
+            v.set_placeholder("Search sessions".into(), cx);
+            v.use_ui_font(platform::default_ui_font().into(), 12.5, cx);
+        });
+        cx.observe(&gemini_search, |_, _, cx| cx.notify()).detach();
 
         let media = cx.new(|cx| crate::media::MediaControl::new(&theme, platform::default_ui_font().into(), settings.media_enabled, &settings.media_palette, cx));
         let mut this = Self {
@@ -847,9 +858,11 @@ impl Workspace {
             resizing_sidebar: false,
             claude_dock: None,
             codex_dock: None,
+            gemini_dock: None,
             dock_agent: Agent::Claude,
             claude_sessions: AgentSessions::new(claude_search),
             codex_sessions: AgentSessions::new(codex_search),
+            gemini_sessions: AgentSessions::new(gemini_search),
             dock_visible: false,
             dock_anim: Tween::new(0., DRAWER),
             dock_open: 0.,
@@ -1042,7 +1055,7 @@ impl Workspace {
             Item::Claude(view) => Some(view.clone()),
             _ => None,
         };
-        let docks = self.claude_dock.iter().chain(&self.codex_dock).cloned();
+        let docks = self.claude_dock.iter().chain(&self.codex_dock).chain(&self.gemini_dock).cloned();
         docks.chain(self.panes.iter().flat_map(|p| p.items.iter().filter_map(claude))).collect()
     }
 
@@ -1051,6 +1064,7 @@ impl Workspace {
         match agent {
             Agent::Claude => self.claude_dock.as_ref(),
             Agent::Codex => self.codex_dock.as_ref(),
+            Agent::Gemini => self.gemini_dock.as_ref(),
         }
     }
 
@@ -1059,11 +1073,12 @@ impl Workspace {
         self.dock(self.dock_agent).filter(|_| self.dock_visible)
     }
 
-    /// `claudeCode.preferredLocation` / `codex.preferredLocation`.
+    /// `claudeCode.preferredLocation` / `codex.preferredLocation` / `gemini.preferredLocation`.
     fn agent_location(&self, agent: Agent) -> &str {
         match agent {
             Agent::Claude => &self.settings.claude_location,
             Agent::Codex => &self.settings.codex_location,
+            Agent::Gemini => &self.settings.gemini_location,
         }
     }
 
@@ -1072,7 +1087,7 @@ impl Workspace {
         self.open_agent(Agent::Claude, window, cx)
     }
 
-    /// A new chat tab for `agent` (Claude Code or Codex).
+    /// A new chat tab for `agent` (Claude Code, Codex, or Gemini).
     fn open_agent(&mut self, agent: Agent, window: &mut Window, cx: &mut Context<Self>) -> Entity<AgentView> {
         let view = self.new_agent(agent, window, cx);
         self.add_item(Item::Claude(view.clone()), window, cx);
@@ -1093,6 +1108,7 @@ impl Workspace {
         match agent {
             Agent::Claude => self.claude_dock = Some(view.clone()),
             Agent::Codex => self.codex_dock = Some(view.clone()),
+            Agent::Gemini => self.gemini_dock = Some(view.clone()),
         }
         self.dock_agent = agent;
         self.dock_visible = true;
@@ -1197,7 +1213,7 @@ impl Workspace {
         })
         .detach();
         cx.subscribe_in(&view, window, |this, _, _: &OpenClaudeSettings, window, cx| this.open_settings_search("claudeCode", window, cx)).detach();
-        cx.subscribe_in(&view, window, |this, _, _: &AccountChanged, _, cx| this.account_changed(cx)).detach();
+        cx.subscribe_in(&view, window, |this, view, _: &AccountChanged, _, cx| this.account_changed(view.read(cx).agent(), cx)).detach();
         cx.subscribe_in(&view, window, |this, view, _: &NewSession, window, cx| {
             let agent = view.read(cx).agent();
             this.open_agent(agent, window, cx);
@@ -1476,7 +1492,7 @@ impl Workspace {
             _ => None,
         };
         // A right side bar that is still empty and hidden doesn't need to be reopened.
-        let docks = [Agent::Claude, Agent::Codex]
+        let docks = Agent::ALL
             .into_iter()
             .filter_map(|a| self.dock(a).filter(|v| v.read(cx).session_id().is_some() || (self.dock_visible && self.dock_agent == a)))
             .map(saved)
@@ -2335,6 +2351,7 @@ impl Workspace {
             &self.debug.console_input,
             &self.claude_sessions.search,
             &self.codex_sessions.search,
+            &self.gemini_sessions.search,
         ]
         .into_iter()
         .cloned()
@@ -2996,6 +3013,13 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &OpenCodex, window, cx| {
                 this.open_agent(Agent::Codex, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &OpenGemini, window, cx| {
+                this.open_agent(Agent::Gemini, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenGeminiSidebar, window, cx| {
+                this.open_agent_sidebar(Agent::Gemini, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowGeminiSessions, _, cx| this.show_sessions(Agent::Gemini, cx)))
             .on_action(cx.listener(|this, _: &OpenClaudeSidebar, window, cx| {
                 this.open_claude_sidebar(window, cx);
             }))

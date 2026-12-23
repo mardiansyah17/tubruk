@@ -35,6 +35,7 @@ mod agent;
 mod claude_chat;
 mod claude_manage;
 mod codex_chat;
+mod gemini_chat;
 mod dialog;
 mod edit_diff;
 mod mascot;
@@ -43,6 +44,7 @@ use edit_diff::EditDiff;
 use std::ops::Range;
 use std::rc::Rc;
 pub(crate) use agent::Agent;
+pub(crate) use gemini_chat::{spawn_detached as spawn_detached_gemini, usage as gemini_usage};
 use agent::Session;
 use claude_manage::Page;
 use dialog::{DIALOG_COMMANDS, Dialog};
@@ -110,7 +112,28 @@ pub(crate) struct Palette {
     pub gradient: (u32, u32),
     pub fill: (u32, u32),
     pub on_accent: u32,
+    /// Several signature colors instead of one family: rings, bars, and tiles go through all of them.
+    pub spectrum: Option<Spectrum>,
 }
+
+/// Four colors in order around a ring: bright for lines and glows, darker as a tile behind a white icon.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct Spectrum {
+    pub bright: [u32; 4],
+    pub fill: [u32; 4],
+}
+
+impl Spectrum {
+    /// Color at `t` (0..1 = once around). Each color holds for a while before it blends into the next, so the four stay
+    /// recognizable.
+    fn at(&self, t: f32) -> Rgba {
+        let x = t.rem_euclid(1.) * 4.;
+        let i = x as usize % 4;
+        let k = ((x.fract() - 0.5) * 2.).clamp(0., 1.);
+        anim::mix(rgba(self.bright[i]), rgba(self.bright[(i + 1) % 4]), k * k * (3. - 2. * k))
+    }
+}
+
 impl Palette {
     /// Palette from a single theme accent color (`focusBorder`) for non-agent components: gradient ends
     /// = the accent lightened and darkened.
@@ -118,14 +141,22 @@ impl Palette {
         let pack = |c: Rgba| [c.r, c.g, c.b, c.a].iter().fold(0u32, |n, v| (n << 8) | (v.clamp(0., 1.) * 255.).round() as u32);
         let shade = |c: Rgba, k: f32| pack(Rgba { a: 1., ..anim::mix(c, rgba(0x000000FF), k) });
         let light = anim::mix(accent, rgba(0xFFFFFFFF), 0.35);
-        Palette { accent: pack(Rgba { a: 1., ..accent }), gradient: (pack(Rgba { a: 1., ..light }), shade(accent, 0.3)), fill: (shade(accent, 0.3), shade(accent, 0.44)), on_accent: 0xFFFFFFFF }
+        Palette { accent: pack(Rgba { a: 1., ..accent }), gradient: (pack(Rgba { a: 1., ..light }), shade(accent, 0.3)), fill: (shade(accent, 0.3), shade(accent, 0.44)), on_accent: 0xFFFFFFFF, spectrum: None }
     }
 }
 
 /// Claude: bright coral-orange accent (amber to coral); button fill burnt orange to red-orange.
-pub(crate) const CLAUDE_PALETTE: Palette = Palette { accent: ACCENT, gradient: (0xFFC27AFF, 0xFF6E55FF), fill: (0xCC4A08FF, 0xDC3309FF), on_accent: 0xFFFFFFFF };
+pub(crate) const CLAUDE_PALETTE: Palette = Palette { accent: ACCENT, gradient: (0xFFC27AFF, 0xFF6E55FF), fill: (0xCC4A08FF, 0xDC3309FF), on_accent: 0xFFFFFFFF, spectrum: None };
 /// Codex: bright periwinkle accent (cyan to violet, its mascot's color); button fill blue to violet.
-pub(crate) const CODEX_PALETTE: Palette = Palette { accent: 0x8FA7FFFF, gradient: (0x9BE7FFFF, 0x8C7BFFFF), fill: (0x3B6CF5FF, 0x6A4CF0FF), on_accent: 0xFFFFFFFF };
+pub(crate) const CODEX_PALETTE: Palette = Palette { accent: 0x8FA7FFFF, gradient: (0x9BE7FFFF, 0x8C7BFFFF), fill: (0x3B6CF5FF, 0x6A4CF0FF), on_accent: 0xFFFFFFFF, spectrum: None };
+/// Gemini: Google's blue, red, yellow, and green. Single-color parts are Google blue, two-color ones blue to green.
+pub(crate) const GEMINI_PALETTE: Palette = Palette {
+    accent: 0x62A4FFFF,
+    gradient: (0x4C94FFFF, 0x4CCB74FF),
+    fill: (0x1A66E0FF, 0x1557C0FF),
+    on_accent: 0xFFFFFFFF,
+    spectrum: Some(Spectrum { bright: [0x4C94FFFF, 0xFF5E50FF, 0xFFCB2EFF, 0x4CCB74FF], fill: [0x1A73E8FF, 0xD93025FF, 0xE37400FF, 0x1E8E3EFF] }),
+};
 
 /// WCAG relative luminance.
 fn luminance(c: Rgba) -> f32 {
@@ -198,9 +229,36 @@ pub(crate) fn accent_gradient(p: Palette, angle: f32, a: f32) -> gpui::Backgroun
     gpui::linear_gradient(angle, stop(p.gradient.0, 0.), stop(p.gradient.1, 1.))
 }
 
+/// `d` filled with the accent gradient from left to right, for bars (fully rounded).
+pub(crate) fn accent_bar(d: Div, p: Palette) -> Div {
+    let Some(s) = p.spectrum else { return d.bg(accent_gradient(p, 90., 1.)) };
+    d.flex().children(spectrum_parts(s.bright))
+}
+
+/// Look of a main button for a palette with several colors, under the label of a `relative()` pill: a ring through all of
+/// them around `inside` (text on the bright colors themselves would be hard to read). `None` = use `button_gradient`.
+pub(crate) fn button_ring(p: Palette, inside: Rgba) -> Option<Div> {
+    let layer = || div().absolute().rounded_full();
+    let ring = layer().top_0().bottom_0().left_0().right_0().flex().children(spectrum_parts(p.spectrum?.bright));
+    Some(ring.child(layer().top(px(2.)).bottom(px(2.)).left(px(2.)).right(px(2.)).bg(inside)))
+}
+
+/// Gradients only have two stops: one part between each pair of colors. The ends are rounded here because a rounded
+/// parent does not clip its children.
+fn spectrum_parts(colors: [u32; 4]) -> impl Iterator<Item = Div> {
+    (0..3).map(move |i| {
+        let stop = |c: u32, at| gpui::linear_color_stop(rgba(c), at);
+        let part = div().h_full().flex_1().bg(gpui::linear_gradient(90., stop(colors[i], 0.), stop(colors[i + 1], 1.)));
+        part.when(i == 0, |d| d.rounded_l_full()).when(i == 2, |d| d.rounded_r_full())
+    })
+}
+
 /// A color that drifts slowly along the accent gradient (amber → orange → brick red → back);
 /// `t` 0..1 is one full cycle.
 fn flow_color(p: Palette, t: f32) -> Rgba {
+    if let Some(s) = p.spectrum {
+        return s.at(t);
+    }
     let stops = [rgba(p.gradient.0), rgba(p.accent), rgba(p.gradient.1), rgba(p.accent)];
     let x = t.rem_euclid(1.) * stops.len() as f32;
     let i = x.floor() as usize % stops.len();
@@ -285,97 +343,72 @@ fn rounded_rect_point(w: f32, h: f32, r: f32, s: f32) -> (f32, f32) {
     (r, 0.)
 }
 
-/// Glowing ember border of the parent element (`relative()`, radius `radius`): each perimeter point lights up
-/// according to `ember_heat` (dim brick red → orange → hot yellow) with a soft glow at the
-/// hottest points, flickering slightly. `heat` 0..1 = heat (0 = at rest: an even warm line without
-/// hot spots, used when the composer is not focused).
-/// Ember sizes in `ember_ring`: base line thickness, thickening per heat (fixed + proportional to the
-/// point's brightness), and the glow at the hottest points (opacity, base size + extra).
+/// Sizes of an [`ember_ring`]: line thickness, and the glow at the hottest points (opacity, blur).
 #[derive(Clone, Copy)]
 struct Ember {
     line: f32,
-    swell: (f32, f32),
     glow_alpha: f32,
-    glow_size: (f32, f32),
+    glow_blur: f32,
 }
 
-/// Composer: a thick line that thickens evenly when hot.
-const COMPOSER_EMBER: Ember = Ember { line: 2.2, swell: (0.8, 2.5), glow_alpha: 0.06, glow_size: (10., 8.) };
-/// Popup: a hairline; only the hot spots grow, with a wider glow.
-const POPUP_EMBER: Ember = Ember { line: 1., swell: (0., 4.5), glow_alpha: 0.1, glow_size: (12., 14.) };
+const COMPOSER_EMBER: Ember = Ember { line: 2., glow_alpha: 0.75, glow_blur: 5. };
+/// Popup: a hairline with a wider glow.
+const POPUP_EMBER: Ember = Ember { line: 1., glow_alpha: 0.9, glow_blur: 7. };
 
+/// Glowing ember border of the parent element (`relative()`, radius `radius`): each perimeter point lights up
+/// according to `ember_heat` with a soft glow at the hottest points. `heat` 0..1 = heat (0 = at rest: an even warm
+/// line without hot spots, used when the composer is not focused).
+///
+/// GPUI rounds quads to whole pixels, so a line built from many small quads shows steps and beads. The line is
+/// therefore one rounded border, painted once per slice of [`ring_slices`] in that slice's color and clipped to it:
+/// the shape is always the same smooth ring, only the color changes along it.
 fn ember_ring(p: Palette, radius: f32, time: f32, heat: f32, e: Ember) -> impl IntoElement {
     gpui::canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
-            let (w, h) = (f32::from(bounds.size.width) - 1., f32::from(bounds.size.height) - 1.);
-            let r = (radius - 0.5).min(w / 2.).min(h / 2.);
+            let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+            let r = radius.min(w / 2.).min(h / 2.);
             let perimeter = 2. * (w + h - 4. * r) + std::f32::consts::TAU * r;
             let hot = anim::mix(rgba(p.gradient.0), rgba(0xFFFFFFFF), 0.55);
             // How alive the ember is: 0 = at rest (even, still), 1 = fully glowing when focused.
             let k = (heat / EMBER_IDLE).min(1.);
             // Overall breathing, slow; only while alive.
             let level = 1. - 0.15 * k * (0.5 + 0.5 * (time * 1.3).sin());
-            // Perimeter point `s`: color, brightness `n`, and line thickness.
+            // Perimeter point `s`: color and brightness `n`.
             let sample = |s: f32| {
-                // Small flicker per point so it looks alive, not a smooth gradient.
-                let raw = (ember_heat(s, time) + 0.06 * (time * 9. + s * 0.37).sin()).clamp(0., 1.);
-                let n = 0.4 + (raw - 0.4) * k;
-                let color = if n < 0.6 { anim::mix(rgba(p.gradient.1), rgba(p.accent), n / 0.6) } else { anim::mix(rgba(p.accent), hot, (n - 0.6) / 0.4) };
-                (color, n, e.line + (e.swell.0 + e.swell.1 * n) * heat)
+                let n = 0.4 + (ember_heat(s, time) - 0.4) * k;
+                let color = if let Some(spectrum) = p.spectrum {
+                    // The colors travel slowly around the border; hot spots only get lighter.
+                    anim::mix(spectrum.at(s / perimeter - time * 0.04), rgba(0xFFFFFFFF), 0.45 * ((n - 0.6) / 0.4).max(0.))
+                } else if n < 0.6 { anim::mix(rgba(p.gradient.1), rgba(p.accent), n / 0.6) } else { anim::mix(rgba(p.accent), hot, (n - 0.6) / 0.4) };
+                (color, n)
             };
-            let at = |s: f32| {
-                let (x, y) = rounded_rect_point(w, h, r, s);
-                gpui::point(bounds.origin.x + px(x + 0.5), bounds.origin.y + px(y + 0.5))
-            };
-            let dot = |window: &mut Window, center: gpui::Point<gpui::Pixels>, size: f32, color: Rgba| {
-                let half = px(size / 2.);
-                window.paint_quad(gpui::fill(gpui::Bounds::new(center - gpui::point(half, half), gpui::size(px(size), px(size))), color).corner_radii(half));
-            };
-            // The original shape is a chain of round dots every `step` px overlapping each other; here the straight
-            // sides are drawn as gradient segments and the glow is sampled more sparsely, with
-            // opacity compensated for the number of stacked dots it replaces (far fewer
-            // quads per frame, same look).
-            let step = (e.line * 0.7).min(1.5);
-            let core_alpha = |n: f32, size: f32| ember_stack((0.3 + 0.7 * n * n) * level, size / step);
-            let (sw, sh, arc) = ((w - 2. * r).max(0.), (h - 2. * r).max(0.), std::f32::consts::FRAC_PI_2 * r);
-            // Straight sides in clockwise order (start on the perimeter, length, gradient direction), each
-            // side followed by its corner.
-            let edges = [(0., sw, 90.), (sw + arc, sh, 180.), (sw + sh + 2. * arc, sw, 270.), (2. * sw + sh + 3. * arc, sh, 0.)];
-            for (start, len, angle) in edges {
-                let mut a = 0.;
-                while a < len {
-                    let b = (a + EMBER_SEGMENT).min(len);
-                    let ((c0, n0, z0), (c1, n1, z1)) = (sample(start + a), sample(start + b));
-                    let thick = (z0 + z1) / 2.;
-                    let (p0, p1) = (at(start + a), at(start + b));
-                    // Rectangle along the segment, as thick as the line, centered on the perimeter line.
-                    let half = px(thick / 2.);
-                    let (lo, hi) = (gpui::point(p0.x.min(p1.x), p0.y.min(p1.y)), gpui::point(p0.x.max(p1.x), p0.y.max(p1.y)));
-                    let quad = gpui::Bounds::from_corners(lo - gpui::point(half, half), hi + gpui::point(half, half));
-                    let stop = |c: Rgba, n: f32, z: f32, at: f32| gpui::linear_color_stop(Rgba { a: core_alpha(n, z), ..c }, at);
-                    window.paint_quad(gpui::fill(quad, gpui::linear_gradient(angle, stop(c0, n0, z0, 0.), stop(c1, n1, z1, 1.))).corner_radii(half));
-                    a = b;
-                }
-                // Rounded corner: dense dots like the original (short, so cheap).
-                let corner = start + len;
-                let mut s = 0.;
-                while s < arc {
-                    let (c, n, z) = sample(corner + s);
-                    dot(window, at(corner + s), z, Rgba { a: (0.3 + 0.7 * n * n) * level, ..c });
-                    s += step;
-                }
-            }
-            // Glow at the hottest points: a large soft circle, sampled more sparsely.
-            let glow_step = step * EMBER_GLOW_STRIDE;
+            // Glow: blurred spots closer together than their blur, so they melt into one band.
             let mut s = 0.;
             while s < perimeter {
-                let (c, n, _) = sample(s);
-                if n > 0.55 {
-                    let glow = (n - 0.55) / 0.45;
-                    dot(window, at(s), e.glow_size.0 + e.glow_size.1 * glow * heat, Rgba { a: ember_stack(e.glow_alpha * glow * level, EMBER_GLOW_STRIDE), ..c });
+                let (c, n) = sample(s);
+                let glow = ((n - 0.5) / 0.5).max(0.) * k;
+                if glow > 0.02 {
+                    let (x, y) = rounded_rect_point(w, h, r, s);
+                    let (center, half) = (bounds.origin + gpui::point(px(x), px(y)), px(EMBER_GLOW_STEP / 2.));
+                    let spot = gpui::Bounds::from_corners(center - gpui::point(half, half), center + gpui::point(half, half));
+                    let color = Rgba { a: e.glow_alpha * glow * level, ..c };
+                    window.paint_drop_shadows(spot, gpui::Corners::default(), &[gpui::BoxShadow { color: color.into(), offset: gpui::point(px(0.), px(0.)), blur_radius: px(e.glow_blur), spread_radius: px(0.), inset: false }]);
                 }
-                s += glow_step;
+                s += EMBER_GLOW_STEP;
+            }
+            // GPUI rounds clip rectangles outward, which would paint a pixel at every seam twice (visible as dots):
+            // round the edges here, then stay a quarter pixel inside so that they round back to the same pixel.
+            let scale = window.scale_factor();
+            let edge = |v: gpui::Pixels, inward: f32| px(((f32::from(v) * scale).round() + inward) / scale);
+            for (x, y, sw, sh, s) in ring_slices(w, h, r, e.line) {
+                let (c, n) = sample(s);
+                let (from, to) = (bounds.origin + gpui::point(px(x), px(y)), bounds.origin + gpui::point(px(x + sw), px(y + sh)));
+                let slice = gpui::Bounds::from_corners(gpui::point(edge(from.x, 0.25), edge(from.y, 0.25)), gpui::point(edge(to.x, -0.25), edge(to.y, -0.25)));
+                let color = Rgba { a: (0.3 + 0.7 * n) * level, ..c };
+                window.with_content_mask(Some(gpui::ContentMask { bounds: slice }), |window| {
+                    window.paint_quad(gpui::quad(bounds, px(r), gpui::transparent_black(), px(e.line), color, gpui::BorderStyle::Solid));
+                });
             }
         },
     )
@@ -386,14 +419,46 @@ fn ember_ring(p: Palette, radius: f32, time: f32, heat: f32, e: Ember) -> impl I
     .bottom(px(-1.))
 }
 
-/// Length of the gradient segments on the straight sides of the ember border (px).
-const EMBER_SEGMENT: f32 = 8.;
-/// The ember glow is sampled every this many times the line's dot spacing.
-const EMBER_GLOW_STRIDE: f32 = 2.;
+/// Length of one color along the straight sides of the ember border, and the cell size in its corners (px).
+const EMBER_SLICE: f32 = 4.;
+const EMBER_CORNER_SLICE: f32 = 2.;
+/// Size of a glow spot of the ember border and the distance to the next one (px).
+const EMBER_GLOW_STEP: f32 = 6.;
 
-/// Opacity of a single layer equivalent to `count` stacked layers of opacity `alpha`.
-fn ember_stack(alpha: f32, count: f32) -> f32 {
-    1. - (1. - alpha.clamp(0., 1.)).powf(count.max(1.))
+/// Rectangles `(x, y, width, height, s)` that together cover the border (thickness `line`) of a rounded rectangle
+/// `w`×`h` without overlapping; `s` = the perimeter position (as in [`rounded_rect_point`]) at the middle of each.
+fn ring_slices(w: f32, h: f32, r: f32, line: f32) -> Vec<(f32, f32, f32, f32, f32)> {
+    use std::f32::consts::{FRAC_PI_2, PI, TAU};
+    let (sw, sh, arc) = ((w - 2. * r).max(0.), (h - 2. * r).max(0.), FRAC_PI_2 * r);
+    // One extra pixel for the antialiased inner edge.
+    let deep = line + 1.;
+    let mut out = Vec::new();
+    let steps = |len: f32, step: f32| (0..(len / step).ceil() as usize).map(move |i| (i as f32 * step, step.min(len - i as f32 * step)));
+    for (a, len) in steps(sw, EMBER_SLICE) {
+        let mid = a + len / 2.;
+        out.push((r + a, 0., len, deep, mid));
+        out.push((r + a, h - deep, len, deep, 2. * sw + sh + 2. * arc - mid));
+    }
+    for (a, len) in steps(sh, EMBER_SLICE) {
+        let mid = a + len / 2.;
+        out.push((w - deep, r + a, deep, len, sw + arc + mid));
+        out.push((0., r + a, deep, len, 2. * (sw + sh) + 3. * arc - mid));
+    }
+    // Corners: the cells of each `r`×`r` square that the arc passes through. (center, square, perimeter start, start angle)
+    let corners = [((w - r, r), (w - r, 0.), sw, -FRAC_PI_2), ((w - r, h - r), (w - r, h - r), sw + sh + arc, 0.), ((r, h - r), (0., h - r), 2. * sw + sh + 2. * arc, FRAC_PI_2), ((r, r), (0., 0.), 2. * (sw + sh) + 3. * arc, PI)];
+    for ((cx, cy), (x0, y0), start, from) in corners {
+        for (dx, cw) in steps(r, EMBER_CORNER_SLICE) {
+            for (dy, ch) in steps(r, EMBER_CORNER_SLICE) {
+                let (x, y) = (x0 + dx + cw / 2. - cx, y0 + dy + ch / 2. - cy);
+                let distance = x.hypot(y);
+                if distance > r - deep - EMBER_CORNER_SLICE && distance < r + EMBER_CORNER_SLICE {
+                    let angle = (y.atan2(x) - from).rem_euclid(TAU);
+                    out.push((x0 + dx, y0 + dy, cw, ch, start + angle * r));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Y point (0..1 of the height) of the model-switch divider wave at `x` px at time `time` seconds;
@@ -973,7 +1038,7 @@ pub(crate) struct AgentView {
     border_speed: f32,
     border_tick: Option<Instant>,
     typed: (String, Option<Instant>),
-    /// Mascot on the top edge of the composer (`tubruk.claudeCode.mascot` / `tubruk.codex.mascot`).
+    /// Mascot on the top edge of the composer (`tubruk.claudeCode.mascot` / `tubruk.codex.mascot` / `tubruk.gemini.mascot`).
     mascot: std::rc::Rc<RefCell<mascot::Mascot>>,
     /// The last turn has finished: the next text becomes a new entry.
     sealed: bool,
@@ -1320,6 +1385,7 @@ impl AgentView {
         let spawned = match self.agent {
             Agent::Claude => self.spawn_claude(mode, model, send),
             Agent::Codex => self.spawn_codex(mode, model, send),
+            Agent::Gemini => self.spawn_gemini(mode, model, send),
         };
         let name = self.agent.name();
         let (session, init) = match spawned {
@@ -1339,6 +1405,7 @@ impl AgentView {
                         this.models = ModelInfo::list(&init);
                         this.commands = SlashCommand::list(&init);
                         this.refresh_effort(cx);
+                        this.refresh_gemini_usage(cx);
                         if !this.thinking {
                             this.apply_thinking(cx);
                         }
@@ -1366,10 +1433,15 @@ impl AgentView {
                             // Answered by the workspace, the owner of the editor data (see `answer`).
                             Event::ToolCall(call) => cx.emit(call),
                             e => {
-                                if matches!(&e, Event::Other(v) if v["type"] == "account") {
+                                let account = matches!(&e, Event::Other(v) if v["type"] == "account");
+                                if account {
                                     cx.emit(AccountChanged);
                                 }
-                                this.on_event(e)
+                                let spent = account || matches!(e, Event::TurnEnd { .. });
+                                this.on_event(e);
+                                if spent {
+                                    this.refresh_gemini_usage(cx);
+                                }
                             }
                         });
                         cx.notify();
@@ -1496,6 +1568,11 @@ impl AgentView {
                     self.models = ModelInfo::list(&v);
                 }
             }
+            Event::Other(v) if v["type"] == "agent_options" => {
+                self.models = ModelInfo::list(&v);
+                self.commands = SlashCommand::list(&v);
+                self.effort = v["effort"].as_str().map(str::to_string);
+            }
             Event::PermissionCancelled { request_id } => self.clear_permissions(Some(&request_id)),
             Event::RateLimit(usage) => {
                 self.usage.five_hour = usage.five_hour.or(self.usage.five_hour);
@@ -1561,7 +1638,8 @@ impl AgentView {
         self.loading = true;
         match self.agent {
             Agent::Claude => self.resume_claude(info, cx),
-            Agent::Codex => self.resume_codex(info, cx),
+            // Both get the old conversation from the process that resumes it.
+            Agent::Codex | Agent::Gemini => self.resume_in_process(info, cx),
         }
     }
 
@@ -1598,6 +1676,8 @@ impl AgentView {
         match self.agent {
             Agent::Claude => self.rewind_claude(index, uuid, text, code, conversation, cx),
             Agent::Codex => self.rewind_codex(index, uuid, text, cx),
+            // The rewind buttons are hidden ([`Agent::supports`]).
+            Agent::Gemini => {}
         }
     }
 
@@ -1810,6 +1890,7 @@ impl AgentView {
             Action::Logout => match self.agent {
                 Agent::Claude => self.sign_out(cx),
                 Agent::Codex => self.codex_sign_out(cx),
+                Agent::Gemini => self.gemini_sign_out(cx),
             },
         }
         cx.notify();
@@ -1820,6 +1901,7 @@ impl AgentView {
         match self.agent {
             Agent::Claude => self.open_account(),
             Agent::Codex => self.codex_sign_in(cx),
+            Agent::Gemini => self.gemini_sign_in(cx),
         }
     }
 
@@ -1829,6 +1911,7 @@ impl AgentView {
         let file = match self.agent {
             Agent::Claude => "claude-session.md",
             Agent::Codex => "codex-session.md",
+            Agent::Gemini => "gemini-session.md",
         };
         let rx = cx.prompt_for_new_path(&self.cwd, Some(file));
         cx.spawn(async move |this, cx| {
@@ -1934,6 +2017,10 @@ impl AgentView {
                 Some(s) => s.list_sessions(MAX_HISTORY),
                 None => return,
             },
+            Agent::Gemini => match self.gemini() {
+                Some(s) => s.list_sessions(MAX_HISTORY),
+                None => return,
+            },
         };
         cx.spawn(async move |this, cx| {
             let Ok(history) = history.await else { return };
@@ -1955,13 +2042,17 @@ impl AgentView {
         self.reload_history(cx);
     }
 
-    /// Start a new conversation (or continue `resume`). Codex uses the already running process
-    /// (a new thread on the same connection); Claude Code, and Codex whose process has stopped,
+    /// Start a new conversation (or continue `resume`). Codex and Gemini use the already running process
+    /// (a new thread on the same connection); Claude Code, and the others when their process has stopped,
     /// are restarted (`resume` = `session_id`).
     fn switch_thread(&mut self, resume: Option<String>, cx: &mut Context<Self>) {
-        let Some(request) = self.codex().map(|s| s.open_thread(resume)) else {
-            self.session = None;
-            return self.start(cx);
+        let request = match &self.session {
+            Some(agent::Session::Codex(s)) => s.open_thread(resume),
+            Some(agent::Session::Gemini(s)) => s.open_session(resume),
+            _ => {
+                self.session = None;
+                return self.start(cx);
+            }
         };
         let name = self.agent.name();
         cx.spawn(async move |this, cx| {
@@ -2067,6 +2158,7 @@ impl AgentView {
                     (true, _) => "Proposed changes",
                     (false, Agent::Claude) => "Claude's changes",
                     (false, Agent::Codex) => "Codex's changes",
+                    (false, Agent::Gemini) => "Gemini's changes",
                 };
                 cx.emit(OpenDiff { key: tool_id.to_string(), path, before, after, label, pending });
             }
@@ -2977,7 +3069,8 @@ impl AgentView {
                         .when(!p.suggestions.is_empty(), |d| {
                             d.child(self.button(
                                 SharedString::from(format!("always-{}", tool.id)),
-                                "Allow for this session",
+                                // ACP agents may keep it in their settings.
+                                if self.agent == Agent::Gemini { "Always allow" } else { "Allow for this session" },
                                 false,
                                 cx,
                                 move |this, cx| this.decide(&always, true, true, cx),
@@ -3510,6 +3603,7 @@ impl AgentView {
         let (auto, manual) = match self.agent {
             Agent::Claude => ("acceptEdits", "default"),
             Agent::Codex => (codex::MODE_AUTO, codex::MODE_READ_ONLY),
+            Agent::Gemini => (gemini_chat::MODE_ACCEPT_EDITS, gemini_chat::MODE_DEFAULT),
         };
         let choices: [(&str, &'static str, Option<&'static str>); 3] = [
             ("auto", "Yes, and auto-accept edits", Some(auto)),
@@ -3923,7 +4017,7 @@ impl AgentView {
         let p = self.palette();
         match entry {
             Entry::User { text, files, context, images, uuid } => {
-                let rewind = index.filter(|_| uuid.is_some() && !self.busy).map(|i| self.render_rewind(i, cx));
+                let rewind = index.filter(|_| uuid.is_some() && !self.busy && self.agent.supports(Action::Rewind)).map(|i| self.render_rewind(i, cx));
                 let (button, options) = rewind.map_or((None, None), |(b, o)| (Some(b), o));
                 // A box as wide as the chat column with an accent tint, text on the left (like the VS Code extension).
                 let bubble = div()
@@ -4135,7 +4229,10 @@ impl AgentView {
                 .cursor_pointer()
                 .hover(move |s| s.border_color(hover_border).bg(hover_bg))
                 .active(|s| s.opacity(0.85))
-                .child(div().flex().flex_none().items_center().justify_center().size(px(28.)).rounded(px(8.)).bg(button_gradient(p)).child(icon(*glyph, 14., rgba(p.on_accent))))
+                .child(div().flex().flex_none().items_center().justify_center().size(px(28.)).rounded(px(8.)).map(|d| match p.spectrum {
+                    Some(s) => d.bg(rgba(s.fill[i % 4])),
+                    None => d.bg(button_gradient(p)),
+                }).child(icon(*glyph, 14., rgba(p.on_accent))))
                 .child(div().min_w_0().text_color(fg).text_size(self.fs(13.)).child(*title))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.input.update(cx, |v, cx| v.set_text(prompt, cx));
@@ -4148,10 +4245,10 @@ impl AgentView {
                 // A reset time that has already passed shows 0% right away.
                 let percent = w.percent_at(now);
                 let part = (percent as f32 / 100.).clamp(0., 1.);
-                let fill: gpui::Background = match percent {
-                    p if p >= 90. => self.color("errorForeground").into(),
-                    p if p >= 75. => self.color("editorWarning.foreground").into(),
-                    _ => accent_gradient(p, 90., 1.),
+                let bar = match percent {
+                    p if p >= 90. => div().bg(self.color("errorForeground")),
+                    p if p >= 75. => div().bg(self.color("editorWarning.foreground")),
+                    _ => accent_bar(div(), p),
                 };
                 div()
                     .flex()
@@ -4166,7 +4263,7 @@ impl AgentView {
                             .child(div().text_size(self.fs(12.)).text_color(muted).child(format!("resets {}", reset_time(w.resets_at, now))))
                             .child(div().w(px(38.)).flex().justify_end().font_weight(FontWeight::SEMIBOLD).text_color(fg).child(format!("{percent:.0}%"))),
                     )
-                    .child(div().h(px(6.)).rounded_full().bg(self.color("toolbar.activeBackground")).child(div().h_full().rounded_full().bg(fill).with_animation(
+                    .child(div().h(px(6.)).rounded_full().bg(self.color("toolbar.activeBackground")).child(bar.h_full().rounded_full().with_animation(
                         id,
                         Animation::new(Duration::from_millis(900)).with_easing(anim::ease_out_cubic),
                         move |d, t| d.w(relative(part * if reduce { 1. } else { t })),
@@ -5178,11 +5275,11 @@ impl AgentView {
                     let focused = attended(focused, window.is_window_active());
                     d.child(mascot::element(self.agent, self.mascot.clone(), mascot::Mood { focused, busy: self.busy, typing }, reduce)).child(hit)
                 })
-                // The glowing border follows its heat (focus, typing, working); without focus it becomes
-                // a still warm line.
-                .when(!reduce, |d| d.child(ember_ring(p, 14., self.border_phase, self.border_speed, COMPOSER_EMBER)))
                 .children(self.render_attachments(cx))
                 .child(div().h(px(self.line_height * lines as f32)).overflow_hidden().child(self.input.clone()))
+                // The glowing border follows its heat (focus, typing, working); without focus it becomes
+                // a still warm line. After the input, whose background would cut the glow off.
+                .when(!reduce, |d| d.child(ember_ring(p, 14., self.border_phase, self.border_speed, COMPOSER_EMBER)))
                 .child(
                     div()
                         .flex()
@@ -5267,6 +5364,7 @@ impl AgentView {
         match self.agent {
             Agent::Claude => self.settings.claude_mascot,
             Agent::Codex => self.settings.codex_mascot,
+            Agent::Gemini => self.settings.gemini_mascot,
         }
     }
 
@@ -5413,7 +5511,7 @@ impl AgentView {
             let accent = rgba(p.accent);
             // Three dots hopping in turn, with a slowly spinning sparkle in front.
             let dots = div().flex().items_center().gap(px(3.)).h(px(14.)).children((0..3usize).map(move |i| {
-                div().size(px(5.)).rounded_full().bg(accent).with_animation(
+                div().size(px(5.)).rounded_full().bg(p.spectrum.map_or(accent, |s| rgba(s.bright[i + 1]))).with_animation(
                     ("working-dot", i),
                     anim::looped(Duration::from_millis(1100)),
                     move |d, t| {
@@ -6748,7 +6846,7 @@ mod tests {
     #[test]
     fn text_on_accent_buttons_meets_aa_contrast() {
         // Agent palettes only: the theme palette (`from_accent`) is not used for buttons.
-        for p in [CLAUDE_PALETTE, CODEX_PALETTE] {
+        for p in [CLAUDE_PALETTE, CODEX_PALETTE, GEMINI_PALETTE] {
             assert_eq!(p.on_accent, 0xFFFFFFFF, "white button text");
             for bg in [strong_accent(p), deep_accent(p)] {
                 let ratio = contrast(rgba(p.on_accent), bg);
@@ -6757,6 +6855,10 @@ mod tests {
                 assert!(hsla.s >= 0.75, "button fill is saturated, not accent mixed with black (dull): {bg:?} s={:.2}", hsla.s);
             }
             assert!(luminance(rgba(p.accent)) > 0.35, "decoration accent stays bright");
+            for fill in p.spectrum.iter().flat_map(|s| s.fill) {
+                let ratio = contrast(rgba(p.on_accent), rgba(fill));
+                assert!(ratio >= 3., "icon on tile {fill:x}: {ratio:.2}:1");
+            }
         }
     }
 
@@ -6824,6 +6926,20 @@ mod tests {
         assert_eq!(tail_lines("a\nb\n", 5), "a\nb");
         let many: String = (1..=20).map(|i| format!("{i}\n")).collect();
         assert_eq!(tail_lines(&many, 3), "… 17 earlier lines\n18\n19\n20");
+    }
+
+    #[test]
+    fn gemini_menu_offers_only_what_acp_can_do() {
+        let gemini = Agent::Gemini;
+        let usage = SlashCommand { name: "usage".into(), description: String::new(), argument_hint: String::new() };
+        let all = slash_matches(gemini, std::slice::from_ref(&usage), "");
+        for action in [Action::Rewind, Action::Review, Action::Compact, Action::Fast, Action::Thinking, Action::Hooks] {
+            assert!(!all.contains(&Pick::Action(action)), "{action:?}");
+        }
+        assert!(all.contains(&Pick::Action(Action::Login)) && all.contains(&Pick::Command(usage)));
+        assert_eq!(dialog::command_request("/usage").filter(|s| gemini.supports_dialog(s)), None, "answered by the CLI in the chat");
+        assert_eq!(gemini.modes()[gemini.default_mode()].0, gemini_chat::MODE_DEFAULT);
+        assert_eq!(Agent::from_key("gemini"), Some(gemini));
     }
 
     #[test]
@@ -7140,13 +7256,21 @@ mod tests {
     }
 
     #[test]
-    fn ember_stack_matches_overlapping_layers() {
-        // Two 50% layers = 75%; one layer unchanged; never exceeds 1.
-        assert!((ember_stack(0.5, 2.) - 0.75).abs() < 1e-6);
-        assert!((ember_stack(0.3, 1.) - 0.3).abs() < 1e-6);
-        assert!(ember_stack(0.9, 20.) <= 1.);
-        // More stacking, brighter (a thick line = more stacked dots).
-        assert!(ember_stack(0.2, 3.) > ember_stack(0.2, 2.));
+    fn ring_slices_cover_the_border_once() {
+        let (w, h, r) = (101., 53., 14.);
+        let slices = ring_slices(w, h, r, 2.);
+        let perimeter = 2. * (w + h - 4. * r) + std::f32::consts::TAU * r;
+        for i in 0..2000 {
+            // A point in the middle of the line (1 px inside the edge).
+            let (x, y) = rounded_rect_point(w - 2., h - 2., r - 1., i as f32 * 0.137);
+            let (x, y) = (x + 1., y + 1.);
+            let hits: Vec<_> = slices.iter().filter(|(sx, sy, sw, sh, _)| x >= *sx && x < sx + sw && y >= *sy && y < sy + sh).collect();
+            assert_eq!(hits.len(), 1, "exactly one slice at {x},{y}");
+            // Its color comes from the nearby part of the perimeter.
+            let near = rounded_rect_point(w, h, r, hits[0].4);
+            assert!((near.0 - x).hypot(near.1 - y) < 4., "slice {:?} is far from {x},{y}", hits[0]);
+            assert!((0. ..=perimeter).contains(&hits[0].4));
+        }
     }
 
     #[test]
@@ -7187,6 +7311,11 @@ mod tests {
             assert_eq!(flow_color(p, 0.5), rgba(p.gradient.1));
             assert_eq!(flow_color(p, 1.), flow_color(p, 0.), "one cycle returns to the start");
         }
+        let google = GEMINI_PALETTE.spectrum.unwrap();
+        for (i, c) in google.bright.into_iter().enumerate() {
+            assert_eq!(flow_color(GEMINI_PALETTE, i as f32 / 4.), rgba(c), "Gemini goes through all four colors");
+        }
+        assert_eq!(flow_color(GEMINI_PALETTE, 1.), flow_color(GEMINI_PALETTE, 0.));
         assert_eq!(Agent::Codex.palette(), CODEX_PALETTE, "Codex uses its own colors");
     }
 
