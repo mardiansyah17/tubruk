@@ -969,7 +969,7 @@ impl Workspace {
                                     .text_color(self.color("activityBarBadge.foreground"))
                                     .text_size(px(9.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(badge_label(count)),
+                                    .child(self.rolling("scm-badge", count, 15., badge_label, window, cx)),
                             )
                         }),
                     )
@@ -1379,8 +1379,6 @@ impl Workspace {
             }),
         };
         let reduce = cx.reduce_motion();
-        // ponytail: exiting toasts only fade and shift; their height doesn't shrink, so
-        // other toasts in the stack jump when it is removed. Measure the height (canvas) if it's annoying.
         div().absolute().right(px(GAP * 2.)).bottom(px(status_bar + GAP * 2.)).w(px(440.)).flex().flex_col().gap_2().children(
             self.toasts.iter().filter_map(|toast| {
                 let exit = match &toast.closing {
@@ -1396,6 +1394,10 @@ impl Workspace {
                     .occlude()
                     .relative()
                     .child(crate::pets::solid("toast"))
+                    .child({
+                        let heights = self.toast_heights.clone();
+                        gpui::canvas(move |b, _, _| _ = heights.borrow_mut().insert(id, b.size.height.into()), |_, _, _, _| {}).absolute().top_0().left_0().size_full()
+                    })
                     .flex()
                     .items_start()
                     .gap_2()
@@ -1458,13 +1460,44 @@ impl Workspace {
                             |d, t| d.opacity(t).mt(px(10. * (1. - t))),
                         )
                         .into_any_element(),
-                    // Exit: fades while shifting to the right.
-                    Some(t) => toast.relative().opacity(t).left(px(24. * (1. - t))).into_any_element(),
+                    // Exit: fades while shifting to the right, its room (and the gap) closing with it.
+                    Some(t) => {
+                        let toast = toast.flex_none().opacity(t).left(px(24. * (1. - t)));
+                        match self.toast_heights.borrow().get(&id) {
+                            Some(h) => div().flex_none().h(px(h * t)).mb(px(-8. * (1. - t))).child(toast).into_any_element(),
+                            None => toast.into_any_element(),
+                        }
+                    }
                 })
             }),
         )
         // Progress closest to the status bar, below ordinary messages.
         .children(progress)
+    }
+
+    /// Counter `key` rolling to `value` when it changes: up when it grows, down when it shrinks.
+    /// `line` = how far the numbers travel (about a line height).
+    fn rolling(&self, key: &'static str, value: usize, line: f32, label: fn(usize) -> String, window: &Window, cx: &Context<Self>) -> Div {
+        const ROLL: Duration = Duration::from_millis(260);
+        let now = std::time::Instant::now();
+        let (old, t) = {
+            let mut rolls = self.rolls.borrow_mut();
+            // Seen for the first time: already at rest.
+            let roll = rolls.entry(key).or_insert((value, value, now));
+            if roll.0 != value {
+                *roll = (value, roll.0, now);
+            }
+            (roll.1, now.duration_since(roll.2).as_secs_f32() / ROLL.as_secs_f32())
+        };
+        let number = div().relative().overflow_hidden();
+        if t >= 1. || old == value || cx.reduce_motion() {
+            return number.child(label(value));
+        }
+        window.request_animation_frame();
+        let (t, from) = (anim::ease_out_cubic(t), if value > old { line } else { -line });
+        number
+            .child(div().relative().top(px(from * (1. - t))).child(label(value)))
+            .child(div().absolute().left_0().top(px(-from * t)).opacity(1. - t).child(label(old)))
     }
 
     /// Progress bar `height` tall: width follows the percentage (sliding to the new value), or
@@ -1541,7 +1574,7 @@ impl Workspace {
             .child(self.progress_bar("progress-toast", p, 4., cx).mr_2())
     }
 
-    pub(super) fn render_status_bar(&self, view: Option<&EditorView>, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn render_status_bar(&self, view: Option<&EditorView>, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         // Plain item; clickable ones add their own cursor and hover highlight.
         let item = |id: &'static str| div().id(id).flex().flex_none().items_center().gap_1().h_full().px_2();
         // During a debug session the status bar changes color, like VS Code.
@@ -1637,10 +1670,10 @@ impl Workspace {
                     .tooltip(self.tooltip("Problems".into()))
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_problems(window, cx)))
                     .child(icon(Icon::CircleX, 13., fg))
-                    .child(errors.to_string())
+                    .child(self.rolling("errors", errors, 20., |n| n.to_string(), window, cx))
                     .child(div().w(px(4.)))
                     .child(icon(Icon::Warning, 13., fg))
-                    .child(warnings.to_string()),
+                    .child(self.rolling("warnings", warnings, 20., |n| n.to_string(), window, cx)),
             );
         }
         // A downloaded update stays visible here until it is installed (the toast disappears by itself).

@@ -7,7 +7,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{
     Anchor, Animation, AnimationExt, BoxShadow, Bounds, Hsla, Context, Div, ElementId, FontWeight, Stateful, Transformation, Image, ImageFormat, IntoElement, MouseButton, MouseDownEvent, ObjectFit, Pixels, Render, Rgba, SharedString,
@@ -20,6 +20,8 @@ use theme::Theme;
 use crate::anim;
 use crate::icons::{Icon, icon};
 use crate::workspace::tooltip;
+
+mod genie;
 
 /// Media session polling interval; the position between two polls is computed by `NowPlaying::position_at`.
 // ponytail: 1-second polling (one local WinRT call), not SMTC events. Song changes/pauses from another app
@@ -36,6 +38,45 @@ pub(crate) struct Palette {
     accent: &'static str,
     second: &'static str,
 }
+
+/// Palette colors as shown: a table entry, or a mix of two while the palette changes.
+#[derive(Clone, Copy, PartialEq)]
+struct Colors {
+    background: Rgba,
+    accent: Rgba,
+    second: Rgba,
+}
+
+impl Colors {
+    fn of(p: &Palette) -> Self {
+        let [background, accent, second] = [p.background, p.accent, p.second].map(|hex| rgba(parse(hex)));
+        Self { background, accent, second }
+    }
+
+    fn mix(self, to: Self, t: f32) -> Self {
+        Self { background: anim::mix(self.background, to.background, t), accent: anim::mix(self.accent, to.accent, t), second: anim::mix(self.second, to.second, t) }
+    }
+
+    /// Override the `tubruk.media.*` keys of `theme`.
+    fn apply(self, theme: &mut Theme) {
+        let hex = |c: Rgba| format!("#{:02x}{:02x}{:02x}", (c.r * 255.).round() as u8, (c.g * 255.).round() as u8, (c.b * 255.).round() as u8);
+        for (key, value) in [
+            ("tubruk.media.accent", self.accent),
+            ("tubruk.media.ember", self.second),
+            ("tubruk.media.glow", anim::mix(self.accent, rgba(0xffffffff), 0.45)),
+            ("tubruk.media.accentForeground", self.background),
+        ] {
+            theme.set_color(key, hex(value));
+        }
+    }
+}
+
+/// How long the card takes to melt from one palette into the next.
+const PALETTE_BLEND: Duration = Duration::from_millis(900);
+/// Album art turning over to the next song's.
+const FLIP: Duration = Duration::from_millis(560);
+/// The old cover is turned over after this even if the new one never arrives.
+const FLIP_WAIT: Duration = Duration::from_secs(4);
 
 const PALETTES: &[Palette] = &[
     Palette { name: "cyberLime", background: "#0c0f06", accent: "#c6ff1a", second: "#00e1ff" },
@@ -76,7 +117,9 @@ pub(crate) struct MediaControl {
     base_theme: Theme,
     theme: Theme,
     palette_setting: String,
-    palette: Option<&'static Palette>,
+    palette: Option<Colors>,
+    /// Palette change in progress: the colors it started from, the target, and when.
+    blend: Option<(Colors, Colors, Instant)>,
     /// `palette_slot()` when the palette was last chosen; for `random`, a different interval = change palette.
     slot: u64,
     font: SharedString,
@@ -88,9 +131,26 @@ pub(crate) struct MediaControl {
     /// Album art of previous songs not yet dropped from the cache (needs `Window`, so done in `render`).
     /// Without this every song leaves a decoded image in memory until the editor is closed.
     stale_art: Vec<Arc<Image>>,
+    /// Cover of the previous song, shown until the new one is decoded (at most [`FLIP_WAIT`] after `changed`),
+    /// then turned over from `flip` on.
+    old_art: Option<Arc<Image>>,
+    changed: Instant,
+    flip: Option<Instant>,
+    /// The current cover came in by turning: it must not fade in again afterwards.
+    flipped: bool,
+    /// Previous was pressed last (`going_back`), so this cover turns the other way (`flip_back`).
+    going_back: bool,
+    flip_back: bool,
     art_key: String,
     art_tries: u8,
     open: bool,
+    /// Genie animation: 0 = inside the status bar item, 1 = card fully open; `stepped` = when it last advanced.
+    progress: f32,
+    stepped: Instant,
+    /// Times the card was sucked back into the item; each one makes the icon bounce.
+    landings: usize,
+    /// Icon bounds in the status bar item, where the card comes from and goes back to.
+    origin: Rc<Cell<Bounds<Pixels>>>,
     /// Timeline bar bounds from the last frame, to turn a click into a seek position.
     bar: Rc<Cell<Bounds<Pixels>>>,
     /// System audio tap for the spectrum; only alive while the card is open and a song is playing.
@@ -114,7 +174,7 @@ impl MediaControl {
         .detach();
         let slot = palette_slot();
         let (palette_setting, (media_theme, palette)) = (palette.to_string(), themed(theme, palette, slot));
-        Self { base_theme: theme.clone(), theme: media_theme, palette_setting, palette, slot, font, enabled, now: None, art: None, art_shown: false, stale_art: Vec::new(), art_key: String::new(), art_tries: 0, open: false, bar: Default::default(), tap: None }
+        Self { base_theme: theme.clone(), theme: media_theme, palette_setting, palette: palette.map(Colors::of), blend: None, slot, font, enabled, now: None, art: None, art_shown: false, stale_art: Vec::new(), old_art: None, changed: Instant::now(), flip: None, flipped: false, going_back: false, flip_back: false, art_key: String::new(), art_tries: 0, open: false, progress: 0., stepped: Instant::now(), landings: 0, origin: Default::default(), bar: Default::default(), tap: None }
     }
 
     pub(crate) fn set_theme(&mut self, theme: &Theme, cx: &mut Context<Self>) {
@@ -132,7 +192,16 @@ impl MediaControl {
     /// Rebuild `theme` from the user theme + the palette for the setting and the current time interval.
     fn apply_palette(&mut self, cx: &mut Context<Self>) {
         self.slot = palette_slot();
-        (self.theme, self.palette) = themed(&self.base_theme, &self.palette_setting, self.slot);
+        let (theme, palette) = themed(&self.base_theme, &self.palette_setting, self.slot);
+        let (old, new) = (self.palette, palette.map(Colors::of));
+        (self.theme, self.palette, self.blend) = (theme, new, None);
+        // Palette to palette melts; to or from the theme's own colors (a settings change) is immediate.
+        if let (Some(old), Some(new)) = (old, new)
+            && old != new
+            && !cx.reduce_motion()
+        {
+            self.blend = Some((old, new, Instant::now()));
+        }
         cx.notify();
     }
 
@@ -148,7 +217,14 @@ impl MediaControl {
         if key != self.art_key {
             self.art_key = key;
             if let Some(old) = self.art.take().filter(|_| self.art_shown) {
-                self.stale_art.push(old);
+                // Skipping again mid-turn: the older cover makes way.
+                self.stale_art.extend(self.old_art.replace(old));
+                self.flip = None;
+            }
+            self.flip_back = std::mem::take(&mut self.going_back);
+            (self.changed, self.flipped) = (Instant::now(), false);
+            if !self.open || cx.reduce_motion() {
+                self.drop_old_art();
             }
             self.art_shown = false;
             self.art_tries = 0;
@@ -174,7 +250,13 @@ impl MediaControl {
             .detach();
         }
         if now.is_none() {
-            self.open = false;
+            // Nothing left to go back into: the item disappears too.
+            (self.open, self.progress) = (false, 0.);
+            self.drop_old_art();
+        }
+        if self.old_art.is_some() {
+            // Keeps `FLIP_WAIT` running while the song is paused.
+            cx.notify();
         }
         if self.now != now {
             self.now = now;
@@ -182,8 +264,48 @@ impl MediaControl {
         }
     }
 
+    fn drop_old_art(&mut self) {
+        self.stale_art.extend(self.old_art.take());
+        self.flip = None;
+    }
+
+    /// Advance the palette change and the cover turning over; returns the cover to paint while it turns.
+    fn step_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<genie::Flip> {
+        if let Some((from, to, start)) = self.blend {
+            let t = start.elapsed().as_secs_f32() / PALETTE_BLEND.as_secs_f32();
+            let colors = from.mix(to, genie::smooth(t));
+            colors.apply(&mut self.theme);
+            self.palette = Some(colors);
+            match t < 1. {
+                true => window.request_animation_frame(),
+                false => self.blend = None,
+            }
+        }
+        let old = self.old_art.clone()?.get_render_image(window, cx);
+        let new = self.art.clone().and_then(|art| art.get_render_image(window, cx));
+        if self.flip.is_none() && (new.is_some() || self.changed.elapsed() > FLIP_WAIT) {
+            self.flip = Some(Instant::now());
+        }
+        let turned = self.flip.map_or(0., |start| start.elapsed().as_secs_f32() / FLIP.as_secs_f32());
+        if turned >= 1. {
+            self.flipped = self.art.is_some();
+            self.drop_old_art();
+            return None;
+        }
+        if self.flip.is_some() {
+            window.request_animation_frame();
+        }
+        let turned = genie::smooth(turned);
+        Some(genie::Flip { art: if turned < 0.5 { old } else { new }, turned, back: self.flip_back, placeholder: self.look().hover })
+    }
+
     /// Send a command to the player app, then reread its session so the display follows immediately.
     pub(crate) fn send(&mut self, command: Command, cx: &mut Context<Self>) {
+        match command {
+            Command::Previous => self.going_back = true,
+            Command::Next => self.going_back = false,
+            _ => {}
+        }
         // Optimistic: the play/pause button and seek show immediately, corrected by the next poll.
         if let Some(now) = &mut self.now {
             let t = SystemTime::now();
@@ -231,17 +353,62 @@ impl MediaControl {
             .on_click(cx.listener(move |this, _, _, cx| this.send(command, cx)))
     }
 
-    /// Card above the status bar item: album art, title, timeline, and controls.
-    fn card(&self, now: &NowPlaying, window: &mut Window, cx: &Context<Self>) -> Stateful<Div> {
-        let (fg, muted) = (self.color("foreground"), self.color("descriptionForeground"));
-        let hover = self.color("toolbar.hoverBackground");
+    fn look(&self) -> Look {
         let accent = self.color("tubruk.media.accent");
         // Palette: tinted dark background, border and outer glow from the accent, light text on a dark background.
-        let (fg, muted, hover, card_bg, border) = match self.palette {
-            Some(p) => (rgba(0xffffffff), rgba(0xffffffa6), rgba(0xffffff1a), rgba(parse(p.background)), Rgba { a: 0.45, ..accent }),
-            None => (fg, muted, hover, self.color("editorWidget.background"), self.color("widget.border")),
-        };
-        let artist = if self.palette.is_some() { accent } else { fg };
+        match self.palette {
+            Some(p) => Look { fg: rgba(0xffffffff), muted: rgba(0xffffffa6), hover: rgba(0xffffff1a), background: p.background, border: Rgba { a: 0.45, ..accent }, artist: accent, accent },
+            None => {
+                let fg = self.color("foreground");
+                Look { fg, muted: self.color("descriptionForeground"), hover: self.color("toolbar.hoverBackground"), background: self.color("editorWidget.background"), border: self.color("widget.border"), artist: fg, accent }
+            }
+        }
+    }
+
+    fn card_shadow(&self) -> Vec<BoxShadow> {
+        match self.palette {
+            Some(_) => vec![glow_shadow(self.color("tubruk.media.accent"), 28., 0.35)],
+            // Same as `shadow_2xl`.
+            None => vec![BoxShadow { color: gpui::hsla(0., 0., 0., 0.25), offset: point(px(0.), px(25.)), blur_radius: px(50.), spread_radius: px(-12.), inset: false }],
+        }
+    }
+
+    /// Stand-in for the card while it moves (see [`genie`]).
+    fn ghost(&self, now: &NowPlaying, window: &mut Window, cx: &mut Context<Self>) -> genie::Ghost {
+        let Look { fg, muted, hover, background, border, artist, accent } = self.look();
+        let position = now.position_at(SystemTime::now());
+        let title = if now.title.is_empty() { "Unknown title".into() } else { now.title.clone().into() };
+        genie::Ghost {
+            font: self.font.clone(),
+            fg,
+            muted,
+            placeholder: hover,
+            background,
+            border,
+            artist_color: artist,
+            accent,
+            accent_fg: self.color("tubruk.media.accentForeground"),
+            ember: self.color("tubruk.media.ember"),
+            glow: self.color("tubruk.media.glow"),
+            track: self.color("scrollbarSlider.background"),
+            shadow: self.card_shadow(),
+            art: self.art.clone().or_else(|| self.old_art.clone()).and_then(|art| art.get_render_image(window, cx)),
+            title,
+            artist: now.artist.clone().into(),
+            album: now.album.clone().into(),
+            levels: spectrum_levels(self.tap.as_ref(), seconds(), now.playing),
+            timeline: (now.duration > Duration::ZERO).then(|| {
+                let fraction = (position.as_secs_f32() / now.duration.as_secs_f32()).clamp(0., 1.);
+                (fraction, clock(position), format!("-{}", clock(now.duration.saturating_sub(position))))
+            }),
+            playing: now.playing,
+            enabled: [now.can_previous, now.can_play_pause, now.can_next],
+        }
+    }
+
+    /// Card above the status bar item: album art, title, timeline, and controls.
+    fn card(&self, now: &NowPlaying, flip: Option<genie::Flip>, window: &mut Window, cx: &Context<Self>) -> Stateful<Div> {
+        let Look { fg, muted, hover, background: card_bg, border, artist, accent } = self.look();
         let (btn_bg, btn_fg, btn_hover) = (accent, self.color("tubruk.media.accentForeground"), self.color("tubruk.media.glow"));
         let reduce = cx.reduce_motion();
         let position = now.position_at(SystemTime::now());
@@ -253,10 +420,13 @@ impl MediaControl {
             // The timeline moves smoothly only while the card is open and a song is playing.
             window.request_animation_frame();
         }
+        let turning = flip.is_some();
         let art = match &self.art {
+            _ if turning => canvas(|_, _, _| {}, move |bounds, _, window, _| flip.iter().for_each(|f| f.paint(bounds, window))).size_full().into_any_element(),
+            // GPUI's content mask is rectangular: the frame corners (10 px) are rounded in the image itself.
+            Some(image) if self.flipped => img(image.clone()).size_full().object_fit(ObjectFit::Cover).rounded(px(10.)).into_any_element(),
             Some(image) => div()
                 .size_full()
-                // GPUI's content mask is rectangular: the frame corners (10 px) are rounded in the image itself.
                 .child(img(image.clone()).size_full().object_fit(ObjectFit::Cover).rounded(px(10.)))
                 .with_animation(
                     ElementId::Name(format!("media-art-{}", self.art_key).into()),
@@ -268,8 +438,7 @@ impl MediaControl {
         };
         // Running seconds for time-based animations (play button pulse, timeline embers).
         let live = now.playing && !reduce;
-        // Truncated per 1000 seconds: whole Unix seconds in f32 are too coarse for animation.
-        let t = (SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis() % 1_000_000) as f32 / 1000.;
+        let t = seconds();
         let control = |id: &'static str, glyph: Icon, size: f32, enabled: bool, command: Command| {
             div()
                 .id(id)
@@ -344,8 +513,7 @@ impl MediaControl {
             .border_1()
             .border_color(border)
             .bg(card_bg)
-            .when(self.palette.is_none(), |d| d.shadow_2xl())
-            .when(self.palette.is_some(), |d| d.shadow(vec![glow_shadow(accent, 28., 0.35)]))
+            .shadow(self.card_shadow())
             .text_color(fg)
             .text_size(px(12.))
             .font_family(self.font.clone())
@@ -376,9 +544,8 @@ impl MediaControl {
                             .justify_center()
                             .size(px(76.))
                             .rounded(px(10.))
-                            .overflow_hidden()
-                            .shadow_lg()
-                            .bg(hover)
+                            // A turning cover sticks out of its frame and shows what's behind it.
+                            .when(!turning, |d| d.overflow_hidden().shadow_lg().bg(hover))
                             .child(art),
                     )
                     .child(
@@ -389,12 +556,13 @@ impl MediaControl {
                             .gap(px(3.))
                             .child(div().truncate().text_size(px(14.)).font_weight(FontWeight::BOLD).child(text(&now.title, "Unknown title")))
                             .when(!now.artist.is_empty(), |d| d.child(div().truncate().text_color(artist).font_weight(FontWeight::SEMIBOLD).child(now.artist.clone())))
-                            .when(!now.album.is_empty(), |d| d.child(div().truncate().text_size(px(11.)).text_color(muted).child(now.album.clone()))),
-                    )
-                    .with_animation(
-                        ElementId::Name(format!("media-track-in-{}", self.art_key).into()),
-                        Animation::new(Duration::from_millis(380)).with_easing(anim::ease_out_cubic),
-                        |d, t| d.opacity(t).ml(px(14. * (1. - t))),
+                            .when(!now.album.is_empty(), |d| d.child(div().truncate().text_size(px(11.)).text_color(muted).child(now.album.clone())))
+                            // Only the text: the cover has its own entrance (fade or turn).
+                            .with_animation(
+                                ElementId::Name(format!("media-track-in-{}", self.art_key).into()),
+                                Animation::new(Duration::from_millis(380)).with_easing(anim::ease_out_cubic),
+                                |d, t| d.opacity(t).ml(px(14. * (1. - t))),
+                            ),
                     ),
             )
             .child(spectrum(&self.theme, &spectrum_levels(self.tap.as_ref(), t, live), 34.))
@@ -471,6 +639,23 @@ impl MediaControl {
     }
 }
 
+/// Card colors for the current palette or theme.
+struct Look {
+    fg: Rgba,
+    muted: Rgba,
+    hover: Rgba,
+    background: Rgba,
+    border: Rgba,
+    artist: Rgba,
+    accent: Rgba,
+}
+
+/// Running seconds for time-based animations, truncated per 1000 seconds: whole Unix seconds in f32 are
+/// too coarse for animation.
+fn seconds() -> f32 {
+    (SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis() % 1_000_000) as f32 / 1000.
+}
+
 impl Render for MediaControl {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = self.now.clone().filter(|_| self.enabled);
@@ -480,13 +665,32 @@ impl Render for MediaControl {
             }
             old.remove_asset(cx);
         }
-        self.art_shown |= self.open && self.art.is_some();
-        let listen = self.open && now.as_ref().is_some_and(|n| n.playing) && !cx.reduce_motion();
+        let (at, target) = (Instant::now(), if self.open { 1. } else { 0. });
+        if cx.reduce_motion() || now.is_none() {
+            self.progress = target;
+        } else if self.progress != target {
+            self.progress = genie::step(self.progress, self.open, at.duration_since(self.stepped));
+            self.landings += usize::from(self.progress == 0.);
+            window.request_animation_frame();
+        }
+        self.stepped = at;
+        let (progress, visible) = (self.progress, self.open || self.progress > 0.);
+        self.art_shown |= visible && self.art.is_some();
+        let listen = visible && now.as_ref().is_some_and(|n| n.playing) && !cx.reduce_motion();
         if listen != self.tap.is_some() {
             self.tap = listen.then(|| Tap::new(Source::System, BANDS));
         }
         let Some(now) = now else { return div().into_any_element() };
         let (fg, hover) = (self.color("statusBar.foreground"), self.color("statusBarItem.hoverBackground"));
+        let flip = self.step_changes(window, cx).filter(|_| visible);
+        let ghost = (visible && progress < 1.).then(|| self.ghost(&now, window, cx));
+        let glyph = icon(Icon::Music, 13., fg);
+        let glyph = match self.landings {
+            0 => glyph.into_any_element(),
+            // The card just landed in it: a small Dock-like bounce.
+            n => div().relative().child(glyph).with_animation(("media-landing", n), Animation::new(Duration::from_millis(560)), |d, t| d.top(px(-genie::bounce(t)))).into_any_element(),
+        };
+        let (origin, from) = (self.origin.clone(), self.origin.clone());
         let label = match now.artist.is_empty() {
             true => now.title.clone(),
             false => format!("{} — {}", now.title, now.artist),
@@ -511,7 +715,7 @@ impl Render for MediaControl {
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover))
                     .active(|s| s.opacity(0.7))
-                    .child(icon(Icon::Music, 13., fg))
+                    .child(div().relative().flex_none().child(glyph).child(canvas(move |bounds, _, _| origin.set(bounds), |_, _, _, _| {}).absolute().top_0().left_0().size_full()))
                     .child(div().max_w(px(220.)).truncate().child(label))
                     .tooltip(tooltip("Show Media Controls".into(), self.font.clone(), &self.theme))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -525,7 +729,14 @@ impl Render for MediaControl {
                 d.child(self.button("sb-media-play", glyph, 12., tip, Command::PlayPause, cx))
             })
             .when(now.can_next, |d| d.child(self.button("sb-media-next", Icon::SkipForward, 12., "Next Track", Command::Next, cx)))
-            .when(self.open, |d| {
+            .when(visible, |d| {
+                // While moving, the real card only provides the layout (its entrance animations also run out
+                // unseen); the stand-in is painted at its place.
+                let moving = ghost.is_some();
+                let card = div().relative().child(self.card(&now, flip, window, cx).when(moving, |d| d.invisible())).children(ghost.map(|ghost| {
+                    let paint = canvas(|_, _, _| {}, move |bounds, _, window, cx| ghost.paint(bounds, from.get(), progress, window, cx)).size_full();
+                    div().absolute().top_0().left_0().size_full().opacity(genie::opacity(progress)).child(paint)
+                }));
                 // Anchor point at the item's top right corner; the card grows up-left from there. The spacing uses
                 // padding, not margin: `anchored` positions the child's bounds, margin outside the bounds is ignored.
                 d.child(
@@ -533,7 +744,7 @@ impl Render for MediaControl {
                         .absolute()
                         .top_0()
                         .right_0()
-                        .child(deferred(anchored().anchor(Anchor::BottomRight).snap_to_window().child(div().pb_1().pr(px(40.)).child(anim::popup(self.card(&now, window, cx), "media-card-in", 10., None)))).with_priority(2)),
+                        .child(deferred(anchored().anchor(Anchor::BottomRight).snap_to_window().child(div().pb_1().pr(px(40.)).child(card))).with_priority(2)),
                 )
             })
             .into_any_element()
@@ -669,16 +880,7 @@ fn themed(base: &Theme, setting: &str, slot: u64) -> (Theme, Option<&'static Pal
     let mut theme = base.clone();
     let palette = palette(setting, slot);
     if let Some(p) = palette {
-        let glow = anim::mix(rgba(parse(p.accent)), rgba(0xffffffff), 0.45);
-        let hex = |c: Rgba| format!("#{:02x}{:02x}{:02x}", (c.r * 255.).round() as u8, (c.g * 255.).round() as u8, (c.b * 255.).round() as u8);
-        for (key, value) in [
-            ("tubruk.media.accent", p.accent.to_string()),
-            ("tubruk.media.ember", p.second.to_string()),
-            ("tubruk.media.glow", hex(glow)),
-            ("tubruk.media.accentForeground", p.background.to_string()),
-        ] {
-            theme.set_color(key, value);
-        }
+        Colors::of(p).apply(&mut theme);
     }
     (theme, palette)
 }
@@ -767,6 +969,17 @@ mod tests {
         let (theme, palette) = themed(&base, "theme", 0);
         assert!(palette.is_none());
         assert_eq!(theme.color("tubruk.media.accent"), base.color("tubruk.media.accent"));
+    }
+
+    #[test]
+    fn palette_mix_starts_and_ends_on_the_real_colors() {
+        let (a, b) = (Colors::of(&PALETTES[0]), Colors::of(&PALETTES[1]));
+        for (t, end) in [(0., &PALETTES[0]), (1., &PALETTES[1])] {
+            let mut theme = Theme::default_dark();
+            a.mix(b, t).apply(&mut theme);
+            assert_eq!(theme.color("tubruk.media.accent"), parse(end.accent));
+            assert_eq!(theme.color("tubruk.media.accentForeground"), parse(end.background));
+        }
     }
 
     #[test]

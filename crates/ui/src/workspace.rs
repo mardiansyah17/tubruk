@@ -637,6 +637,13 @@ pub struct Workspace {
     /// Animated offset of each tab (px), toward 0 or the gap for the dragged tab.
     tab_offsets: std::collections::HashMap<gpui::EntityId, f32>,
     tab_anim_at: Option<std::time::Instant>,
+    closed_tabs: Vec<tabs::ClosedTab>,
+    /// Editor just saved by the user: its tab icon pulses.
+    saved_tab: Option<(gpui::EntityId, std::time::Instant)>,
+    /// Counters that roll to their new value (badge, problems): (value, previous value, since).
+    rolls: std::cell::RefCell<std::collections::HashMap<&'static str, (usize, usize, std::time::Instant)>>,
+    /// Height of each toast from the last frame, so the stack can close the gap of a leaving one.
+    toast_heights: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<u64, f32>>>,
     /// Left (without offset) and width of each tab, plus the strip bounds of each pane, from the last frame.
     tab_bounds: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<gpui::EntityId, (f32, f32)>>>,
     strip_bounds: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<usize, gpui::Bounds<gpui::Pixels>>>>,
@@ -896,6 +903,10 @@ impl Workspace {
             tab_anim_at: None,
             tab_bounds: Default::default(),
             strip_bounds: Default::default(),
+            closed_tabs: Vec::new(),
+            saved_tab: None,
+            rolls: Default::default(),
+            toast_heights: Default::default(),
             tab_glide: Default::default(),
             picker_tick: Default::default(),
             shine_tick: Default::default(),
@@ -2132,6 +2143,9 @@ impl Workspace {
             Ok(()) => {
                 self.history_after_save(&path, &text, auto);
                 self.templates_saved(&path);
+                if !auto {
+                    self.saved_tab = Some((view.entity_id(), std::time::Instant::now()));
+                }
                 if !auto && let Some(pets) = &mut self.pets {
                     pets.saved = true;
                 }
@@ -2206,7 +2220,12 @@ impl Workspace {
         let confirm = self.confirm_save(ask, window, cx);
         cx.spawn_in(window, async move |this, cx| {
             if confirm.await {
-                this.update_in(cx, |this, window, cx| items.iter().for_each(|item| this.remove_item(pane, item, window, cx))).ok();
+                this.update_in(cx, |this, window, cx| {
+                    items.iter().for_each(|item| this.remove_item(pane, item, window, cx));
+                    // Several gaps closing at once would overlap: only the remaining tabs slide.
+                    this.closed_tabs.clear();
+                })
+                .ok();
             }
         })
         .detach();
@@ -2234,6 +2253,10 @@ impl Workspace {
         if self.tab_drag.as_ref().is_some_and(|d| d.pane == pane) {
             self.tab_drag = None;
         }
+        if !cx.reduce_motion() {
+            self.keep_closed_tab(pane, item);
+        }
+        let Some(p) = self.panes.iter().find(|p| p.id == pane) else { return };
         // Tabs to its right start from their old positions then slide to close the gap.
         let width = self.slots(pane).get(i).map_or(0., |s| s.1);
         let right: Vec<_> = p.items[i + 1..].iter().map(|v| v.entity_id()).collect();
@@ -2713,6 +2736,7 @@ impl Render for Workspace {
         self.sync_blame(cx);
         self.sync_timeline(cx);
         self.sync_explorer_reveal(cx);
+        self.step_explorer(window, cx);
         self.sync_diffs(cx);
         self.unload_hidden_images(cx);
         self.sync_debug_views(cx);
@@ -2746,6 +2770,7 @@ impl Render for Workspace {
         self.panel_menu_fade.observe(self.panel.menu.as_ref());
         self.lsp.progress_fade.observe(self.lsp.progress.as_ref().filter(|_| !self.lsp.progress_minimized));
         // Copies of overlays that finished fading out are dropped.
+        self.toast_heights.borrow_mut().retain(|id, _| self.toasts.iter().any(|t| t.id == *id));
         self.toasts.retain(|t| t.closing.as_ref().is_none_or(|c| c.progress(reduce, window).is_some()));
         if self.closing_picker.as_ref().is_some_and(|c| c.progress(reduce, window).is_none()) {
             self.closing_picker = None;
@@ -2769,7 +2794,7 @@ impl Render for Workspace {
                 self.os_document = document;
             }
         }
-        let status_bar = self.render_status_bar(view, cx);
+        let status_bar = self.render_status_bar(view, window, cx);
         // Open overlays (`None`), or just-closed ones with their exit progress.
         let picker = match (&self.picker, &self.closing_picker) {
             (Some(p), _) => Some((p, None)),

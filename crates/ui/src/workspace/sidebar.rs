@@ -80,13 +80,17 @@ struct ExplorerDrag(Vec<PathBuf>);
 /// Image that follows the mouse while dragging explorer rows.
 struct ExplorerDragPreview {
     name: String,
+    /// Where the row was grabbed; the preview's origin is the row's corner.
+    grab: gpui::Point<gpui::Pixels>,
     bg: gpui::Rgba,
     fg: gpui::Rgba,
 }
 
 impl Render for ExplorerDragPreview {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().px_2().py_0p5().rounded_sm().bg(self.bg).text_color(self.fg).text_size(px(12.)).child(self.name.clone())
+        let label = div().px_2().py_0p5().rounded_sm().bg(self.bg).text_color(self.fg).text_size(px(12.)).child(self.name.clone());
+        // Below right of the cursor, so the folder it points at stays visible.
+        div().pl(self.grab.x + px(14.)).pt(self.grab.y + px(12.)).child(label)
     }
 }
 
@@ -160,12 +164,46 @@ pub(super) fn copy_all(src: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Contents of a folder unrolling below it, or rolling up again.
+const FOLDER_SLIDE: Duration = Duration::from_millis(180);
+
+/// A folder being opened or closed: its content rows, which stay in `Explorer::rows` until a closing
+/// folder has finished.
+struct FolderSlide {
+    first: usize,
+    count: usize,
+    opening: bool,
+    start: std::time::Instant,
+}
+
+impl FolderSlide {
+    /// Shown part of the contents, 0..1.
+    fn open(&self) -> f32 {
+        let t = anim::ease_out_cubic(self.start.elapsed().as_secs_f32() / FOLDER_SLIDE.as_secs_f32());
+        if self.opening { t } else { 1. - t }
+    }
+
+    /// Offset (px) and opacity of row `i`: contents appear one after another, rows below move with them.
+    fn row(&self, i: usize, open: f32, row_h: f32) -> (f32, f32) {
+        match i.checked_sub(self.first) {
+            None => (0., 1.),
+            Some(j) if j < self.count => (0., (self.count as f32 * open - j as f32).clamp(0., 1.)),
+            Some(_) => (-(self.count as f32) * row_h * (1. - open), 1.),
+        }
+    }
+}
+
 /// File tree: only opened folders have their contents read.
 #[derive(Default)]
 pub(super) struct Explorer {
     expanded: HashSet<PathBuf>,
     listings: HashMap<PathBuf, Vec<DirEntry>>,
     rows: Vec<ExplorerRow>,
+    slide: Option<FolderSlide>,
+    /// Folders opened/closed by the user slide (off with reduce motion).
+    animate: bool,
+    /// Folder a dragged file would land in (relative to the root), since when.
+    drop_target: Option<(PathBuf, std::time::Instant)>,
     scroll: UniformListScrollHandle,
     /// Active file highlight that slides when switching files.
     glide: anim::ListGlide,
@@ -187,8 +225,17 @@ pub(super) struct Explorer {
 impl Explorer {
     /// Rebuild the visible rows; folders never read before are read now.
     pub(super) fn rebuild(&mut self, project: &Project) {
+        self.slide = None;
         self.rows.clear();
         self.push_dir(project, PathBuf::new(), 0, false);
+    }
+
+    /// Finish a closing folder now: its contents are gone for whoever reads `rows` next.
+    fn settle(&mut self, project: &Project) {
+        if self.slide.as_ref().is_some_and(|s| !s.opening) {
+            self.glide.reset();
+            self.rebuild(project);
+        }
     }
 
     /// `ignored`: its parent folder is gitignored, so all its contents are dimmed too.
@@ -380,10 +427,24 @@ impl Explorer {
     }
 
     fn toggle(&mut self, project: &Project, dir: PathBuf) {
-        if !self.expanded.remove(&dir) {
-            self.expanded.insert(dir);
+        self.settle(project);
+        let start = std::time::Instant::now();
+        let first = self.index(&dir).map(|i| i + 1).filter(|_| self.animate);
+        // The active file's highlight moves with its row instead of gliding on its own.
+        self.glide.reset();
+        if self.expanded.remove(&dir) {
+            let count = first.map_or(0, |i| self.rows[i..].iter().take_while(|r| r.depth > self.rows[i - 1].depth).count());
+            if let Some(first) = first.filter(|_| count > 0) {
+                self.slide = Some(FolderSlide { first, count, opening: false, start });
+                return;
+            }
+            return self.rebuild(project);
         }
+        self.expanded.insert(dir);
+        let before = self.rows.len();
         self.rebuild(project);
+        let count = self.rows.len().saturating_sub(before);
+        self.slide = first.filter(|_| count > 0).map(|first| FolderSlide { first, count, opening: true, start });
     }
 }
 
@@ -756,9 +817,19 @@ impl Workspace {
                     Some((paths, true)) => paths,
                     _ => &[],
                 };
+                let open = this.explorer.slide.as_ref().map_or(1., FolderSlide::open);
+                // The target folder's icon swells (and opens) while a file is dragged over it.
+                let swell = this.explorer.drop_target.as_ref().map_or(0., |(_, since)| {
+                    let t = since.elapsed().as_secs_f32() / 0.2;
+                    if t < 1. && !cx.reduce_motion() {
+                        window.request_animation_frame();
+                    }
+                    if cx.reduce_motion() { 1. } else { anim::ease_out_back(t) }
+                });
                 range
                     .map(|i| {
                         let row = &this.explorer.rows[i];
+                        let (offset, alpha) = this.explorer.slide.as_ref().map_or((0., 1.), |s| s.row(i, open, row_h));
                         let entry = &row.entry;
                         let change = this.git.decoration(&root.join(&entry.path));
                         let selected = current == Some(i);
@@ -767,13 +838,17 @@ impl Workspace {
                         // What gets dragged: all selected rows if this row is one of them.
                         let dragged = if picked && targets.contains(&abs) { targets.clone() } else { vec![abs.clone()] };
                         let expanded = entry.is_dir && this.explorer.expanded.contains(&entry.path);
+                        let drop = this.explorer.drop_target.as_ref().map(|(dir, _)| dir);
+                        let target = entry.is_dir && drop == Some(&entry.path);
+                        let inside = drop.is_some_and(|dir| entry.path.starts_with(dir));
+                        let icon_size = if target { icon_size + 4. * swell } else { icon_size };
                         let glyph = match entry.is_dir {
                             // The icon theme provides an image and color per folder name (`src`, `app`, ...).
                             true => {
                                 let name = entry.path.file_name().map_or_else(Default::default, |n| n.to_string_lossy());
-                                match icons::folder_icon(&name, expanded) {
+                                match icons::folder_icon(&name, expanded || target) {
                                     Some(themed) => themed.element(icon_size),
-                                    None => icon(if expanded { Icon::FolderOpen } else { Icon::Folder }, 15., folder).into_any_element(),
+                                    None => icon(if expanded || target { Icon::FolderOpen } else { Icon::Folder }, icon_size.min(15. + 4. * swell), folder).into_any_element(),
                                 }
                             }
                             false => file_icon(&entry.path).element(icon_size),
@@ -795,7 +870,10 @@ impl Workspace {
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .when(picked && !selected, |d| d.bg(selection_bg))
-                            .when(cut.contains(&abs), |d| d.opacity(0.5))
+                            .top(px(offset))
+                            .opacity(if cut.contains(&abs) { 0.5 * alpha } else { alpha })
+                            // Everything in the folder a dragged file would land in, like VS Code.
+                            .when(inside, |d| d.bg(drop_bg))
                             .children(
                                 anim::glide_highlight(glide, i, row_h, 0., 0., selection, this.color("focusBorder")),
                             )
@@ -826,7 +904,15 @@ impl Workspace {
                                 )),
                                 false => d.child(div().w(px(14.)).flex_none()),
                             })
-                            .child(glyph)
+                            // A fixed slot: the name stays put while the icon swells.
+                            .child(match target {
+                                true => {
+                                    let (_, slot, _) = this.settings.sidebar_metrics();
+                                    let out = px((slot - icon_size) / 2.);
+                                    div().relative().flex_none().size(px(slot)).child(div().absolute().top(out).left(out).child(glyph)).into_any_element()
+                                }
+                                false => glyph,
+                            })
                             .child(match this.explorer.renaming.as_ref().filter(|r| r.path == entry.path) {
                                 Some(r) => div()
                                     .flex_1()
@@ -868,12 +954,12 @@ impl Workspace {
                             })
                             .on_drag(ExplorerDrag(dragged), {
                                 let (bg, fg) = (this.color("list.activeSelectionBackground"), this.color("list.activeSelectionForeground"));
-                                move |drag: &ExplorerDrag, _, _, cx| {
+                                move |drag: &ExplorerDrag, grab, _, cx| {
                                     let name = match drag.0.as_slice() {
                                         [one] => one.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
                                         many => plural(many.len(), "item"),
                                     };
-                                    cx.new(|_| ExplorerDragPreview { name, bg, fg })
+                                    cx.new(|_| ExplorerDragPreview { name, grab, bg, fg })
                                 }
                             })
                             .drag_over::<ExplorerDrag>(move |s, _, _, _| s.bg(drop_bg))
@@ -910,6 +996,8 @@ impl Workspace {
             }),
         )
         .track_scroll(&self.explorer.scroll)
+        .on_drag_move(cx.listener(|this, e: &gpui::DragMoveEvent<ExplorerDrag>, _, cx| this.explorer_drag_over(e.event.position, e.bounds, cx)))
+        .on_drag_move(cx.listener(|this, e: &gpui::DragMoveEvent<ExternalPaths>, _, cx| this.explorer_drag_over(e.event.position, e.bounds, cx)))
         .flex_1();
         // Explorer keys: the same editor actions (the `Explorer` context in `CONTEXT_KEYS`).
         fn nav<A: gpui::Action>(cx: &Context<Workspace>, f: fn(&mut Explorer, &Project) -> Option<usize>) -> impl Fn(&A, &mut Window, &mut App) + 'static {
@@ -1300,11 +1388,44 @@ impl Workspace {
     /// Row click: Ctrl = add/remove from selection, Shift = range, otherwise select and
     /// open/close the folder or open the file. A single click leaves focus in the explorer (so
     /// ↑/↓/Delete/Ctrl+C still go to the explorer), a double click moves focus to the editor.
+    /// Every render: advance the folder being opened/closed, and forget the drop target once nothing is dragged.
+    pub(super) fn step_explorer(&mut self, window: &Window, cx: &App) {
+        self.explorer.animate = !cx.reduce_motion();
+        if !cx.has_active_drag() {
+            self.explorer.drop_target = None;
+        }
+        let Some(slide) = &self.explorer.slide else { return };
+        if slide.start.elapsed() < FOLDER_SLIDE {
+            return window.request_animation_frame();
+        }
+        if let Some(project) = &self.project {
+            self.explorer.settle(project);
+        }
+        self.explorer.slide = None;
+    }
+
+    /// A file is dragged over the list at `position`: find the folder it would land in.
+    fn explorer_drag_over(&mut self, position: gpui::Point<gpui::Pixels>, list: gpui::Bounds<gpui::Pixels>, cx: &mut Context<Self>) {
+        let target = list.contains(&position).then(|| {
+            let y = f32::from(position.y - list.top() - self.explorer.scroll.0.borrow().base_handle.offset().y);
+            match self.explorer.rows.get((y / self.sidebar_row()).max(0.) as usize) {
+                Some(row) if row.entry.is_dir => row.entry.path.clone(),
+                Some(row) => row.entry.path.parent().map(Path::to_path_buf).unwrap_or_default(),
+                None => PathBuf::new(),
+            }
+        });
+        if target.as_ref() != self.explorer.drop_target.as_ref().map(|(p, _)| p) {
+            self.explorer.drop_target = target.map(|p| (p, std::time::Instant::now()));
+            cx.notify();
+        }
+    }
+
     fn explorer_click(&mut self, path: PathBuf, is_dir: bool, e: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(project) = self.project.clone() else { return };
         if path.ends_with(PENDING) {
             return;
         }
+        self.explorer.settle(&project);
         window.focus(&self.explorer_focus, cx);
         let modifiers = e.modifiers();
         cx.notify();
@@ -1328,6 +1449,7 @@ impl Workspace {
     fn explorer_nav(&mut self, f: fn(&mut Explorer, &Project) -> Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         self.explorer_key(window, cx, |this, _, cx| {
             let Some(project) = this.project.clone() else { return };
+            this.explorer.settle(&project);
             if let Some(i) = f(&mut this.explorer, &project) {
                 this.explorer.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
             }
@@ -1655,6 +1777,15 @@ fn new_path(dir: &Path, name: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::{FileMatches, Path, copy_all, copy_destination, dismiss, drop_destination, new_path, plural, rename_selection, search_rows, search_status};
+
+    #[test]
+    fn folder_contents_unroll_and_push_the_rows_below() {
+        let slide = super::FolderSlide { first: 2, count: 4, opening: true, start: std::time::Instant::now() };
+        assert_eq!(slide.row(1, 0., 20.), (0., 1.), "the folder itself stays");
+        assert_eq!((slide.row(2, 0., 20.), slide.row(6, 0., 20.)), ((0., 0.), (-80., 1.)), "closed: the next row sits right below");
+        assert_eq!((slide.row(3, 0.5, 20.), slide.row(4, 0.5, 20.), slide.row(6, 0.5, 20.)), ((0., 1.), (0., 0.), (-40., 1.)));
+        assert_eq!((slide.row(5, 1., 20.), slide.row(6, 1., 20.)), ((0., 1.), (0., 1.)));
+    }
 
     #[test]
     fn sidebar_view_keys_roundtrip() {

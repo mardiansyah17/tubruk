@@ -6,7 +6,7 @@
 //! with a fade; mouse wheel scrolling is smoothed too.
 
 use std::cell::{Cell, Ref, RefCell};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -385,6 +385,95 @@ impl Rows {
     fn row_count(&self) -> usize {
         self.map.row_count(self.lines) + self.extra.len()
     }
+
+    /// First row belonging to `line`, including the extra rows above its text; past the last line: the end.
+    fn line_top(&self, line: usize) -> usize {
+        match line < self.lines {
+            true => self.map.line_to_row(line) + self.extra.partition_point(|&(l, _)| l < line),
+            false => self.row_count(),
+        }
+    }
+}
+
+/// Lines below a fold gliding to their new place.
+const FOLD_SLIDE: Duration = Duration::from_millis(200);
+/// The matching bracket pair lighting up when the cursor reaches it.
+const BRACKET_FLASH: Duration = Duration::from_millis(420);
+const BREAKPOINT_IN: Duration = Duration::from_millis(240);
+
+/// Bracket pair of the last frame, its text version, and since when it is lit up.
+#[derive(Clone, Copy)]
+struct BracketSeen {
+    pair: Option<(usize, usize)>,
+    version: u64,
+    since: Option<Instant>,
+}
+
+/// A fold command just ran: what was shown before it.
+struct FoldTransition {
+    before: FoldMap,
+    /// Text version; typing ends the transition.
+    version: u64,
+    start: Instant,
+    /// Rows on screen before the change; the hidden ones stay visible while the gap closes over them.
+    ghosts: Rc<Vec<GhostRow>>,
+}
+
+struct GhostRow {
+    line: usize,
+    row: usize,
+    x: Pixels,
+    shaped: LineShape,
+}
+
+/// The region (header, last line) covering everything that differs between two fold states, and whether it
+/// is now folded. `None` if several separate regions changed (Fold All): there is no single gap to animate.
+fn fold_change(before: &FoldMap, after: &FoldMap) -> Option<(usize, usize, bool)> {
+    let (old, new): (HashSet<_>, HashSet<_>) = (before.spans().iter().copied().collect(), after.spans().iter().copied().collect());
+    let changed: Vec<(usize, usize)> = old.symmetric_difference(&new).copied().collect();
+    let region = (changed.iter().map(|s| s.0).min()?, changed.iter().map(|s| s.1).max()?);
+    changed.contains(&region).then(|| (region.0, region.1, new.contains(&region)))
+}
+
+/// Row where display row `row` is drawn during `slide`.
+fn slid(slide: Option<FoldSlide>, row: usize) -> f32 {
+    row as f32 + slide.filter(|s| row >= s.after).map_or(0., |s| s.shift)
+}
+
+/// One frame of a fold or unfold, in rows. The rows between the header and `edge` are the ones being covered
+/// or uncovered.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FoldSlide {
+    folding: bool,
+    /// Last line of the region.
+    last: usize,
+    /// First row below the region in the new layout.
+    after: usize,
+    /// How far rows from `after` on are drawn from their final place.
+    shift: f32,
+    /// Row (fractional) where the region currently ends.
+    edge: f32,
+    /// Unfolding more than a screenful: the lines below are off screen in the new layout, so their ghosts
+    /// are pushed down by this instead.
+    push: Option<f32>,
+}
+
+impl FoldSlide {
+    /// `old`/`new`: first row below the region before and after; `t`: eased progress 0..1.
+    fn new(folding: bool, last: usize, old: usize, new: usize, screen: usize, t: f32) -> Option<Self> {
+        let rows = old.abs_diff(new);
+        if rows == 0 {
+            return None;
+        }
+        let (moved, left) = (rows.min(screen) as f32, 1. - t);
+        Some(match folding {
+            true => Self { folding, last, after: new, shift: moved * left, edge: new as f32 + moved * left, push: None },
+            false => {
+                let whole = rows <= screen;
+                Self { folding, last, after: new, shift: if whole { -moved * left } else { 0. }, edge: old as f32 + moved * t, push: (!whole).then_some(moved * t) }
+            }
+        })
+    }
 }
 
 /// Semantic scope style from the theme; empty `color` = the tree-sitter color stays.
@@ -542,6 +631,7 @@ fn restyle_each<T>(runs: &mut Vec<TextRun>, mut edits: Vec<(Range<usize>, T)>, f
 /// `ShapedLine`, so inlay hints with another size (`editor.inlayHints.fontSize`) are shaped
 /// as separate pieces: (start byte, start x, piece). Byte indices and x are relative to the start of
 /// the line, same as `ShapedLine`.
+#[derive(Clone)]
 struct LineShape(Vec<(usize, Pixels, ShapedLine)>);
 
 impl LineShape {
@@ -1492,7 +1582,10 @@ pub struct EditorView {
     /// Jump target line and when: highlighted across the editor width then fading.
     landing: Option<(usize, Instant)>,
     navigation_highlight: Cell<Option<NavigationHighlight>>,
-    fold_transition: Cell<Option<(FoldMap, u64, Instant)>>,
+    fold_transition: Cell<Option<FoldTransition>>,
+    bracket_seen: Cell<Option<BracketSeen>>,
+    /// Breakpoints appearing (`true`) or leaving: (line, verified, shape, appearing, since).
+    breakpoint_anim: Vec<(usize, bool, BreakpointKind, bool, Instant)>,
     /// Appearance time of the squiggle per diagnostic (severity + message): new ones draw from
     /// left to right; ones resent by the server are not animated again.
     squiggle_born: HashMap<u64, Instant>,
@@ -1605,6 +1698,8 @@ impl EditorView {
             landing: None,
             navigation_highlight: Cell::new(None),
             fold_transition: Cell::new(None),
+            bracket_seen: Cell::new(None),
+            breakpoint_anim: Vec::new(),
             squiggle_born: HashMap::new(),
             squiggle_until: Instant::now(),
             font,
@@ -2074,6 +2169,15 @@ impl EditorView {
     pub(crate) fn set_breakpoints(&mut self, mut breakpoints: Vec<(usize, bool, BreakpointKind)>, cx: &mut Context<Self>) {
         breakpoints.sort();
         if breakpoints != self.breakpoints {
+            let now = Instant::now();
+            let missing = |b: &(usize, bool, BreakpointKind), from: &[(usize, bool, BreakpointKind)]| !from.iter().any(|o| o.0 == b.0);
+            let added = breakpoints.iter().filter(|b| missing(b, &self.breakpoints)).map(|b| (b.0, b.1, b.2, true, now));
+            let removed = self.breakpoints.iter().filter(|b| missing(b, &breakpoints)).map(|b| (b.0, b.1, b.2, false, now));
+            let changed: Vec<_> = added.chain(removed).collect();
+            self.breakpoint_anim.retain(|a| now - a.4 < BREAKPOINT_IN && !changed.iter().any(|c| c.0 == a.0));
+            if !cx.reduce_motion() {
+                self.breakpoint_anim.extend(changed);
+            }
             self.breakpoints = breakpoints;
             cx.notify();
         }
@@ -2374,7 +2478,9 @@ impl EditorView {
         let before = (!cx.reduce_motion()).then(|| self.editor.fold_map());
         f(self, cx);
         if let Some(before) = before.filter(|before| *before != self.editor.fold_map()) {
-            self.fold_transition.set(Some((before, self.editor.version(), Instant::now())));
+            let rows = |l: &VisibleLine| l.segs.iter().map(|s| GhostRow { line: l.index, row: l.row + s.k, x: s.x, shaped: s.shaped.clone() }).collect::<Vec<_>>();
+            let ghosts = self.layout.iter().flat_map(|layout| layout.lines.iter().flat_map(rows)).collect();
+            self.fold_transition.set(Some(FoldTransition { before, version: self.editor.version(), start: Instant::now(), ghosts: Rc::new(ghosts) }));
         }
     }
 
@@ -4046,6 +4152,12 @@ struct EditorElement {
 }
 
 struct Prepaint {
+    /// Fold/unfold in progress, and the rows from before it still drawn: (y, index into `ghost_rows`).
+    slide: Option<FoldSlide>,
+    ghosts: Vec<(Pixels, usize)>,
+    ghost_rows: Rc<Vec<GhostRow>>,
+    /// 1 → 0 while the bracket pair lights up.
+    bracket_flash: f32,
     gutter_width: Pixels,
     text_origin_x: Pixels,
     scroll: Point<Pixels>,
@@ -4305,7 +4417,20 @@ impl Element for EditorElement {
         scroll.y = scroll.y.clamp(px(0.), max_y);
 
         let first_row = (scroll.y / lh).floor() as usize;
-        let last_row = (first_row + (bounds.size.height / lh).ceil() as usize + 1).min(total_rows);
+        let screen = (bounds.size.height / lh).ceil() as usize + 1;
+        // Fold/unfold in progress: lines below the region glide to their new place.
+        let fold_transition = view.fold_transition.take().filter(|t| !reduce && t.version == view.editor.version());
+        let sliding = fold_transition.as_ref().and_then(|t| {
+            let progress = now.saturating_duration_since(t.start).as_secs_f32() / FOLD_SLIDE.as_secs_f32();
+            let (_, last, folding) = fold_change(&t.before, &folds.map.folds).filter(|_| progress < 1.)?;
+            let old = view.rows_from(DisplayMap { folds: t.before.clone(), wraps: wraps.clone() }).line_top(last + 1);
+            let slide = FoldSlide::new(folding, last, old, folds.line_top(last + 1), screen, anim::ease_out_cubic(progress))?;
+            // Lines on their way down are drawn above their final row, so that many more fit on the screen. The
+            // same number in every frame: the highlighting of the visible lines stays cached.
+            Some((slide, if folding || slide.push.is_some() { 0 } else { slide.after - old }))
+        });
+        let (slide, coming) = sliding.map_or((None, 0), |(slide, coming)| (Some(slide), coming));
+        let last_row = (first_row + screen + coming).min(total_rows);
         let row_shown = |row: usize| (first_row..last_row).contains(&row);
         // Code lens rows (row, line below it), and the visible text lines: (line, its first
         // row, visible segments).
@@ -4529,7 +4654,7 @@ impl Element for EditorElement {
         };
         scroll.x = scroll.x.min(max_x);
 
-        let row_y = |row: usize| bounds.top() + lh * row as f32 - scroll.y;
+        let row_y = |row: usize| bounds.top() + lh * slid(slide, row) - scroll.y;
         let text_x = |x: Pixels| text_origin_x + x - scroll.x;
         // Box per visible row for char range `r` (selections, search results). Lines that
         // continue to the next line get an extra digit width (the `\n` marker).
@@ -4696,6 +4821,21 @@ impl Element for EditorElement {
                 range_rects(offset..offset + 1, &mut brackets);
             }
         }
+        // The pair lights up when the cursor reaches it; not while typing, which moves the closing bracket.
+        let mut bracket_flash = 0.;
+        if !view.single_line {
+            let (pair, version) = ((!brackets.is_empty()).then(|| view.editor.bracket_pair()).flatten(), view.editor.version());
+            let since = match view.bracket_seen.get() {
+                Some(seen) if seen.version == version && seen.pair == pair => seen.since,
+                Some(seen) if seen.version == version && pair.is_some() && !reduce => Some(now),
+                _ => None,
+            };
+            view.bracket_seen.set(Some(BracketSeen { pair, version, since }));
+            if let Some(t) = since.and_then(|s| anim::exit_progress(now.saturating_duration_since(s), BRACKET_FLASH)) {
+                bracket_flash = t;
+                view.animate(window);
+            }
+        }
 
         // Temporary highlights: fully lit briefly, fading (ease-in), then gone; none at all with
         // reduce motion. Backgrounds as wide as the text area per row of the visible lines.
@@ -4787,9 +4927,8 @@ impl Element for EditorElement {
         let mut folded = Vec::new();
         let mut ellipses = Vec::new();
         let mut glyphs = None;
-        let fold_transition = view.fold_transition.take().filter(|(_, version, _)| !reduce && *version == view.editor.version());
-        let fold_alpha = fold_transition.as_ref().and_then(|(_, _, start)| {
-            anim::exit_progress(now.saturating_duration_since(*start), anim::ENTER).map(|t| t * t)
+        let fold_alpha = fold_transition.as_ref().and_then(|t| {
+            anim::exit_progress(now.saturating_duration_since(t.start), anim::ENTER).map(|t| t * t)
         });
         // Line numbers, chevrons, and breakpoint dots only on a line's first row (like VS Code).
         let first_row_shown = |l: &VisibleLine| l.seg(0).is_some();
@@ -4803,11 +4942,13 @@ impl Element for EditorElement {
                     "interval" if !current && l.index != 0 && (l.index + 1) % 10 != 0 => None,
                     _ => Some(l.index + 1),
                 };
-                if let Some(n) = number {
+                // Not uncovered yet by the lines gliding down.
+                let covered = slide.is_some_and(|s| !s.folding && l.row < s.after && l.row as f32 + 0.5 > s.edge);
+                if let Some(n) = number.filter(|_| !covered) {
                     line_numbers.push((row_y(l.row), shape(n.to_string(), color, window)));
                 }
                 let is_folded = folds.map.folds.is_folded(l.index);
-                let alpha = fold_alpha.filter(|_| fold_transition.as_ref().is_some_and(|(before, _, _)| before.is_folded(l.index) != is_folded));
+                let alpha = fold_alpha.filter(|_| fold_transition.as_ref().is_some_and(|t| t.before.is_folded(l.index) != is_folded));
                 if folding && first_row_shown(l) && (alpha.is_some() || is_folded || (view.gutter_hover && view.editor.is_foldable(l.index))) {
                     fold_controls.push((row_y(l.row), is_folded, alpha.unwrap_or(0.)));
                 }
@@ -4826,7 +4967,26 @@ impl Element for EditorElement {
                 ellipsis: shape("⋯".into(), view.colors.gutter, window),
             });
         }
-        if fold_controls.iter().any(|&(_, _, alpha)| alpha > 0.) {
+        // Rows from before the change: the lines being covered, or the ones pushed off the screen.
+        let mut ghosts = Vec::new();
+        if let (Some(s), Some(t)) = (slide, &fold_transition) {
+            for (i, g) in t.ghosts.iter().enumerate() {
+                let hidden = folds.map.folds.header_of(g.line) != g.line;
+                let row = match s.push {
+                    Some(push) if g.line > s.last => g.row as f32 + push,
+                    None if s.folding && hidden && g.line <= s.last && (g.row as f32) < s.edge => g.row as f32,
+                    _ => continue,
+                };
+                let y = bounds.top() + lh * row - scroll.y;
+                ghosts.push((y, i));
+                let first = i == 0 || t.ghosts[i - 1].line != g.line;
+                if first && numbers && o.line_numbers == "on" && (s.push.is_some() || row + 0.5 < s.edge) {
+                    line_numbers.push((y, shape((g.line + 1).to_string(), view.colors.gutter, window)));
+                }
+            }
+        }
+        let ghost_rows = fold_transition.as_ref().map(|t| t.ghosts.clone()).unwrap_or_default();
+        if fold_transition.as_ref().is_some_and(|t| now.saturating_duration_since(t.start) < FOLD_SLIDE) {
             view.fold_transition.set(fold_transition);
             view.animate(window);
         }
@@ -4885,6 +5045,22 @@ impl Element for EditorElement {
                 if let Some(l) = first_visible(line) {
                     let color = if verified { view.colors.breakpoint } else { view.colors.breakpoint_unverified };
                     breakpoint_dots.push((dot(l), color, kind));
+                }
+            }
+            // A new breakpoint pops in, a removed one shrinks away.
+            for &(line, verified, kind, appearing, since) in &view.breakpoint_anim {
+                let t = now.saturating_duration_since(since).as_secs_f32() / BREAKPOINT_IN.as_secs_f32();
+                let Some(l) = first_visible(line).filter(|_| t < 1. && !reduce) else { continue };
+                view.animate(window);
+                let scale = if appearing { 0.3 + 0.7 * anim::ease_out_back(t) } else { 1. - t * t };
+                let full = dot(l);
+                let b = Bounds::centered_at(full.center(), full.size.map(|s| s * scale));
+                match breakpoint_dots.iter_mut().find(|d| appearing && d.0 == full) {
+                    Some(d) => d.0 = b,
+                    None => {
+                        let color = if verified { view.colors.breakpoint } else { view.colors.breakpoint_unverified };
+                        breakpoint_dots.push((b, color, kind));
+                    }
                 }
             }
             let bulb_line = view.lightbulb_line();
@@ -5358,6 +5534,10 @@ impl Element for EditorElement {
             active_match,
             word_highlights,
             inlay_boxes,
+            slide,
+            ghosts,
+            ghost_rows,
+            bracket_flash,
             brackets,
             cursors,
             line_highlight,
@@ -5444,7 +5624,7 @@ impl Element for EditorElement {
             }
 
             let text_area = p.text_area;
-            let row_y = |row: usize| bounds.top() + lh * row as f32 - p.scroll.y;
+            let row_y = |row: usize| bounds.top() + lh * slid(p.slide, row) - p.scroll.y;
             window.with_content_mask(Some(ContentMask { bounds: text_area }), |window| {
                 for g in &p.indent_guides {
                     window.paint_quad(fill(*g, colors.indent_guide));
@@ -5479,6 +5659,10 @@ impl Element for EditorElement {
                     let edge = Bounds::from_corners(point(m.left(), m.bottom() - px(1.)), m.bottom_right());
                     window.paint_quad(fill(edge, colors.ruler_match));
                 }
+                for b in p.brackets.iter().filter(|_| p.bracket_flash > 0.) {
+                    let glow = b.dilate(px(2.5 * p.bracket_flash));
+                    window.paint_quad(fill(glow, colors.bracket_border.opacity(0.4 * p.bracket_flash)).corner_radii(px(3.)));
+                }
                 for b in &p.brackets {
                     window.paint_quad(quad(*b, px(0.), colors.bracket_background, px(1.), colors.bracket_border, BorderStyle::Solid));
                 }
@@ -5491,11 +5675,23 @@ impl Element for EditorElement {
                         None => window.paint_quad(fill(*b, colors.inlay_background).corner_radii(px(3.))),
                     }
                 }
+                // Lines being covered or uncovered by a fold end at its moving edge.
+                let edge = p.slide.map(|s| {
+                    let bottom = bounds.top() + lh * s.edge - p.scroll.y;
+                    ContentMask { bounds: Bounds::from_corners(text_area.origin, point(text_area.right(), bottom.max(text_area.top()))) }
+                });
                 for l in &p.lines {
                     for s in &l.segs {
-                        let origin = point(p.text_origin_x - p.scroll.x + s.x, row_y(l.row + s.k));
-                        s.shaped.paint(origin, lh, window, cx);
+                        let row = l.row + s.k;
+                        let origin = point(p.text_origin_x - p.scroll.x + s.x, row_y(row));
+                        let clip = edge.filter(|_| p.slide.is_some_and(|f| !f.folding && row < f.after));
+                        window.with_content_mask(clip, |window| s.shaped.paint(origin, lh, window, cx));
                     }
+                }
+                for &(y, i) in &p.ghosts {
+                    let g = &p.ghost_rows[i];
+                    let clip = edge.filter(|_| p.slide.is_some_and(|f| f.folding));
+                    window.with_content_mask(clip, |window| g.shaped.paint(point(p.text_origin_x - p.scroll.x + g.x, y), lh, window, cx));
                 }
                 if let Some(shaped) = &p.placeholder {
                     shaped.paint(point(p.text_origin_x, row_y(0)), lh, TextAlign::Left, None, window, cx).ok();
@@ -5655,6 +5851,35 @@ mod tests {
     use editor::{Break, Buffer, DisplayMap, FoldMap, WrapMap};
     use std::rc::Rc;
     use gpui::{TextRun, font, px};
+
+    #[test]
+    fn fold_change_finds_the_one_region_that_changed() {
+        use super::fold_change;
+        let map = |spans: &[(usize, usize)]| FoldMap::new(spans.to_vec());
+        assert_eq!(fold_change(&map(&[]), &map(&[(3, 9)])), Some((3, 9, true)));
+        assert_eq!(fold_change(&map(&[(1, 2), (3, 9)]), &map(&[(1, 2)])), Some((3, 9, false)));
+        // Folding a region that already had a fold inside it.
+        assert_eq!(fold_change(&map(&[(4, 6)]), &map(&[(3, 9)])), Some((3, 9, true)));
+        assert_eq!(fold_change(&map(&[]), &map(&[(1, 2), (3, 9)])), None, "Fold All: several gaps");
+        assert_eq!(fold_change(&map(&[(3, 9)]), &map(&[(3, 9)])), None);
+    }
+
+    #[test]
+    fn fold_slide_starts_at_the_old_rows_and_ends_at_the_new_ones() {
+        use super::{FoldSlide, slid};
+        // Six lines hidden below row 3: the row below the region moves from 10 to 4 and back.
+        for (folding, old, new) in [(true, 10, 4), (false, 4, 10)] {
+            let at = |t| FoldSlide::new(folding, 9, old, new, 50, t).unwrap();
+            assert_eq!(slid(Some(at(0.)), new), old as f32, "starts where it was");
+            assert_eq!(slid(Some(at(1.)), new), new as f32);
+            assert_eq!(slid(Some(at(0.5)), 3), 3., "rows above stay");
+            assert!((0..=10).map(|i| at(i as f32 / 10.)).all(|s| (s.edge - slid(Some(s), new)).abs() < 0.001), "the edge is the row below");
+        }
+        // More than a screenful: the lines below are pushed off the screen from their old place.
+        let far = FoldSlide::new(false, 500, 4, 500, 50, 1.).unwrap();
+        assert_eq!((far.shift, far.push, far.edge), (0., Some(50.), 54.));
+        assert_eq!(FoldSlide::new(true, 9, 4, 4, 50, 0.), None);
+    }
 
     #[test]
     fn navigation_highlight_fades_only_for_current_selection_and_version() {

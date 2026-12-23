@@ -2,14 +2,16 @@
 //! like VS Code (Repositories section, Changes with stage/unstage/discard/commit, and commit history
 //! Graph), index version as the base of the editor's gutter diff, and blame of the active line.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use git::{Branch, Change, Commit, CommitOptions, Entry, FileChange, GraphRow, LineChange, Operation, RefKind, Repo, Stash, Status};
 use gpui::{
-    AnyElement, App, Bounds, BorderStyle, ClickEvent, Context, Entity, EntityId, Focusable, FontWeight, Hsla, MouseButton, MouseDownEvent, PathBuilder,
+    Animation, AnimationExt, AnyElement, App, Bounds, BorderStyle, ClickEvent, Context, Entity, EntityId, Focusable, FontWeight, Hsla, MouseButton, MouseDownEvent, PathBuilder,
     Pixels, PromptLevel, Rgba, SharedString, Task, WeakEntity, Window, canvas, deferred, div, point, prelude::*, px,
     quad, size, uniform_list,
 };
@@ -324,7 +326,38 @@ enum Section {
     Graph,
 }
 
+/// Files just committed, flying from the change list to the new commit at the top of the graph.
+struct Flight {
+    /// (path, change, row bounds) in window coordinates.
+    files: Vec<(PathBuf, Change, Bounds<Pixels>)>,
+    /// Number of this flight, for animation ids; `None` until the new commit is in the graph.
+    landing: Option<usize>,
+}
+
+/// Bounds from the last frame of the Source Control view, for [`Flight`].
+#[derive(Default)]
+struct ScmBounds {
+    view: Bounds<Pixels>,
+    graph: Option<Bounds<Pixels>>,
+    /// Visible file rows: (path, staged side).
+    files: HashMap<(PathBuf, bool), Bounds<Pixels>>,
+}
+
+const FLIGHT: Duration = Duration::from_millis(620);
+/// The new commit's row glows as the files arrive, then fades.
+const LANDING: Duration = Duration::from_millis(1300);
+
+/// Progress 0..1 of file `i` of `n` at time `t` of the flight: they leave shortly after each other.
+fn flight_progress(i: usize, n: usize, t: f32) -> f32 {
+    let delay = 0.4 * i as f32 / n.max(1) as f32;
+    let t = ((t - delay) / 0.6).clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+
 pub(super) struct GitState {
+    flight: Option<Flight>,
+    flights: usize,
+    bounds: Rc<RefCell<ScmBounds>>,
     /// All repos in the project folder with their status, in `Repo::discover_all` order.
     repos: Vec<(Repo, Status)>,
     /// Root of the repo selected in the Source Control view (changes, commit, graph).
@@ -386,6 +419,9 @@ pub(super) struct GitState {
 impl GitState {
     pub(super) fn new(message: Entity<EditorView>) -> Self {
         Self {
+            flight: None,
+            flights: 0,
+            bounds: Default::default(),
             repos: Vec::new(),
             selected: None,
             commits: Vec::new(),
@@ -771,6 +807,7 @@ impl Workspace {
             self.git.graph = git::graph(&log);
             self.git.commits = log;
             self.git.log_key = Some((selected, signature));
+            self.start_flight(cx);
         }
         self.git.index_ids = ids.into_iter().collect();
         let known: Vec<EntityId> = views.iter().map(|(v, _)| v.entity_id()).collect();
@@ -2176,6 +2213,7 @@ impl Workspace {
 
     fn commit_with(&mut self, message: String, stage_all: bool, opts: CommitOptions, cx: &mut Context<Self>) {
         let committed = message.clone();
+        let files = self.committed_rows(stage_all, cx);
         let task = self.run_git(cx, move |repo| {
             if stage_all {
                 repo.stage(&[PathBuf::from(".")])?;
@@ -2185,6 +2223,7 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             if task.await {
                 this.update(cx, |this, cx| {
+                    this.git.flight = (!files.is_empty()).then_some(Flight { files, landing: None });
                     if !committed.is_empty() {
                         this.git.history.push(committed);
                         this.git.history.save(MessageHistory::file());
@@ -2195,6 +2234,77 @@ impl Workspace {
             }
         })
         .detach();
+    }
+
+    /// Rows on screen of the files a commit is about to take; empty when there is nothing to animate.
+    fn committed_rows(&self, stage_all: bool, cx: &App) -> Vec<(PathBuf, Change, Bounds<Pixels>)> {
+        let bounds = self.git.bounds.borrow();
+        if cx.reduce_motion() || !self.sidebar_visible || self.sidebar_view != super::SidebarView::Git || bounds.graph.is_none() {
+            return Vec::new();
+        }
+        let entries = &self.git.status().entries;
+        let mut files: Vec<_> = bounds
+            .files
+            .iter()
+            .filter(|((_, staged), _)| *staged || stage_all)
+            .filter_map(|((path, staged), b)| Some((path.clone(), side(entries.iter().find(|e| e.path == *path)?, *staged)?, *b)))
+            .collect();
+        // The row closest to the graph leaves first.
+        files.sort_by(|a, b| b.2.top().partial_cmp(&a.2.top()).unwrap_or(std::cmp::Ordering::Equal));
+        files
+    }
+
+    /// The history was re-read: if that was because of a commit, its files take off.
+    fn start_flight(&mut self, cx: &mut Context<Self>) {
+        let Some(flight) = self.git.flight.as_mut().filter(|f| f.landing.is_none()) else { return };
+        self.git.flights += 1;
+        let number = self.git.flights;
+        flight.landing = Some(number);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(LANDING).await;
+            // Removed, so it doesn't play again when the view is opened later.
+            this.update(cx, |this, cx| {
+                if this.git.flights == number {
+                    this.git.flight = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The flying file rows, over the whole Source Control view.
+    fn render_flight(&self) -> Vec<AnyElement> {
+        let Some((flight, number)) = self.git.flight.as_ref().and_then(|f| Some((f, f.landing?))) else { return Vec::new() };
+        let bounds = self.git.bounds.borrow();
+        let Some(graph) = bounds.graph else { return Vec::new() };
+        let (origin, n) = (bounds.view.origin, flight.files.len());
+        let target = f32::from(graph.top() - origin.y);
+        let files = flight.files.iter().enumerate().map(|(i, (path, change, row))| {
+            let (from, height) = (f32::from(row.top() - origin.y), f32::from(row.size.height));
+            let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .pl(px(36.))
+                .whitespace_nowrap()
+                .bg(self.color("list.hoverBackground"))
+                .child(file_icon(path).element(self.sidebar_icon()))
+                .child(div().text_color(self.change_color(*change)).child(name))
+                .with_animation(("scm-flight", number * 1000 + i), Animation::new(FLIGHT), move |d, t| {
+                    let p = flight_progress(i, n, t);
+                    // Folds flat on the way and dissolves just before arriving.
+                    d.top(px(from + (target - from) * p)).h(px(height * (1. - 0.6 * p))).opacity(((1. - p) * 3.).min(1.))
+                })
+                .into_any_element()
+        });
+        files.collect()
     }
 
     /// ↑ at the start / ↓ at the end of the message input (like VS Code's `scmInputIsInFirstPosition`, so
@@ -2386,6 +2496,13 @@ impl Workspace {
                 .child(button("scm-clone", "Clone Repository", |this, window, cx| this.git_clone(window, cx)))
                 .into_any_element();
         }
+        // Refilled while this frame is laid out; rows scrolled away or gone must not linger.
+        let flying = self.render_flight();
+        *self.git.bounds.borrow_mut() = ScmBounds::default();
+        let recorder = |record: fn(&mut ScmBounds, Bounds<Pixels>)| {
+            let bounds = self.git.bounds.clone();
+            canvas(move |b, _, _| record(&mut bounds.borrow_mut(), b), |_, _, _, _| {}).absolute().top_0().left_0().size_full()
+        };
         let refresh = |id: &'static str| {
             self.row_button(id, Icon::Refresh, "Refresh", cx, |this, _, cx| this.force_refresh_git(cx))
         };
@@ -2464,7 +2581,7 @@ impl Workspace {
                 // Files of the opened commit are inserted below its commit row.
                 let open = self.git.expanded.as_ref().and_then(|(h, files)| Some((self.git.commits.iter().position(|c| c.hash == *h)?, files.len())));
                 let count = self.git.commits.len() + open.map_or(0, |(_, n)| n);
-                uniform_list(
+                let list = uniform_list(
                     "scm-graph",
                     count,
                     cx.processor(move |this, range: Range<usize>, _, cx| {
@@ -2477,14 +2594,14 @@ impl Workspace {
                             .collect()
                     }),
                 )
-                .flex_1()
-                .into_any_element()
+                .flex_1();
+                div().relative().flex_1().min_h_0().flex().flex_col().child(recorder(|b, graph| b.graph = Some(graph))).child(list).into_any_element()
             },
         )
         .border_t_1()
         .border_color(self.hairline());
 
-        div().size_full().flex().flex_col().child(repos).child(changes).child(graph).into_any_element()
+        div().relative().size_full().flex().flex_col().child(recorder(|b, view| b.view = view)).child(repos).child(changes).child(graph).children(flying).into_any_element()
     }
 
     /// One row of the Repositories section. Repos in subfolders are given their parent path (project-relative).
@@ -2881,7 +2998,12 @@ impl Workspace {
                     })
                     .collect();
                 let menu_key = key.clone();
-                base.pl(px(if tree { 36. + 16. * depth as f32 } else { 36. }))
+                let recorder = {
+                    let (bounds, key) = (self.git.bounds.clone(), key.clone());
+                    canvas(move |b, _, _| _ = bounds.borrow_mut().files.insert(key, b), |_, _, _, _| {}).absolute().top_0().left_0().size_full()
+                };
+                base.child(recorder)
+                    .pl(px(if tree { 36. + 16. * depth as f32 } else { 36. }))
                     .when(selected, |d| d.bg(self.color("list.inactiveSelectionBackground")))
                     .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                         this.open_context_menu(Target::ScmFile(menu_key.0.clone(), menu_key.1), e.position, cx)
@@ -2994,8 +3116,11 @@ impl Workspace {
             git::relative_time(now - commit.time),
             commit.subject
         );
+        let landing = self.git.flight.as_ref().and_then(|f| f.landing).filter(|_| is_head);
+        let glow = self.color("focusBorder");
         div()
             .id(("scm-commit-row", i))
+            .relative()
             .w_full()
             .h(px(22.))
             .flex()
@@ -3017,6 +3142,12 @@ impl Workspace {
             .tooltip(self.tooltip(tip.into()))
             .cursor_pointer()
             .when(expanded, |d| d.bg(self.color("list.inactiveSelectionBackground")))
+            .children(landing.map(|n| {
+                div().absolute().top_0().left_0().size_full().bg(glow).with_animation(("scm-landing", n), Animation::new(LANDING), |d, t| {
+                    // Lights up while the files arrive (the flight is the first half), then fades.
+                    d.opacity(0.35 * if t < 0.45 { (t - 0.15).max(0.) / 0.3 } else { 1. - (t - 0.45) / 0.55 })
+                })
+            }))
             .on_click(cx.listener({
                 let hash = hash.clone();
                 move |this, _, _, cx| this.toggle_commit(&hash, cx)
@@ -3101,6 +3232,14 @@ pub fn start_askpass(cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn committed_files_all_arrive_in_order() {
+        for n in [1, 5, 40] {
+            assert!((0..n).all(|i| super::flight_progress(i, n, 0.) == 0. && super::flight_progress(i, n, 1.) == 1.), "{n} files");
+        }
+        assert!(super::flight_progress(0, 5, 0.3) > super::flight_progress(4, 5, 0.3));
+    }
+
     #[test]
     fn branch_names() {
         assert_eq!(super::branch_name("  fix  login bug "), Some("fix-login-bug".into()));

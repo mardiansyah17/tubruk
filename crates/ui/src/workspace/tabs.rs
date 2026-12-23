@@ -25,6 +25,22 @@ const TAB_RADIUS: f32 = 8.;
 /// Duration for the active tab's body to glide to the newly activated tab.
 const TAB_GLIDE: Duration = Duration::from_millis(240);
 
+/// Tab icon pulsing once after the user saves.
+const SAVED_PULSE: Duration = Duration::from_millis(520);
+
+/// The 15 px icon swelling and settling at time `t` (0..1), with a ring spreading out of it.
+fn saved_pulse(glyph: &crate::icons::FileIcon, t: f32, accent: gpui::Rgba) -> gpui::AnyElement {
+    let centered = |size: f32| div().absolute().top(px((15. - size) / 2.)).left(px((15. - size) / 2.)).size(px(size));
+    let (swell, spread) = (15. * (1. + 0.3 * (t * std::f32::consts::PI).sin()), 12. + 14. * anim::ease_out_cubic(t));
+    div()
+        .relative()
+        .flex_none()
+        .size(px(15.))
+        .child(centered(spread).rounded_full().border_2().border_color(gpui::Rgba { a: 0.8 * (1. - t), ..accent }))
+        .child(centered(swell).child(glyph.element(swell)))
+        .into_any_element()
+}
+
 /// Minimum mouse movement before a click counts as a drag (px).
 const DRAG_THRESHOLD: f32 = 4.;
 /// How far the cursor may leave the strip vertically before the tab detaches from the strip.
@@ -48,6 +64,17 @@ pub(super) struct TabDrag {
     detached: bool,
     /// Target index if released now (within the source pane).
     target: usize,
+}
+
+/// A tab just closed, still shown while the gap it leaves closes.
+pub(super) struct ClosedTab {
+    pane: usize,
+    view: Item,
+    /// Left edge relative to the strip, and original width.
+    left: f32,
+    width: f32,
+    /// Remaining width, shrinking in step with the tabs sliding in from the right.
+    gap: f32,
 }
 
 /// Target index of tab `from` whose left edge is now at `left`. `slots` = original (left, width) of each
@@ -213,6 +240,17 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Tab `view` of `pane` is about to be removed: keep showing it while the gap closes.
+    pub(super) fn keep_closed_tab(&mut self, pane: usize, view: &Item) {
+        let id = view.entity_id();
+        let bounds = self.tab_bounds.borrow().get(&id).copied();
+        let strip = self.strip_bounds.borrow().get(&pane).map(|b| f32::from(b.left()));
+        if let (Some((left, width)), Some(strip)) = (bounds.filter(|b| b.1 > 0.), strip) {
+            let left = left - strip + self.tab_offsets.get(&id).copied().unwrap_or(0.);
+            self.closed_tabs.push(ClosedTab { pane, view: view.clone(), left, width, gap: width });
+        }
+    }
+
     /// One step of the tab shift animation (called every render). Requests the next frame while
     /// some tab hasn't arrived yet.
     pub(super) fn step_tab_animation(&mut self, window: &mut Window) {
@@ -246,7 +284,11 @@ impl Workspace {
                 moving = true;
             }
         }
-        if moving {
+        self.closed_tabs.retain_mut(|t| {
+            t.gap -= t.gap * k;
+            t.gap >= 1.
+        });
+        if moving || !self.closed_tabs.is_empty() {
             self.tab_anim_at = Some(now);
             window.request_animation_frame();
         } else {
@@ -510,7 +552,13 @@ impl Workspace {
                         .items_center()
                         .gap(px(6.))
                         .min_w_0()
-                        .child(glyph.element(15.))
+                        .child(match self.saved_tab.filter(|(id, _)| *id == entity).map(|(_, at)| at.elapsed().as_secs_f32() / SAVED_PULSE.as_secs_f32()) {
+                            Some(t) if t < 1. && !cx.reduce_motion() => {
+                                window.request_animation_frame();
+                                saved_pulse(&glyph, t, self.color("focusBorder"))
+                            }
+                            _ => glyph.element(15.),
+                        })
                         .child(div().max_w(px(200.)).truncate().child(view.title(cx)))
                         .children(hints[i].clone().map(|h| div().flex_none().max_w(px(160.)).truncate().text_size(px(11.5)).text_color(hint_fg).child(h))),
                 )
@@ -587,6 +635,18 @@ impl Workspace {
                     // drawn beneath the titles of the tabs it passes.
                     .child(div().absolute().size_full().child(strip_recorder).children(floating.map(|(x, w)| {
                         div().absolute().top_0().bottom_0().left(px(x)).w(px(w)).child(active_tab_body(active_bg, line))
+                    })).children(self.closed_tabs.iter().filter(|t| t.pane == id).map(|t| {
+                        let content = div()
+                            .w(px(t.width))
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .pl_3()
+                            .text_color(self.color("tab.inactiveForeground"))
+                            .child(t.view.glyph(cx).element(15.))
+                            .child(div().max_w(px(200.)).truncate().child(t.view.title(cx)));
+                        div().absolute().top_0().bottom_0().left(px(t.left)).w(px(t.gap)).overflow_hidden().opacity(t.gap / t.width).child(content)
                     })))
                     .children(tabs),
             )
