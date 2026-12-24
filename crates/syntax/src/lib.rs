@@ -1030,6 +1030,52 @@ fn update_injection_matches(found: &mut Vec<Found>, language: &Language, new: &T
 // ponytail: only top-level matches are incremental (`Syntax::found`); embedded languages inside
 // embedded languages are re-queried in full on every parse.
 fn find_injections(language: &Language, rope: &Rope, depth: usize, previous: &mut Vec<Injection>, matches: &[Found]) -> Vec<Injection> {
+    let mut olds = Olds::new(std::mem::take(previous));
+    let out = injections_in(language, rope, depth, &mut olds, matches);
+    *previous = olds.items.into_iter().flatten().collect();
+    out
+}
+
+/// Injections before the edit, each handed out once. Untouched ones are found by their place
+/// (`by_place`); a search through all of them per injection is quadratic in a file with thousands
+/// (Markdown inlines, JSDoc comments).
+struct Olds {
+    items: Vec<Option<Injection>>,
+    /// (language, start of the first range, end of the last) → index of an injection the edit left alone.
+    by_place: HashMap<(usize, usize, usize), usize>,
+}
+
+impl Olds {
+    fn new(previous: Vec<Injection>) -> Self {
+        let mut by_place = HashMap::new();
+        for (i, p) in previous.iter().enumerate().filter(|(_, p)| !p.dirty) {
+            by_place.entry(Self::place(p.language, p.ranges.iter().cloned())).or_insert(i);
+        }
+        Self { items: previous.into_iter().map(Some).collect(), by_place }
+    }
+
+    fn place(language: &Language, mut ranges: impl DoubleEndedIterator<Item = Range<usize>> + Clone) -> (usize, usize, usize) {
+        (language as *const Language as usize, ranges.clone().next().map_or(0, |r| r.start), ranges.next_back().map_or(0, |r| r.end))
+    }
+
+    /// The old injection for `ranges` (parsed as `span`): the untouched one with exactly these ranges, otherwise
+    /// the first of the same language touching `span`.
+    fn take(&mut self, language: &Language, ranges: impl DoubleEndedIterator<Item = Range<usize>> + Clone, span: Range<usize>) -> Option<Injection> {
+        let same = |p: &Injection| std::ptr::eq(p.language, language) && !p.dirty && p.ranges.iter().cloned().eq(ranges.clone());
+        let exact = self.by_place.get(&Self::place(language, ranges.clone())).copied().filter(|&i| self.items[i].as_ref().is_some_and(same));
+        let at = exact.or_else(|| {
+            self.items.iter().position(|p| {
+                p.as_ref().is_some_and(|p| {
+                    let p_span = p.ranges.first().map_or(0, |r| r.start)..p.ranges.last().map_or(0, |r| r.end);
+                    std::ptr::eq(p.language, language) && p_span.start <= span.end && span.start <= p_span.end
+                })
+            })
+        })?;
+        self.items[at].take()
+    }
+}
+
+fn injections_in(language: &Language, rope: &Rope, depth: usize, previous: &mut Olds, matches: &[Found]) -> Vec<Injection> {
     let Some(query) = &language.injections else { return Vec::new() };
     let point = |byte: usize| {
         let row = rope.byte_to_line(byte);
@@ -1080,11 +1126,7 @@ fn find_injections(language: &Language, rope: &Rope, depth: usize, previous: &mu
         }
         let span = |r: &[Range<usize>]| r.first().map_or(0, |r| r.start)..r.last().map_or(0, |r| r.end);
         let new = span(&parsed.iter().map(|r| r.start_byte..r.end_byte).collect::<Vec<_>>());
-        let old = previous.iter().position(|p| {
-            let p_span = span(&p.ranges);
-            std::ptr::eq(p.language, language) && p_span.start <= new.end && new.start <= p_span.end
-        });
-        let old = old.map(|i| previous.swap_remove(i));
+        let old = previous.take(language, ranges.iter().map(|r| r.start_byte..r.end_byte), new);
         let same = |o: &Injection| !o.dirty && o.ranges.iter().cloned().eq(ranges.iter().map(|r| r.start_byte..r.end_byte));
         let tree = match old {
             // Contents untouched by the edit: its tree remains valid, no parse (re-parsing contents that are
@@ -1102,7 +1144,7 @@ fn find_injections(language: &Language, rope: &Rope, depth: usize, previous: &mu
         let nested = if depth < 3 && language.injections.is_some() {
             let mut matches = Vec::new();
             injection_matches(language, &tree, rope, 0..usize::MAX, &mut matches);
-            find_injections(language, rope, depth + 1, previous, &matches)
+            injections_in(language, rope, depth + 1, previous, &matches)
         } else {
             Vec::new()
         };
@@ -1338,6 +1380,14 @@ impl Syntax {
         }
     }
 
+    /// Many [`Self::edit`]s follow (Replace All, formatting): forget what each edit would otherwise shift
+    /// (every bracket token and injection, per edit). The tree stays and is re-parsed incrementally; the rest
+    /// is collected again from it once.
+    pub fn forget_caches(&mut self) {
+        (self.injections, self.tokens, self.found) = (None, None, None);
+        self.previous.clear();
+    }
+
     /// Text replaced without an edit list (undo/redo): full re-parse.
     // ponytail: undo triggers a full parse (O(n)); store edits in the undo snapshot if large files feel slow.
     pub fn reset(&mut self) {
@@ -1491,15 +1541,16 @@ impl Syntax {
         let mut rooted = ROOTED.lock().unwrap_or_else(|e| e.into_inner());
         // Per byte: (root of the coloring language, scope).
         let mut paint: Vec<Option<(&'static str, &'static str)>> = vec![None; range.len()];
-        // `base`: parent color for `inherit` injections (from the start of `range`); its scope is stacked in front of
+        // `base`: parent color for `inherit` injections (a copy of `paint` from index `.1` on: only the piece being
+        // colored, a copy of the whole range per piece is quadratic); its scope is stacked in front of
         // the embedded grammar's scope, so styles the inner scope doesn't set are inherited (inline code in
         // a Markdown heading stays bold).
         type Paint = Option<(&'static str, &'static str)>;
-        let fill = |paint: &mut [Paint], root: &'static str, mut spans: Vec<(usize, usize, usize, &'static str)>, base: Option<&[Paint]>, rooted: &mut HashMap<_, _>| {
+        let fill = |paint: &mut [Paint], root: &'static str, mut spans: Vec<(usize, usize, usize, &'static str)>, base: Option<(&[Paint], usize)>, rooted: &mut HashMap<_, _>| {
             spans.sort_by_key(|&(start, end, pattern, _)| (start, Reverse(end), pattern));
             for (start, end, _, scope) in spans {
                 for i in start - range.start..end - range.start {
-                    paint[i] = match (scope.is_empty(), base.and_then(|b| b[i])) {
+                    paint[i] = match (scope.is_empty(), base.and_then(|(b, at)| b[i - at])) {
                         (true, _) => None,
                         (false, Some((_, parent))) => Some((root, with_root(rooted, parent, scope))),
                         (false, None) => Some((root, scope)),
@@ -1532,8 +1583,9 @@ impl Syntax {
                 quote_pieces(injection.language, capture.node, scope, rope, start..end, m.pattern_index, &mut spans);
             }
             let root = if injection.language.root.is_empty() { language.root } else { injection.language.root };
-            let base = injection.inherit.then(|| paint.clone());
-            fill(&mut paint, root, spans, base.as_deref(), &mut rooted);
+            let at = start - range.start;
+            let base = injection.inherit.then(|| paint[at..end - range.start].to_vec());
+            fill(&mut paint, root, spans, base.as_deref().map(|b| (b, at)), &mut rooted);
         }
         let mut out: Vec<(Range<usize>, (&'static str, &'static str))> = Vec::new();
         for (i, scope) in paint.into_iter().enumerate() {
@@ -1658,14 +1710,25 @@ impl Syntax {
                 None
             }
         })?;
-        let mut sibling = node;
-        loop {
-            sibling = if forward { sibling.next_sibling()? } else { sibling.prev_sibling()? };
-            if sibling.kind() == target {
-                let other = sibling.start_byte();
-                return Some(if forward { (byte, other) } else { (other, byte) });
+        // One walk over the parent's children: `next_sibling`/`prev_sibling` each search the parent from
+        // its first child, quadratic for the brackets of a long list.
+        let parent = node.parent()?;
+        let mut cursor = parent.walk();
+        let (mut before, mut passed) = (None, false);
+        for sibling in parent.children(&mut cursor) {
+            if sibling.id() == node.id() {
+                if !forward {
+                    return before.map(|open| (open, byte));
+                }
+                passed = true;
+            } else if sibling.kind() == target {
+                if passed {
+                    return Some((byte, sibling.start_byte()));
+                }
+                before = Some(sibling.start_byte());
             }
         }
+        None
     }
 }
 
@@ -1728,6 +1791,45 @@ mod tests {
                     assert_eq!(syntax.highlights(&rope, 0..rope.len_bytes()), fresh, "{file} after edit {i}:\n{rope}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn untouched_injection_gets_its_own_old_tree_back() {
+        let src = "*a* b\n\n*c* d\n";
+        let rope = Rope::from_str(src);
+        let mut syntax = Syntax::new(language_for(Path::new("a.md")).unwrap());
+        syntax.highlights(&rope, 0..src.len());
+        let injections = syntax.injections.take().unwrap();
+        let second = injections.iter().rfind(|i| i.language.name == "Markdown Inline").unwrap();
+        let (language, ranges) = (second.language, second.ranges.clone());
+        assert!(ranges[0].start >= src.find("*c*").unwrap());
+        let mut olds = Olds::new(injections);
+        // The span touches every injection: the one with exactly these ranges wins, then it is used up.
+        assert_eq!(olds.take(language, ranges.iter().cloned(), 0..src.len()).unwrap().ranges, ranges);
+        assert_ne!(olds.take(language, ranges.iter().cloned(), 0..src.len()).unwrap().ranges, ranges);
+        assert!(olds.take(language, ranges.iter().cloned(), 0..src.len()).is_none());
+    }
+
+    #[test]
+    fn many_edits_without_caches_match_fresh_parse() {
+        for (file, line, old, new) in [("a.md", "# T *i* `c` [x]\n\n", "*i*", "**bold**"), ("a.js", "f({a: [1, /x/]}); /** @type {X} */\n", "[1", "[(22)")] {
+            let language = language_for(Path::new(file)).unwrap();
+            let mut syntax = Syntax::new(language);
+            let mut rope = Rope::from_str(&line.repeat(40));
+            syntax.highlights(&rope, 0..rope.len_bytes());
+            syntax.bracket_levels(&rope, 0..rope.len_bytes());
+            syntax.forget_caches();
+            // From the back, so earlier offsets stay valid.
+            for i in (0..40).rev() {
+                let at = rope.byte_to_char(i * line.len() + line.find(old).unwrap());
+                syntax.edit(&rope, at..at + old.len(), new);
+                rope.remove(at..at + old.len());
+                rope.insert(at, new);
+            }
+            let mut fresh = Syntax::new(language);
+            assert_eq!(syntax.highlights(&rope, 0..rope.len_bytes()), fresh.highlights(&rope, 0..rope.len_bytes()), "{file}");
+            assert_eq!(syntax.bracket_levels(&rope, 0..rope.len_bytes()), fresh.bracket_levels(&rope, 0..rope.len_bytes()), "{file}");
         }
     }
 
@@ -2405,6 +2507,11 @@ mod tests {
             (md.find("c`").unwrap(), "markup.inline.raw.string.markdown"),
             (md.find("d*").unwrap(), "markup.quote.markdown markup.bold.markdown"),
         ]);
+        // The parent's scope is copied per inline piece: also right for a range starting inside the document.
+        let mut syntax = Syntax::new(language_for(Path::new("a.md")).unwrap());
+        let spans = syntax.highlights(&Rope::from_str(md), 3..md.len());
+        assert_eq!(scope_at(&spans, 5), Some("markup.heading markup.inline.raw.string.markdown"));
+        assert_eq!(scope_at(&spans, md.find("d*").unwrap()), Some("markup.quote.markdown markup.bold.markdown"));
         // `@tm.` captures with `.LANG`: the scope suffix matches the language, themes can tell them apart.
         let js = "const A = 1;";
         check("a.js", js, &[(6, "meta.definition.variable.js variable.other.constant.js")]);
@@ -2552,5 +2659,10 @@ mod tests {
         assert_eq!(syntax.bracket_pair(&rope, 11), Some((1, 11)));
         assert_eq!(syntax.bracket_pair(&rope, 5), Some((3, 5)));
         assert_eq!(syntax.bracket_pair(&rope, 9), None, "bracket inside a string");
+        // Siblings between the brackets, and the same kinds nested inside them, are passed over.
+        let src = "f(a, (b), [c], d)";
+        let (rope, mut syntax) = (Rope::from_str(src), Syntax::new(language_for(Path::new("a.rs")).unwrap()));
+        assert_eq!((syntax.bracket_pair(&rope, 1), syntax.bracket_pair(&rope, 16)), (Some((1, 16)), Some((1, 16))));
+        assert_eq!((syntax.bracket_pair(&rope, 5), syntax.bracket_pair(&rope, 12)), (Some((5, 7)), Some((10, 12))));
     }
 }

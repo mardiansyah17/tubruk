@@ -551,7 +551,7 @@ impl Workspace {
                         .child(self.icon_button(
                             "panel-new-terminal",
                             Icon::Plus,
-                            self.hint(window, "New Terminal", &NewTerminal),
+                            self.hint("New Terminal", &NewTerminal),
                             cx,
                             |this, window, cx| this.new_terminal(window, cx),
                         ))
@@ -572,10 +572,10 @@ impl Workspace {
                             cx,
                         )),
                 )
-                .child(self.icon_button("panel-split-terminal", Icon::Split, self.hint(window, "Split Terminal", &SplitTerminal), cx, |this, window, cx| {
+                .child(self.icon_button("panel-split-terminal", Icon::Split, self.hint("Split Terminal", &SplitTerminal), cx, |this, window, cx| {
                     this.split_terminal(None, window, cx)
                 }))
-                .child(self.icon_button("panel-kill-terminal", Icon::Trash, self.hint(window, "Kill Terminal", &super::KillTerminal), cx, |this, window, cx| {
+                .child(self.icon_button("panel-kill-terminal", Icon::Trash, self.hint("Kill Terminal", &super::KillTerminal), cx, |this, window, cx| {
                     this.kill_terminal(window, cx)
                 }))
                 .child(self.render_menu_button(
@@ -599,9 +599,7 @@ impl Workspace {
             .child(self.icon_button(
                 "panel-maximize",
                 if self.panel.maximized { Icon::ScreenNormal } else { Icon::ScreenFull },
-                self.hint(
-                    window,
-                    if self.panel.maximized { "Restore Panel Size" } else { "Maximize Panel Size" },
+                self.hint(if self.panel.maximized { "Restore Panel Size" } else { "Maximize Panel Size" },
                     &super::ToggleMaximizedPanel,
                 ),
                 cx,
@@ -610,7 +608,7 @@ impl Workspace {
             .child(self.icon_button(
                 "panel-close",
                 Icon::X,
-                self.hint(window, "Close Panel", &super::TogglePanel),
+                self.hint("Close Panel", &super::TogglePanel),
                 cx,
                 |this, window, cx| this.hide_panel(window, cx),
             ));

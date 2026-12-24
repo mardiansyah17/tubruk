@@ -45,6 +45,10 @@ pub(super) struct Lsp {
     server_diagnostics: HashMap<PathBuf, BTreeMap<String, Value>>,
     /// `diagnostics` as the Problems panel list (sorted by path then position).
     pub(super) problems: Vec<problems::Problem>,
+    /// `diagnostics` changed since `problems` and `counts` were built (see [`Lsp::refresh_problems`]).
+    problems_stale: bool,
+    /// (errors, warnings) in `diagnostics`.
+    counts: (usize, usize),
     /// Servers that failed to start or stopped; not retried until restarted.
     failed: HashSet<String>,
     /// Package folders (`lsp::install::Package::dir`) being downloaded.
@@ -379,6 +383,7 @@ impl Lsp {
                     for (id, method, params) in batch {
                         this.lsp_notification(id, &method, params, window, cx);
                     }
+                    this.lsp.refresh_problems();
                 });
                 if update.is_err() {
                     break;
@@ -392,6 +397,8 @@ impl Lsp {
             diagnostics: HashMap::new(),
             server_diagnostics: HashMap::new(),
             problems: Vec::new(),
+            problems_stale: false,
+            counts: (0, 0),
             failed: HashSet::new(),
             installing: HashSet::new(),
             broken_on_path: HashSet::new(),
@@ -431,20 +438,34 @@ impl Lsp {
 
     /// Number of errors and warnings across all files.
     pub(super) fn counts(&self) -> (usize, usize) {
-        let mut counts = (0, 0);
-        for d in self.diagnostics.values().filter_map(Value::as_array).flatten() {
-            match d["severity"].as_u64() {
-                Some(1) | None => counts.0 += 1,
-                Some(2) => counts.1 += 1,
-                _ => {}
-            }
+        self.counts
+    }
+
+    /// Rebuild what is derived from `diagnostics` (Problems list, counts) if they changed. Once per batch
+    /// of notifications, not per file: a build publishes diagnostics for many files at once.
+    fn refresh_problems(&mut self) {
+        if std::mem::take(&mut self.problems_stale) {
+            self.problems = problems::problems(&self.diagnostics);
+            self.counts = diagnostic_counts(&self.diagnostics);
         }
-        counts
     }
 
     pub(super) fn is_running(&self) -> bool {
         !self.servers.is_empty()
     }
+}
+
+/// (errors, warnings) in raw diagnostics per file; no severity counts as an error.
+fn diagnostic_counts(all: &HashMap<PathBuf, Value>) -> (usize, usize) {
+    let mut counts = (0, 0);
+    for d in all.values().filter_map(Value::as_array).flatten() {
+        match d["severity"].as_u64() {
+            Some(1) | None => counts.0 += 1,
+            Some(2) => counts.1 += 1,
+            _ => {}
+        }
+    }
+    counts
 }
 
 // ---------- LSP position & content conversion ----------
@@ -945,6 +966,15 @@ enum FileState {
     Deleted = 3,
 }
 
+/// Paths matching a pattern of any server, sorted and without repeats. Asked before the disk is: a
+/// build changes thousands of files (`target/`, `node_modules/`) that no server watches.
+fn watched_paths<'a>(watchers: &[&FileWatcher], paths: &'a [PathBuf]) -> Vec<&'a PathBuf> {
+    let mut paths: Vec<&PathBuf> = paths.iter().filter(|p| watchers.iter().any(|w| w.glob.is_match(p))).collect();
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
 /// `FileEvent` for paths matching the server's patterns. `WatchKind` is a bitmask (1 created, 2
 /// changed, 4 deleted).
 fn watched_file_events(watchers: &[FileWatcher], paths: &[(PathBuf, FileState)]) -> Vec<Value> {
@@ -1162,7 +1192,10 @@ impl Workspace {
                 let result = request.await;
                 this.update(cx, |this, cx| match result {
                     // `unchanged`: the old diagnostics still apply.
-                    Ok(report) if report["kind"] == "full" => this.set_server_diagnostics(&path, &name, report["items"].clone(), cx),
+                    Ok(report) if report["kind"] == "full" => {
+                        this.set_server_diagnostics(&path, &name, report["items"].clone(), cx);
+                        this.lsp.refresh_problems();
+                    }
                     Ok(_) => {}
                     Err(e) if lsp::ResponseError::is_retryable(&e) => {}
                     Err(e) => {
@@ -1178,13 +1211,13 @@ impl Workspace {
         self.lsp.pulls.insert(key, task);
     }
 
-    /// Replace server `name`'s diagnostics for `path`, then update the merged set, the Problems panel, and
-    /// the editors that have that file open.
+    /// Replace server `name`'s diagnostics for `path`, then update the merged set and the editors that have
+    /// that file open. The Problems panel follows at the caller's `Lsp::refresh_problems`.
     fn set_server_diagnostics(&mut self, path: &Path, name: &str, diagnostics: Value, cx: &mut Context<Self>) {
         let per_server = self.lsp.server_diagnostics.entry(path.to_path_buf()).or_default();
         per_server.insert(name.to_string(), diagnostics);
         self.lsp.diagnostics.insert(path.to_path_buf(), merge_diagnostics(per_server));
-        self.lsp.problems = problems::problems(&self.lsp.diagnostics);
+        self.lsp.problems_stale = true;
         for view in self.views() {
             if view.read(cx).editor.path().as_deref() == Some(path) {
                 self.view_diagnostics(&view, cx);
@@ -1886,7 +1919,7 @@ impl Workspace {
             let id = view.entity_id();
             let (version, lines, visible) = {
                 let v = view.read(cx);
-                (v.editor.version(), v.editor.buffer().len_lines(), v.visible_lines())
+                (v.editor.version(), v.editor.buffer().len_lines(), v.visible_lines(cx))
             };
             let state = self.lsp.inlays.entry(id).or_default();
             let Some(want) = super::semantic::viewport_request(state.asked.as_ref(), version, visible, lines) else { continue };
@@ -2120,12 +2153,11 @@ impl Workspace {
         if self.lsp.servers.values().all(|s| s.watchers.is_empty()) {
             return;
         }
-        let mut paths = paths.to_vec();
-        paths.sort();
-        paths.dedup();
-        let paths: Vec<(PathBuf, FileState)> = paths.into_iter().map(|p| {
-            let state = if !p.exists() { FileState::Deleted } else if created.contains(&p) { FileState::Created } else { FileState::Changed };
-            (p, state)
+        let watchers: Vec<&FileWatcher> = self.lsp.servers.values().flat_map(|s| &s.watchers).collect();
+        let created: HashSet<&PathBuf> = created.iter().collect();
+        let paths: Vec<(PathBuf, FileState)> = watched_paths(&watchers, paths).into_iter().map(|p| {
+            let state = if !p.exists() { FileState::Deleted } else if created.contains(p) { FileState::Created } else { FileState::Changed };
+            (p.clone(), state)
         }).collect();
         for server in self.lsp.servers.values() {
             let changes = watched_file_events(&server.watchers, &paths);
@@ -2153,6 +2185,7 @@ impl Workspace {
         self.lsp.diagnostics.clear();
         self.lsp.server_diagnostics.clear();
         self.lsp.problems.clear();
+        (self.lsp.problems_stale, self.lsp.counts) = (false, (0, 0));
         self.lsp.progress = None;
         for view in self.views() {
             view.update(cx, |v, cx| v.set_diagnostics(Vec::new(), cx));
@@ -3461,6 +3494,16 @@ y", "paddingLeft": true},
     }
 
     #[test]
+    fn counts_errors_and_warnings() {
+        let all = HashMap::from([
+            (PathBuf::from("a.rs"), json!([{"severity": 1}, {"severity": 2}, {"message": "no severity"}, {"severity": 3}])),
+            (PathBuf::from("b.rs"), json!([{"severity": 2}])),
+            (PathBuf::from("c.rs"), Value::Null),
+        ]);
+        assert_eq!(diagnostic_counts(&all), (2, 2));
+    }
+
+    #[test]
     fn matches_watched_files() {
         let root = std::env::temp_dir().join("project");
         let options = json!({"watchers": [
@@ -3480,6 +3523,8 @@ y", "paddingLeft": true},
         assert_eq!(events, vec![json!({"uri": lsp::path_to_uri(&rs), "type": 2})], "Cargo.toml registered only for deletion, and only at the root");
         let events = watched_file_events(&watchers, &[(toml.clone(), FileState::Deleted)]);
         assert_eq!(events, vec![json!({"uri": lsp::path_to_uri(&toml), "type": 3})]);
+        let changed = [toml.clone(), root.join("target").join("a.o"), rs.clone(), toml.clone()];
+        assert_eq!(watched_paths(&watchers.iter().collect::<Vec<_>>(), &changed), [&toml, &rs], "unwatched paths dropped before they are looked up on disk");
         // Intelephense doesn't register patterns: the client-side watcher must catch PHP files.
         let php = file_watchers("c", &server_config::client_watchers("intelephense"));
         let a = root.join("app").join("Exceptions").join("A.php");

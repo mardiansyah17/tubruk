@@ -183,12 +183,15 @@ impl Session {
         }
     }
 
-    pub(super) fn send_message(&self, text: &str, context: &[String], images: &[(&str, &[u8])]) {
+    /// The message as sent, if it can still be taken back while queued (Claude). The others get a message
+    /// into the running turn themselves.
+    pub(super) fn send_message(&self, text: &str, context: &[String], images: &[(&str, &[u8])]) -> Option<claude::Sent> {
         match self {
-            Session::Claude(s) => s.send_message(text, context, images),
+            Session::Claude(s) => return Some(s.send_message(text, context, images)),
             Session::Codex(s) => s.send_message(text, context, images),
             Session::Gemini(s) => s.send_message(text, context, images),
         }
+        None
     }
 
     pub(super) fn interrupt(&self) -> BoxFuture<'static, Result<Value>> {

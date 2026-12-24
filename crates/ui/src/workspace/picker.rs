@@ -95,6 +95,16 @@ struct Item {
     target: Target,
 }
 
+impl Item {
+    /// The icon to draw: its own, or for a file the one of its name.
+    fn glyph(&self) -> Option<FileIcon> {
+        match (&self.icon, &self.target) {
+            (None, Target::File(path)) => Some(file_icon(path)),
+            (icon, _) => icon.clone(),
+        }
+    }
+}
+
 /// What gets renamed via the picker input.
 enum Rename {
     /// Symbol at this offset (F2).
@@ -179,7 +189,8 @@ fn file_item(root: &Path, path: &Path) -> Item {
     let rel = path.strip_prefix(root).unwrap_or(path);
     Item {
         aside: String::new(),
-        icon: Some(file_icon(rel)),
+        // Looked up when the row is drawn (`Item::glyph`): a project has far more files than the list shows.
+        icon: None,
         label: rel.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
         detail: rel.parent().map_or_else(String::new, |p| p.display().to_string()),
         match_text: rel.display().to_string(),
@@ -944,7 +955,7 @@ impl Workspace {
                                     true => d.text_color(this.color("list.activeSelectionForeground")),
                                     false => d.hover(move |s| s.bg(hover)).active(move |s| s.bg(pressed)),
                                 })
-                                .when_some(item.icon.as_ref(), |d, glyph| d.child(glyph.element(16.)))
+                                .when_some(item.glyph(), |d, glyph| d.child(glyph.element(16.)))
                                 .children(swatch)
                                 .child(div().flex_none().child(label))
                                 .when(!matches!(item.target, Target::File(_) | Target::Profile(..) | Target::Location(..) | Target::Run(_)), |d| {

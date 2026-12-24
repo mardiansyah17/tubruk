@@ -186,7 +186,8 @@ impl Tween {
 
     /// Aim at `target` and return the value for this frame; while still moving, the next frame
     /// is requested. `reduce_motion` jumps straight to the target.
-    pub(crate) fn drive(&mut self, target: f32, reduce_motion: bool, window: &Window) -> f32 {
+    /// The frame is requested by notifying `wake` (see `next_frame`).
+    pub(crate) fn drive<T: 'static>(&mut self, target: f32, reduce_motion: bool, window: &Window, wake: &gpui::Entity<T>) -> f32 {
         if reduce_motion {
             self.jump(target);
             return target;
@@ -194,10 +195,18 @@ impl Tween {
         let now = Instant::now();
         self.set(target, now);
         if self.is_running(now) {
-            window.request_animation_frame();
+            next_frame(window, wake);
         }
         self.value_at(now)
     }
+}
+
+/// Like `Window::request_animation_frame`, but the next frame notifies `wake` instead of the view
+/// being rendered. With an empty child view as `wake`, the parent is redrawn without its observers
+/// running: for `Workspace` that keeps the pane content cache (`Workspace::embed`) valid.
+pub(crate) fn next_frame<T: 'static>(window: &Window, wake: &gpui::Entity<T>) {
+    let wake = wake.downgrade();
+    window.on_next_frame(move |_, cx| _ = wake.update(cx, |_, cx| cx.notify()));
 }
 
 /// Frame of a decorative animation that keeps moving slowly (popup edge embers): ±30 fps is smooth enough.
@@ -213,27 +222,8 @@ impl Ticker {
     /// Call every render while the animation is visible. Renders between two ticks (typing)
     /// don't reschedule.
     /// `every` zero = next frame (follows vsync, for fast motion that must be smooth).
-    pub(crate) fn schedule<V: 'static>(&mut self, every: Duration, window: &mut Window, cx: &mut Context<V>) {
-        if every.is_zero() {
-            self.0 = None;
-            window.request_animation_frame();
-            return;
-        }
-        let now = Instant::now();
-        // A timer may fire slightly early: anything with less than half the interval left counts
-        // as already fired.
-        if self.0.as_ref().is_some_and(|(due, _)| due.saturating_duration_since(now) > every / 2) {
-            return;
-        }
-        let task = cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(every).await;
-            this.update(cx, |_, cx| cx.notify()).ok();
-        });
-        self.0 = Some((now + every, task));
-    }
-
-    /// Like `schedule`, but the tick notifies `target` (e.g. a small child view `V`, so `V`
-    /// is redrawn as its parent without calling `V`'s observers).
+    /// The tick notifies `target` (e.g. a small child view of `V`, so `V` is redrawn as its parent
+    /// without calling `V`'s observers).
     pub(crate) fn schedule_to<V: 'static, T: 'static>(&mut self, every: Duration, target: gpui::WeakEntity<T>, window: &mut Window, cx: &mut Context<V>) {
         if every.is_zero() {
             self.0 = None;
@@ -241,6 +231,8 @@ impl Ticker {
             return;
         }
         let now = Instant::now();
+        // A timer may fire slightly early: anything with less than half the interval left counts
+        // as already fired.
         if self.0.as_ref().is_some_and(|(due, _)| due.saturating_duration_since(now) > every / 2) {
             return;
         }
@@ -419,7 +411,7 @@ const SHINE_SWEEP: u64 = 900;
 static SHINE_EPOCH: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
 
 /// Sweep progress (0..1) if one is in progress, and when its owner needs to be woken again:
-/// every frame while sweeping (`Duration::ZERO`, see [`Ticker::schedule`]; it used to be 20 fps and
+/// every frame while sweeping (`Duration::ZERO`, see [`Ticker::schedule_to`]; it used to be 20 fps and
 /// the band looked choppy), afterwards straight to the next sweep (no frames).
 fn shine_at(elapsed: Duration) -> (Option<f32>, Duration) {
     let ms = elapsed.as_millis() as u64 % SHINE_EVERY;

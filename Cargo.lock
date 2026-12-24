@@ -729,6 +729,7 @@ dependencies = [
  "futures",
  "platform",
  "serde_json",
+ "uuid",
 ]
 
 [[package]]

@@ -307,7 +307,7 @@ impl Workspace {
                                         .text_color(muted)
                                         .child(format!("[Ln {}, Col {}]", p.line + 1, p.character + 1)),
                                 )
-                                .tooltip(this.tooltip(SharedString::from(p.message.clone())))
+                                .tooltip(this.tooltip(SharedString::from(p.message.clone()).into()))
                                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
                                     this.focus_active(window, cx);
                                     this.open_highlighted_location(path.clone(), &range, window, cx);

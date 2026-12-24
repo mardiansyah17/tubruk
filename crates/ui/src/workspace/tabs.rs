@@ -290,7 +290,7 @@ impl Workspace {
         });
         if moving || !self.closed_tabs.is_empty() {
             self.tab_anim_at = Some(now);
-            window.request_animation_frame();
+            self.animate(window);
         } else {
             self.tab_anim_at = None;
         }
@@ -410,7 +410,7 @@ impl Workspace {
             match target {
                 Some((x, w)) => {
                     let g = glides.entry(id).or_insert_with(|| (anim::Tween::new(x, TAB_GLIDE), anim::Tween::new(w, TAB_GLIDE)));
-                    let (x, w) = (g.0.drive(x, false, window), g.1.drive(w, false, window));
+                    let (x, w) = (g.0.drive(x, false, window, &self.frame), g.1.drive(w, false, window, &self.frame));
                     let now = Instant::now();
                     (g.0.is_running(now) || g.1.is_running(now)).then_some((x, w))
                 }
@@ -554,7 +554,7 @@ impl Workspace {
                         .min_w_0()
                         .child(match self.saved_tab.filter(|(id, _)| *id == entity).map(|(_, at)| at.elapsed().as_secs_f32() / SAVED_PULSE.as_secs_f32()) {
                             Some(t) if t < 1. && !cx.reduce_motion() => {
-                                window.request_animation_frame();
+                                self.animate(window);
                                 saved_pulse(&glyph, t, self.color("focusBorder"))
                             }
                             _ => glyph.element(15.),
@@ -563,7 +563,7 @@ impl Workspace {
                         .children(hints[i].clone().map(|h| div().flex_none().max_w(px(160.)).truncate().text_size(px(11.5)).text_color(hint_fg).child(h))),
                 )
                 .child(close)
-                .when(drag.is_none(), |d| d.tooltip(self.tooltip(tooltip)))
+                .when(drag.is_none(), |d| d.tooltip(self.tooltip(tooltip.into())))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -653,7 +653,7 @@ impl Workspace {
             .child(div().flex().flex_none().items_center().gap_1().px_2().h_full().when(previewable, |d| d.child(self.icon_button(
                 ("md-preview", id),
                 Icon::Preview,
-                self.hint(window, "Open Preview", &ShowMarkdownPreview),
+                self.hint("Open Preview", &ShowMarkdownPreview),
                 cx,
                 move |this, window, cx| {
                     this.activate(id, None, window, cx);
@@ -662,7 +662,7 @@ impl Workspace {
             )).child(self.icon_button(
                 ("md-preview-side", id),
                 Icon::Split,
-                self.hint(window, "Open Preview to the Side", &ShowMarkdownPreviewToSide),
+                self.hint("Open Preview to the Side", &ShowMarkdownPreviewToSide),
                 cx,
                 move |this, window, cx| {
                     this.activate(id, None, window, cx);
@@ -671,7 +671,7 @@ impl Workspace {
             ))).when(preview, |d| d.child(self.icon_button(
                 ("md-source", id),
                 Icon::FileCode,
-                self.hint(window, "Show Source", &ShowMarkdownSource),
+                self.hint("Show Source", &ShowMarkdownSource),
                 cx,
                 move |this, window, cx| {
                     this.activate(id, None, window, cx);
@@ -680,7 +680,7 @@ impl Workspace {
             ))).child(self.icon_button(
                 ("claude", id),
                 Icon::ClaudeLogo,
-                self.hint(window, "Open Claude Code", &OpenClaude),
+                self.hint("Open Claude Code", &OpenClaude),
                 cx,
                 move |this, window, cx| {
                     this.activate(id, None, window, cx);
@@ -689,7 +689,7 @@ impl Workspace {
             )).child(self.icon_button(
                 ("codex", id),
                 Icon::Codex,
-                self.hint(window, "Open Codex", &OpenCodex),
+                self.hint("Open Codex", &OpenCodex),
                 cx,
                 move |this, window, cx| {
                     this.activate(id, None, window, cx);
@@ -698,7 +698,7 @@ impl Workspace {
             )).child(self.icon_button(
                 ("gemini", id),
                 Icon::Gemini,
-                self.hint(window, "Open Gemini", &OpenGemini),
+                self.hint("Open Gemini", &OpenGemini),
                 cx,
                 move |this, window, cx| {
                     this.activate(id, None, window, cx);
@@ -707,7 +707,7 @@ impl Workspace {
             )).child(self.icon_button(
                 ("split", id),
                 Icon::Split,
-                self.hint(window, "Split Editor Right", &SplitRight),
+                self.hint("Split Editor Right", &SplitRight),
                 cx,
                 move |this, window, cx| {
                     this.activate(id, None, window, cx);

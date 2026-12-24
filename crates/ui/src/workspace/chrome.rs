@@ -71,8 +71,8 @@ impl Render for NoTooltip {
     }
 }
 
-impl Render for Tooltip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+impl Tooltip {
+    fn card(&self) -> Div {
         div()
             .font_family(self.font.clone())
             .px_2()
@@ -84,6 +84,12 @@ impl Render for Tooltip {
             .text_color(self.fg)
             .text_size(px(12.))
             .shadow_md()
+    }
+}
+
+impl Render for Tooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.card()
             .max_w(px(420.))
             .child(self.text.clone())
             .with_animation(
@@ -94,11 +100,78 @@ impl Render for Tooltip {
     }
 }
 
+/// Tooltip for text of any length: scrolls once it is taller than its share of the window. Mount it with
+/// `hoverable_tooltip`, so the mouse can move into it.
+struct LongTooltip {
+    tip: Tooltip,
+    /// Empty space above and below the card, so it doesn't cover (and take the clicks of) the element.
+    gap: f32,
+}
+
+impl Render for LongTooltip {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        // GPUI opens a tooltip below the mouse or above it: half the window always fits on one side.
+        let height = (window.viewport_size().height / 2. - px(2. * self.gap + 4.)).max(px(60.));
+        div()
+            .py(px(self.gap))
+            .child(self.tip.card().id("long-tooltip").occlude().max_w(px(560.)).max_h(height).overflow_y_scroll().child(self.tip.text.clone()))
+            .with_animation("tooltip-in", Animation::new(Duration::from_millis(140)).with_easing(anim::ease_out_cubic), |d, t| d.opacity(t))
+    }
+}
+
+/// Text of a workspace tooltip. The shortcut of `Action` is looked up when the tooltip opens, not on
+/// every render: a lookup walks the whole keymap, and a frame has dozens of buttons nobody hovers.
+pub(super) enum Tip {
+    Text(SharedString),
+    /// Label, shown as `Label (Shortcut)` when the action has a binding.
+    Action(SharedString, Box<dyn Action>),
+}
+
+impl Tip {
+    fn text(&self, window: &Window) -> SharedString {
+        match self {
+            Tip::Text(text) => text.clone(),
+            Tip::Action(label, action) => hint_text(label, binding_label(window, &**action)),
+        }
+    }
+}
+
+impl<T: Into<SharedString>> From<T> for Tip {
+    fn from(text: T) -> Self {
+        Tip::Text(text.into())
+    }
+}
+
+fn hint_text(label: &SharedString, key: Option<String>) -> SharedString {
+    match key {
+        Some(key) => format!("{label} ({key})").into(),
+        None => label.clone(),
+    }
+}
+
+fn binding_label(window: &Window, action: &dyn Action) -> Option<String> {
+    window
+        .highest_precedence_binding_for_action(action)
+        .map(|b| b.keystrokes().iter().map(|k| key_label(k.inner())).collect::<Vec<_>>().join(" "))
+}
+
 /// Workspace-styled tooltip; also used by other views (Claude tab).
 pub(crate) fn tooltip(text: SharedString, font: SharedString, theme: &theme::Theme) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-    let color = |key: &str| rgba(theme.color(key));
-    let tip = Tooltip { text, font, bg: color("editorWidget.background"), fg: color("foreground"), border: color("widget.border") };
+    let tip = Tooltip::styled(text, font, theme);
     move |_, cx| cx.new(|_| tip.clone()).into()
+}
+
+/// See [`LongTooltip`].
+pub(crate) fn long_tooltip(text: SharedString, font: SharedString, gap: f32, theme: &theme::Theme) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let tip = Tooltip::styled(text, font, theme);
+    move |_, cx| cx.new(|_| LongTooltip { tip: tip.clone(), gap }).into()
+}
+
+impl Tooltip {
+    fn styled(text: SharedString, font: SharedString, theme: &theme::Theme) -> Self {
+        let color = |key: &str| rgba(theme.color(key));
+        Tooltip { text, font, bg: color("editorWidget.background"), fg: color("foreground"), border: color("widget.border") }
+    }
 }
 
 /// `ctrl-shift-p` → `Ctrl+Shift+P`, like shortcut labels in VS Code.
@@ -167,27 +240,22 @@ fn pc_key_label(k: &gpui::Keystroke) -> String {
 impl Workspace {
     /// The shortcut that applies to `action` from the currently focused element.
     pub(super) fn shortcut(&self, window: &Window, action: &dyn Action) -> Option<String> {
-        window
-            .highest_precedence_binding_for_action(action)
-            .map(|b| b.keystrokes().iter().map(|k| key_label(k.inner())).collect::<Vec<_>>().join(" "))
+        binding_label(window, action)
     }
 
-    /// Tooltip text: the label plus its shortcut if there is one.
-    pub(super) fn hint(&self, window: &Window, label: &str, action: &dyn Action) -> SharedString {
-        match self.shortcut(window, action) {
-            Some(key) => format!("{label} ({key})").into(),
-            None => label.to_string().into(),
-        }
+    /// Tooltip text: the label plus the shortcut of `action` if there is one.
+    pub(super) fn hint(&self, label: &'static str, action: &dyn Action) -> Tip {
+        Tip::Action(label.into(), action.boxed_clone())
     }
 
     /// Workspace tooltip. While a right-click menu is open tooltips aren't shown: a tooltip still
     /// waiting out its delay at the right click would appear on top of the menu.
-    pub(super) fn tooltip(&self, text: SharedString) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-        let build = tooltip(text, self.ui_font.clone(), &self.theme);
+    pub(super) fn tooltip(&self, tip: Tip) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+        let base = Tooltip::styled(SharedString::default(), self.ui_font.clone(), &self.theme);
         let menu_open = self.menu_open.clone();
         move |window, cx| match menu_open.get() {
             true => cx.new(|_| NoTooltip).into(),
-            false => build(window, cx),
+            false => cx.new(|_| Tooltip { text: tip.text(window), ..base.clone() }).into(),
         }
     }
 
@@ -196,7 +264,7 @@ impl Workspace {
         &self,
         id: impl Into<ElementId>,
         glyph: Icon,
-        tooltip: SharedString,
+        tooltip: Tip,
         cx: &Context<Self>,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
@@ -207,7 +275,7 @@ impl Workspace {
         &self,
         id: impl Into<ElementId>,
         glyph: impl IntoElement,
-        tooltip: SharedString,
+        tooltip: Tip,
         cx: &Context<Self>,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
@@ -711,7 +779,7 @@ impl Workspace {
             .text_color(self.color("commandCenter.foreground"))
             .child(icon(Icon::Search, 14., self.color("commandCenter.foreground")))
             .child(div().truncate().child(label))
-            .tooltip(self.tooltip(self.hint(window, "Search files", &QuickOpen)))
+            .tooltip(self.tooltip(self.hint("Search files", &QuickOpen)))
             .on_click(cx.listener(|this, _, window, cx| this.quick_open(&QuickOpen, window, cx)));
 
         let fg_hsla: Hsla = fg.into();
@@ -802,7 +870,7 @@ impl Workspace {
                         self.icon_button(
                             "title-sidebar",
                             Icon::Sidebar,
-                            self.hint(window, "Toggle Primary Side Bar", &ToggleSidebar),
+                            self.hint("Toggle Primary Side Bar", &ToggleSidebar),
                             cx,
                             |this, window, cx| this.toggle_sidebar(&ToggleSidebar, window, cx),
                         )
@@ -812,7 +880,7 @@ impl Workspace {
                         self.icon_button(
                             "title-split",
                             Icon::Split,
-                            self.hint(window, "Split Editor Right", &SplitRight),
+                            self.hint("Split Editor Right", &SplitRight),
                             cx,
                             |this, window, cx| this.split(Axis::Horizontal, window, cx),
                         )
@@ -832,7 +900,7 @@ impl Workspace {
     pub(super) fn render_activity_bar(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let item = |id: &'static str,
                     glyph: Icon,
-                    tip: SharedString,
+                    tip: Tip,
                     active: bool,
                     on_click: fn(&mut Self, &mut Window, &mut Context<Self>)| {
             let bright: Hsla = self.color("activityBar.foreground").into();
@@ -928,14 +996,14 @@ impl Workspace {
                     .child(item(
                         "act-explorer",
                         Icon::Files,
-                        self.hint(window, "Explorer", &ShowExplorer),
+                        self.hint("Explorer", &ShowExplorer),
                         on(SidebarView::Explorer),
                         |this, window, cx| this.activity_click(SidebarView::Explorer, window, cx),
                     ))
                     .child(item(
                         "act-search",
                         Icon::Search,
-                        self.hint(window, "Search", &super::FindInFiles),
+                        self.hint("Search", &super::FindInFiles),
                         on(SidebarView::Search),
                         |this, window, cx| this.activity_click(SidebarView::Search, window, cx),
                     ))
@@ -943,7 +1011,7 @@ impl Workspace {
                         item(
                             "act-scm",
                             Icon::Git,
-                            self.hint(window, "Source Control", &super::ShowScm),
+                            self.hint("Source Control", &super::ShowScm),
                             on(SidebarView::Git),
                             |this, window, cx| this.activity_click(SidebarView::Git, window, cx),
                         )
@@ -976,35 +1044,35 @@ impl Workspace {
                     .child(item(
                         "act-debug",
                         Icon::Debug,
-                        self.hint(window, "Run and Debug", &super::ShowDebug),
+                        self.hint("Run and Debug", &super::ShowDebug),
                         on(SidebarView::Debug),
                         |this, window, cx| this.activity_click(SidebarView::Debug, window, cx),
                     ))
                     .child(item(
                         "act-extensions",
                         Icon::Extensions,
-                        self.hint(window, "Extensions", &super::ShowExtensions),
+                        self.hint("Extensions", &super::ShowExtensions),
                         on(SidebarView::Extensions),
                         |this, window, cx| this.activity_click(SidebarView::Extensions, window, cx),
                     ))
                     .child(item(
                         "act-claude",
                         Icon::ClaudeLogo,
-                        self.hint(window, "Claude Code: Sessions", &super::ShowClaudeSessions),
+                        self.hint("Claude Code: Sessions", &super::ShowClaudeSessions),
                         on(SidebarView::Sessions(Agent::Claude)),
                         |this, window, cx| this.activity_click(SidebarView::Sessions(Agent::Claude), window, cx),
                     ))
                     .child(item(
                         "act-codex",
                         Icon::Codex,
-                        self.hint(window, "Codex: Sessions", &super::ShowCodexSessions),
+                        self.hint("Codex: Sessions", &super::ShowCodexSessions),
                         on(SidebarView::Sessions(Agent::Codex)),
                         |this, window, cx| this.activity_click(SidebarView::Sessions(Agent::Codex), window, cx),
                     ))
                     .child(item(
                         "act-gemini",
                         Icon::Gemini,
-                        self.hint(window, "Gemini: Sessions", &super::ShowGeminiSessions),
+                        self.hint("Gemini: Sessions", &super::ShowGeminiSessions),
                         on(SidebarView::Sessions(Agent::Gemini)),
                         |this, window, cx| this.activity_click(SidebarView::Sessions(Agent::Gemini), window, cx),
                     )),
@@ -1017,7 +1085,7 @@ impl Workspace {
                     .child(item(
                         "act-settings",
                         Icon::Settings,
-                        self.hint(window, "Settings", &OpenSettingsUi),
+                        self.hint("Settings", &OpenSettingsUi),
                         false,
                         |this, window, cx| this.open_settings_ui(window, cx),
                     )),
@@ -1493,7 +1561,7 @@ impl Workspace {
         if t >= 1. || old == value || cx.reduce_motion() {
             return number.child(label(value));
         }
-        window.request_animation_frame();
+        self.animate(window);
         let (t, from) = (anim::ease_out_cubic(t), if value > old { line } else { -line });
         number
             .child(div().relative().top(px(from * (1. - t))).child(label(value)))
@@ -1791,7 +1859,13 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{badge_label, command_center_width, mac_key_label, menus_fit, pc_key_label};
+    use super::{badge_label, command_center_width, hint_text, mac_key_label, menus_fit, pc_key_label};
+
+    #[test]
+    fn hint_shows_the_shortcut_only_when_there_is_one() {
+        assert_eq!(hint_text(&"Explorer".into(), Some("Ctrl+Shift+E".into())), "Explorer (Ctrl+Shift+E)");
+        assert_eq!(hint_text(&"Explorer".into(), None), "Explorer");
+    }
 
     #[test]
     fn menus_collapse_when_titlebar_is_narrow() {

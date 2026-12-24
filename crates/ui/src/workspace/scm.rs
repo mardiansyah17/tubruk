@@ -385,6 +385,7 @@ pub(super) struct GitState {
     anchor: Option<(PathBuf, bool)>,
     /// Collapsed folders in the tree view.
     collapsed_dirs: Vec<(Group, PathBuf)>,
+    rows: RefCell<RowsMemo>,
     /// Tree/list view chosen with the button; `None` = `scm.defaultViewMode`.
     tree: Option<bool>,
     /// The repo list is searched again on the next refresh (startup, Refresh, a `.git` folder changed).
@@ -393,6 +394,9 @@ pub(super) struct GitState {
     log_key: Option<(PathBuf, String)>,
     /// Last index blob id per absolute path of open documents.
     index_ids: HashMap<PathBuf, String>,
+    /// Per gitignored top-level folder seen changing (`target/`, ...): whether git tracks files inside it
+    /// anyway. Asked once in the background, forgotten when git state changes (see `git_untouched_by`).
+    pub(super) tracked_in: HashMap<PathBuf, bool>,
     /// Repos already notified about exceeding `git.statusLimit`.
     limit_warned: Vec<PathBuf>,
     /// Last `git status` error already shown: refresh runs on every file change, the same
@@ -437,11 +441,13 @@ impl GitState {
             selection: Vec::new(),
             anchor: None,
             collapsed_dirs: Vec::new(),
+            rows: RefCell::default(),
             tree: None,
             expanded: None,
             rediscover: true,
             log_key: None,
             index_ids: HashMap::new(),
+            tracked_in: HashMap::new(),
             limit_warned: Vec::new(),
             status_error: None,
             host_repos: None,
@@ -484,46 +490,11 @@ impl GitState {
         self.repos.iter().map(|(_, s)| s.entries.len()).sum()
     }
 
-    /// Change list rows: group title then its files (flat, or a tree if `tree`).
+    /// Change list rows of the selected repo (see `change_rows`) with the order of their files,
+    /// rebuilt only when something they are made from differs from the last call.
     /// `untracked` = `git.untrackedChanges`.
-    fn rows(&self, untracked: &str, tree: bool) -> Vec<Row> {
-        let mut rows = Vec::new();
-        for group in [Group::Merge, Group::Staged, Group::Changes, Group::Untracked] {
-            let staged = group == Group::Staged;
-            let entries = self.group_entries(group, untracked);
-            if entries.is_empty() {
-                continue;
-            }
-            rows.push(Row::Header(group, entries.len()));
-            if !tree {
-                rows.extend(entries.into_iter().map(|i| Row::File(i, staged, 0)));
-                continue;
-            }
-            let files: Vec<(usize, &Path)> = entries.iter().map(|&i| (i, self.status().entries[i].path.as_path())).collect();
-            // Contents of collapsed folders are skipped.
-            let mut folded: Option<PathBuf> = None;
-            for (depth, item) in tree_rows(&files) {
-                let path = match &item {
-                    TreeItem::Dir(dir, _) => dir.as_path(),
-                    TreeItem::File(i) => self.status().entries[*i].path.as_path(),
-                };
-                if folded.as_ref().is_some_and(|f| path.starts_with(f)) {
-                    continue;
-                }
-                folded = None;
-                rows.push(match item {
-                    TreeItem::Dir(dir, label) => {
-                        let open = !self.collapsed_dirs.iter().any(|(g, d)| *g == group && *d == dir);
-                        if !open {
-                            folded = Some(dir.clone());
-                        }
-                        Row::Folder(group, dir, label, depth, open)
-                    }
-                    TreeItem::File(i) => Row::File(i, staged, depth),
-                });
-            }
-        }
-        rows
+    fn rows(&self, untracked: &str, tree: bool) -> ChangeList {
+        self.rows.borrow_mut().get(self.selected.as_deref(), &self.status().entries, untracked, tree, &self.collapsed_dirs)
     }
 
     /// Indices of the selected repo's entries that belong to group `group` (`untracked` = `git.untrackedChanges`).
@@ -571,7 +542,7 @@ pub(super) enum Group {
     Untracked,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 enum Row {
     /// (group, file count)
     Header(Group, usize),
@@ -579,6 +550,92 @@ enum Row {
     File(usize, bool, usize),
     /// Folder in the tree view: (group, repo-relative path, label, depth, open)
     Folder(Group, PathBuf, String, usize, bool),
+}
+
+/// Change list rows: group title then its files (flat, or a tree if `tree`).
+/// `untracked` = `git.untrackedChanges`, `collapsed` = folders closed in the tree.
+fn change_rows(entries: &[Entry], untracked: &str, tree: bool, collapsed: &[(Group, PathBuf)]) -> Vec<Row> {
+    let mut rows = Vec::new();
+    for group in [Group::Merge, Group::Staged, Group::Changes, Group::Untracked] {
+        let staged = group == Group::Staged;
+        let members = group_of(entries, group, untracked);
+        if members.is_empty() {
+            continue;
+        }
+        rows.push(Row::Header(group, members.len()));
+        if !tree {
+            rows.extend(members.into_iter().map(|i| Row::File(i, staged, 0)));
+            continue;
+        }
+        let files: Vec<(usize, &Path)> = members.iter().map(|&i| (i, entries[i].path.as_path())).collect();
+        // Contents of collapsed folders are skipped.
+        let mut folded: Option<PathBuf> = None;
+        for (depth, item) in tree_rows(&files) {
+            let path = match &item {
+                TreeItem::Dir(dir, _) => dir.as_path(),
+                TreeItem::File(i) => entries[*i].path.as_path(),
+            };
+            if folded.as_ref().is_some_and(|f| path.starts_with(f)) {
+                continue;
+            }
+            folded = None;
+            rows.push(match item {
+                TreeItem::Dir(dir, label) => {
+                    let open = !collapsed.iter().any(|(g, d)| *g == group && *d == dir);
+                    if !open {
+                        folded = Some(dir.clone());
+                    }
+                    Row::Folder(group, dir, label, depth, open)
+                }
+                TreeItem::File(i) => Row::File(i, staged, depth),
+            });
+        }
+    }
+    rows
+}
+
+/// Change list rows, and the displayed files in order (path, staged side) for Shift+click.
+type ChangeList = (Rc<Vec<Row>>, Rc<Vec<(PathBuf, bool)>>);
+
+/// The change list as last built, with everything it was built from: Source Control is drawn on
+/// every `Workspace` render, the tree of a large change list is not cheap to arrange, and comparing
+/// the inputs can't go stale the way invalidating at every place that touches them could.
+#[derive(Default)]
+struct RowsMemo {
+    root: Option<PathBuf>,
+    entries: Vec<Entry>,
+    untracked: String,
+    tree: bool,
+    collapsed: Vec<(Group, PathBuf)>,
+    rows: Rc<Vec<Row>>,
+    /// Displayed files in order (path, staged side), for Shift+click.
+    order: Rc<Vec<(PathBuf, bool)>>,
+}
+
+impl RowsMemo {
+    fn get(&mut self, root: Option<&Path>, entries: &[Entry], untracked: &str, tree: bool, collapsed: &[(Group, PathBuf)]) -> ChangeList {
+        let same = self.root.as_deref() == root && self.entries == entries && self.untracked == untracked && self.tree == tree && self.collapsed == collapsed;
+        if !same {
+            let rows = change_rows(entries, untracked, tree, collapsed);
+            let order = rows
+                .iter()
+                .filter_map(|r| match r {
+                    Row::File(i, staged, _) => Some((entries[*i].path.clone(), *staged)),
+                    _ => None,
+                })
+                .collect();
+            *self = Self {
+                root: root.map(Path::to_path_buf),
+                entries: entries.to_vec(),
+                untracked: untracked.to_string(),
+                tree,
+                collapsed: collapsed.to_vec(),
+                rows: Rc::new(rows),
+                order: Rc::new(order),
+            };
+        }
+        (self.rows.clone(), self.order.clone())
+    }
 }
 
 /// Indices of `entries` that belong to group `group` (`untracked` = `git.untrackedChanges`).
@@ -899,6 +956,34 @@ impl Workspace {
         self.git.rediscover |= paths.iter().any(|p| {
             p.ancestors().any(|a| a.file_name().is_some_and(|n| n == ".git") && a.parent().is_some_and(|root| !known(root) || !a.exists()))
         });
+    }
+
+    /// Changes confined to the gitignored top-level folders `dirs` (a build writing `target/`) can't
+    /// alter any status: no repo lives inside them and git tracks nothing there. A folder not asked
+    /// about yet counts as touching git this time, and is looked up in the background for the next.
+    pub(super) fn git_untouched_by(&mut self, dirs: &[PathBuf], cx: &mut Context<Self>) -> bool {
+        let mut untouched = true;
+        for dir in dirs {
+            if self.git.repos.iter().any(|(r, _)| r.root.starts_with(dir)) {
+                return false;
+            }
+            let Some((repo, _)) = self.git.repo_for(dir) else { continue };
+            match self.git.tracked_in.get(dir) {
+                Some(tracked) => untouched &= !tracked,
+                None => {
+                    untouched = false;
+                    let (repo, dir) = (repo.clone(), dir.clone());
+                    cx.spawn(async move |this, cx| {
+                        let Ok(rel) = dir.strip_prefix(&repo.root).map(Path::to_path_buf) else { return };
+                        // On failure the folder stays unknown: its changes keep refreshing git.
+                        let Ok(tracked) = cx.background_executor().spawn(async move { repo.tracks_any(&rel) }).await else { return };
+                        this.update(cx, |this, _| _ = this.git.tracked_in.insert(dir, tracked)).ok();
+                    })
+                    .detach();
+                }
+            }
+        }
+        untouched
     }
 
     /// Move the git command log to the Output tab.
@@ -2537,12 +2622,12 @@ impl Workspace {
             Section::Changes,
             self.section_header(Section::Changes, "Changes", changes_actions, cx),
             || {
-                let rows = self.git.rows(&self.settings.git_untracked, tree);
+                let (rows, order) = self.git.rows(&self.settings.git_untracked, tree);
                 let list = uniform_list(
                     "scm-changes",
                     rows.len(),
                     cx.processor(move |this, range: Range<usize>, _, cx| {
-                        range.map(|i| this.render_scm_row(rows[i].clone(), i, &rows, cx)).collect()
+                        range.map(|i| this.render_scm_row(rows[i].clone(), i, &order, cx)).collect()
                     }),
                 )
                 .flex_1();
@@ -2854,7 +2939,7 @@ impl Workspace {
             })
     }
 
-    fn render_scm_row(&self, row: Row, i: usize, rows: &[Row], cx: &Context<Self>) -> AnyElement {
+    fn render_scm_row(&self, row: Row, i: usize, order: &Rc<Vec<(PathBuf, bool)>>, cx: &Context<Self>) -> AnyElement {
         let muted = self.color("descriptionForeground");
         let pressed = self.color("list.inactiveSelectionBackground");
         let untracked = self.settings.git_untracked.clone();
@@ -2989,14 +3074,7 @@ impl Workspace {
                         }));
                     }
                 }
-                // Order of the displayed files, for Shift+click.
-                let order: Vec<(PathBuf, bool)> = rows
-                    .iter()
-                    .filter_map(|r| match r {
-                        Row::File(i, staged, _) => Some((self.git.status().entries.get(*i)?.path.clone(), *staged)),
-                        _ => None,
-                    })
-                    .collect();
+                let order = order.clone();
                 let menu_key = key.clone();
                 let recorder = {
                     let (bounds, key) = (self.git.bounds.clone(), key.clone());
@@ -3352,6 +3430,37 @@ mod tests {
             changes,
             [(Change::Renamed, Some(PathBuf::from("old.rs"))), (Change::Modified, None), (Change::Added, None)]
         );
+    }
+
+    #[test]
+    fn change_rows_are_rebuilt_only_when_their_inputs_differ() {
+        use super::{Change, Entry, Group, Path, PathBuf, Rc, RowsMemo, change_rows};
+        let entry = |path: &str, staged: bool| Entry {
+            path: path.into(),
+            orig: None,
+            staged: staged.then_some(Change::Modified),
+            unstaged: (!staged).then_some(Change::Modified),
+        };
+        let mut entries = vec![entry("src/a.rs", true), entry("src/b.rs", false), entry("c.rs", false)];
+        let mut memo = RowsMemo::default();
+        let root = Path::new("/repo");
+        let (rows, order) = memo.get(Some(root), &entries, "mixed", true, &[]);
+        assert_eq!(*rows, change_rows(&entries, "mixed", true, &[]));
+        assert_eq!(*order, [("src/a.rs".into(), true), ("src/b.rs".into(), false), ("c.rs".into(), false)]);
+        // Same inputs: the same list, not a new one.
+        assert!(Rc::ptr_eq(&rows, &memo.get(Some(root), &entries, "mixed", true, &[]).0));
+        // Each input on its own gives a new list.
+        let collapsed = [(Group::Changes, PathBuf::from("src"))];
+        let (folded, order) = memo.get(Some(root), &entries, "mixed", true, &collapsed);
+        assert_eq!(*folded, change_rows(&entries, "mixed", true, &collapsed));
+        assert_eq!(*order, [("src/a.rs".into(), true), ("c.rs".into(), false)]);
+        let flat = memo.get(Some(root), &entries, "mixed", false, &collapsed).0;
+        assert_eq!(*flat, change_rows(&entries, "mixed", false, &collapsed));
+        entries[2].staged = Some(Change::Modified);
+        let staged = memo.get(Some(root), &entries, "mixed", false, &collapsed).0;
+        assert_eq!(*staged, change_rows(&entries, "mixed", false, &collapsed));
+        assert_ne!(staged, flat);
+        assert!(!Rc::ptr_eq(&staged, &memo.get(Some(Path::new("/other")), &entries, "mixed", false, &collapsed).0));
     }
 
     #[test]

@@ -1089,7 +1089,7 @@ impl Workspace {
             let button_bg = self.color("button.background");
             let button_fg = self.color("button.foreground");
             let hover = self.color("button.hoverBackground");
-            let hint = self.hint(window, "Run and Debug", &super::DebugStart);
+            let hint = self.hint("Run and Debug", &super::DebugStart);
             div()
                 .flex()
                 .flex_col()
@@ -1152,7 +1152,7 @@ impl Workspace {
     }
 
     /// Start button, launch.json configuration dropdown, and the open launch.json button.
-    fn render_config_bar(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
+    fn render_config_bar(&self, _: &Window, cx: &Context<Self>) -> impl IntoElement {
         let d = &self.debug;
         let name = d.configs.get(d.selected).map_or_else(String::new, |c| c.name.clone());
         let start_fg = self.color("debugIcon.startForeground");
@@ -1195,7 +1195,7 @@ impl Workspace {
             )
             .with_priority(2)
         });
-        let start_hint = self.hint(window, "Start Debugging", &super::DebugStart);
+        let start_hint = self.hint("Start Debugging", &super::DebugStart);
         div()
             .flex()
             .flex_none()
@@ -1392,11 +1392,11 @@ impl Workspace {
     }
 
     /// Debug toolbar floating above the editor area while there is a session.
-    pub(super) fn render_debug_toolbar(&self, window: &Window, cx: &Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_debug_toolbar(&self, _: &Window, cx: &Context<Self>) -> Option<AnyElement> {
         let session = self.debug.session.as_ref()?;
         let stopped = session.state == RunState::Stopped;
         let hover = self.color("toolbar.hoverBackground");
-        let button = |id: &'static str, glyph: Icon, color: &str, tip: SharedString, enabled: bool, run: fn(&mut Self, &mut Window, &mut Context<Self>)| {
+        let button = |id: &'static str, glyph: Icon, color: &str, tip: super::chrome::Tip, enabled: bool, run: fn(&mut Self, &mut Window, &mut Context<Self>)| {
             div()
                 .id(id)
                 .flex()
@@ -1413,14 +1413,14 @@ impl Workspace {
                 })
         };
         let continue_or_pause = match stopped {
-            true => button("debug-continue", Icon::Continue, "debugIcon.continueForeground", self.hint(window, "Continue", &super::DebugContinue), true, |this, _, cx| {
+            true => button("debug-continue", Icon::Continue, "debugIcon.continueForeground", self.hint("Continue", &super::DebugContinue), true, |this, _, cx| {
                 this.debug_step(Step::Continue, cx)
             }),
             false => button(
                 "debug-pause",
                 Icon::Pause,
                 "debugIcon.continueForeground",
-                self.hint(window, "Pause", &super::DebugPause),
+                self.hint("Pause", &super::DebugPause),
                 session.state == RunState::Running,
                 |this, _, cx| this.debug_step(Step::Pause, cx),
             ),
@@ -1438,19 +1438,19 @@ impl Workspace {
             .bg(self.color("debugToolBar.background"))
             .shadow_md()
             .child(continue_or_pause)
-            .child(button("debug-step-over", Icon::StepOver, "debugIcon.continueForeground", self.hint(window, "Step Over", &super::DebugStepOver), stopped, |this, _, cx| {
+            .child(button("debug-step-over", Icon::StepOver, "debugIcon.continueForeground", self.hint("Step Over", &super::DebugStepOver), stopped, |this, _, cx| {
                 this.debug_step(Step::Over, cx)
             }))
-            .child(button("debug-step-into", Icon::StepInto, "debugIcon.continueForeground", self.hint(window, "Step Into", &super::DebugStepInto), stopped, |this, _, cx| {
+            .child(button("debug-step-into", Icon::StepInto, "debugIcon.continueForeground", self.hint("Step Into", &super::DebugStepInto), stopped, |this, _, cx| {
                 this.debug_step(Step::Into, cx)
             }))
-            .child(button("debug-step-out", Icon::StepOut, "debugIcon.continueForeground", self.hint(window, "Step Out", &super::DebugStepOut), stopped, |this, _, cx| {
+            .child(button("debug-step-out", Icon::StepOut, "debugIcon.continueForeground", self.hint("Step Out", &super::DebugStepOut), stopped, |this, _, cx| {
                 this.debug_step(Step::Out, cx)
             }))
-            .child(button("debug-restart", Icon::Restart, "debugIcon.restartForeground", self.hint(window, "Restart", &super::DebugRestart), true, |this, window, cx| {
+            .child(button("debug-restart", Icon::Restart, "debugIcon.restartForeground", self.hint("Restart", &super::DebugRestart), true, |this, window, cx| {
                 this.debug_restart(window, cx)
             }))
-            .child(button("debug-stop", Icon::Stop, "debugIcon.stopForeground", self.hint(window, "Stop", &super::DebugStop), true, |this, _, cx| {
+            .child(button("debug-stop", Icon::Stop, "debugIcon.stopForeground", self.hint("Stop", &super::DebugStop), true, |this, _, cx| {
                 this.debug_stop(cx)
             }))
             .with_animation(

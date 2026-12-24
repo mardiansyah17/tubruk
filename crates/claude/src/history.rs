@@ -2,8 +2,10 @@
 //! under `CLAUDE_CONFIG_DIR`). The format is internal like the protocol, so reading is tolerant:
 //! unknown lines are skipped.
 
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 use std::time::SystemTime;
 
 use agent_protocol::{Event, SessionInfo};
@@ -90,21 +92,41 @@ fn delete_in(dir: &Path, id: &str) -> io::Result<()> {
 
 fn list_in(dir: Option<PathBuf>, limit: usize) -> Vec<SessionInfo> {
     let Some(entries) = dir.and_then(|d| std::fs::read_dir(d).ok()) else { return Vec::new() };
-    let mut files: Vec<(SystemTime, PathBuf)> = entries
+    let mut files: Vec<(SystemTime, u64, PathBuf)> = entries
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|e| e == "jsonl"))
-        .filter_map(|p| Some((p.metadata().ok()?.modified().ok()?, p)))
+        .filter_map(|p| {
+            let meta = p.metadata().ok()?;
+            Some((meta.modified().ok()?, meta.len(), p))
+        })
         .collect();
     files.sort_by_key(|f| std::cmp::Reverse(f.0));
     files
         .into_iter()
-        .filter_map(|(modified, path)| {
-            let text = std::fs::read_to_string(&path).ok()?;
-            Some(SessionInfo { id: path.file_stem()?.to_string_lossy().into(), title: title(&text)?, modified })
+        .filter_map(|(modified, len, path)| {
+            let title = cached_title(&path, (modified, len), || title(&std::fs::read_to_string(&path).ok()?))?;
+            Some(SessionInfo { id: path.file_stem()?.to_string_lossy().into(), title, modified })
         })
         .take(limit)
         .collect()
+}
+
+/// Title of the transcript at `path`, read (`read`) only if the file changed (`stamp`: modification time
+/// and size) since it was last asked for: the session lists are reloaded often, and a transcript can be
+/// tens of MB.
+// ponytail: entries of deleted transcripts stay until the editor closes (a path and a title each).
+fn cached_title(path: &Path, stamp: (SystemTime, u64), read: impl FnOnce() -> Option<String>) -> Option<String> {
+    type Titles = HashMap<PathBuf, ((SystemTime, u64), Option<String>)>;
+    static TITLES: LazyLock<Mutex<Titles>> = LazyLock::new(Default::default);
+    let lock = || TITLES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, title)) = lock().get(path).filter(|(s, _)| *s == stamp) {
+        return title.clone();
+    }
+    // Not locked while reading: lists of several projects load at the same time.
+    let title = read();
+    lock().insert(path.to_path_buf(), (stamp, title.clone()));
+    title
 }
 
 /// Contents of session `id` as events, ready to display like an ongoing conversation.
@@ -342,6 +364,26 @@ mod tests {
         assert_eq!(parent_in(&text, "u1"), Some(Some("a1".into())));
         assert_eq!(parent_in(&text, "u0"), Some(None), "first message: no parent");
         assert_eq!(parent_in(&text, "nope"), None);
+    }
+
+    #[test]
+    fn title_is_read_again_only_when_the_file_changed() {
+        let path = std::env::temp_dir().join(format!("tubruk-title-cache-{}.jsonl", std::process::id()));
+        let now = SystemTime::now();
+        let reads = std::cell::Cell::new(0);
+        let get = |stamp, title: Option<&str>| {
+            cached_title(&path, stamp, || {
+                reads.set(reads.get() + 1);
+                title.map(str::to_string)
+            })
+        };
+        assert_eq!(get((now, 10), Some("A")).as_deref(), Some("A"));
+        assert_eq!(get((now, 10), Some("unread")).as_deref(), Some("A"));
+        assert_eq!(get((now, 25), Some("B")).as_deref(), Some("B"), "the file grew");
+        // A session without a user message has no title: remembered too, until it gets one.
+        assert_eq!(get((now + std::time::Duration::from_secs(1), 25), None), None);
+        assert_eq!(get((now + std::time::Duration::from_secs(1), 25), Some("unread")), None);
+        assert_eq!(reads.get(), 3);
     }
 
     #[test]

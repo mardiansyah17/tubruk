@@ -448,6 +448,15 @@ impl Explorer {
     }
 }
 
+/// Sets its flag when dropped.
+struct StopOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 pub(super) struct ProjectSearch {
     pub(super) query: Entity<EditorView>,
     pub(super) replace: Entity<EditorView>,
@@ -560,7 +569,10 @@ impl Workspace {
         search.status = "Searching…".into();
         search.task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(150)).await;
-            let results = cx.background_executor().spawn(async move { project.search(&query, SEARCH_LIMIT) }).await;
+            // Dropping this task (a newer query, or the search cleared) also stops the scan it started.
+            let stop = StopOnDrop(Default::default());
+            let cancel = stop.0.clone();
+            let results = cx.background_executor().spawn(async move { project.search(&query, SEARCH_LIMIT, &cancel) }).await;
             this.update(cx, |this, cx| this.set_search_results(results, cx)).ok();
         }));
         cx.notify();
@@ -822,7 +834,7 @@ impl Workspace {
                 let swell = this.explorer.drop_target.as_ref().map_or(0., |(_, since)| {
                     let t = since.elapsed().as_secs_f32() / 0.2;
                     if t < 1. && !cx.reduce_motion() {
-                        window.request_animation_frame();
+                        this.animate(window);
                     }
                     if cx.reduce_motion() { 1. } else { anim::ease_out_back(t) }
                 });
@@ -1396,7 +1408,7 @@ impl Workspace {
         }
         let Some(slide) = &self.explorer.slide else { return };
         if slide.start.elapsed() < FOLDER_SLIDE {
-            return window.request_animation_frame();
+            return self.animate(window);
         }
         if let Some(project) = &self.project {
             self.explorer.settle(project);

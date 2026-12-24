@@ -292,10 +292,10 @@ impl Workspace {
                     .when_some(status_accent, |d, t| d.rounded_sm().bg(self.color("toolbar.activeBackground").opacity(t)))
                     .child(status),
             )
-            .child(self.icon_button_with("prev", step_icon(false), self.hint(window, "Previous", &FindPrevious), cx, |this, window, cx| {
+            .child(self.icon_button_with("prev", step_icon(false), self.hint("Previous", &FindPrevious), cx, |this, window, cx| {
                 this.find_step(false, window, cx)
             }))
-            .child(self.icon_button_with("next", step_icon(true), self.hint(window, "Next", &FindNext), cx, |this, window, cx| {
+            .child(self.icon_button_with("next", step_icon(true), self.hint("Next", &FindNext), cx, |this, window, cx| {
                 this.find_step(true, window, cx)
             }))
             .child(self.icon_button("close", Icon::X, "Close (Escape)".into(), cx, |this, window, cx| this.close_find(window, cx)));
@@ -306,7 +306,7 @@ impl Workspace {
             .gap_1()
             .pl(px(30.))
             .child(self.input_box(&find.replace, window, cx))
-            .child(self.icon_button("replace-one", Icon::Replace, self.hint(window, "Replace", &ReplaceOne), cx, |this, _, cx| {
+            .child(self.icon_button("replace-one", Icon::Replace, self.hint("Replace", &ReplaceOne), cx, |this, _, cx| {
                 this.replace_one(cx)
             }))
             .child(self.button("replace-all", "All", false, cx, |this, _, cx| this.replace_all(cx)));

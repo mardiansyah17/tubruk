@@ -34,7 +34,7 @@ mod timeline;
 mod update;
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long to wait for formatting before the file is saved anyway (`editor.formatOnSave`), like
 /// VS Code's built-in `editor.formatOnSaveTimeout`.
@@ -72,7 +72,7 @@ use crate::anim::{self, Tween};
 use editor::{Buffer, Editor, Query};
 use find::FindBar;
 use language::{GoTo, Lsp};
-pub(crate) use chrome::tooltip;
+pub(crate) use chrome::{long_tooltip, tooltip};
 pub(crate) use picker::match_ranges;
 pub(crate) use sidebar::plural;
 pub(crate) use semantic::semantic_scopes;
@@ -292,6 +292,14 @@ impl SearchOptions {
 
 /// Minimum size of one pane while a split border is dragged (px).
 const MIN_PANE_SIZE: f32 = 120.;
+/// Longest time the per-render syncing (language servers, blame, diffs, ...) is skipped while frames only animate.
+const SYNC_GAP: Duration = Duration::from_millis(250);
+
+/// Whether this render runs the syncing: always when `Workspace` was notified (`fresh`); frames that only
+/// animate skip it, but not for longer than [`SYNC_GAP`], so a change that didn't notify is still picked up.
+fn sync_due(fresh: bool, since_last: Duration) -> bool {
+    fresh || since_last > SYNC_GAP
+}
 /// How long the sidebar and bottom panel take to slide in/out.
 const DRAWER: Duration = Duration::from_millis(220);
 
@@ -653,6 +661,10 @@ pub struct Workspace {
     picker_tick: anim::Ticker,
     /// Tick of the occasional shine of the New session button in the agent sessions side bar ([`anim::shine`]).
     shine_tick: anim::Ticker,
+    /// Target of animation ticks drawn by `Workspace` itself (picker edge, sliding side bars, tab
+    /// glide, ...): waking this empty child redraws the window without setting `changed`, so pane
+    /// contents stay cached during those frames.
+    frame: Entity<crate::agent_view::Pulse>,
     lsp: Lsp,
     git: scm::GitState,
     debug: debug::DebugState,
@@ -672,6 +684,8 @@ pub struct Workspace {
     changed: bool,
     /// Copy of `changed` for rendering this frame (`render_pane` etc. only borrow `&self`).
     fresh: bool,
+    /// When the syncing in `render` last ran (see [`sync_due`]).
+    synced_at: Instant,
 }
 
 /// Open a new workspace window containing `paths` (files become tabs, folders a project). Settings,
@@ -910,6 +924,7 @@ impl Workspace {
             tab_glide: Default::default(),
             picker_tick: Default::default(),
             shine_tick: Default::default(),
+            frame: cx.new(|_| crate::agent_view::Pulse),
             lsp,
             git,
             debug,
@@ -919,6 +934,7 @@ impl Workspace {
             media,
             changed: true,
             fresh: true,
+            synced_at: Instant::now(),
         };
         cx.observe_self(|this, _| this.changed = true).detach();
         this.init_extensions(extensions);
@@ -1677,12 +1693,24 @@ impl Workspace {
     // project folder are not watched.
     fn files_changed(&mut self, paths: Vec<PathBuf>, created: &[PathBuf], cx: &mut Context<Self>) {
         self.reload_settings_if_changed(&paths, cx);
-        self.files_cache = None;
-        self.symbol_index = None;
+        // A build writing into a gitignored folder (`target/`, `node_modules/`) changes neither the
+        // file list nor, unless git tracks files there, any status: the next Ctrl+P doesn't walk the
+        // disk again and no `git` processes are started for it.
+        let ignored = self.project.as_ref().and_then(|p| p.ignored_top_dirs(&paths));
+        if ignored.is_none() {
+            self.files_cache = None;
+            self.symbol_index = None;
+            // Anything in `.git` may change what is tracked.
+            if paths.iter().any(|p| p.components().any(|c| c.as_os_str() == ".git")) {
+                self.git.tracked_in.clear();
+            }
+        }
         self.debug_files_changed(&paths);
         self.lsp_files_changed(&paths, created);
         self.git_paths_changed(&paths);
-        self.refresh_git(Duration::from_millis(300), cx);
+        if !ignored.is_some_and(|dirs| self.git_untouched_by(&dirs, cx)) {
+            self.refresh_git(Duration::from_millis(300), cx);
+        }
         if let Some(project) = &self.project {
             self.explorer.paths_changed(project, &paths);
         }
@@ -2703,6 +2731,13 @@ impl Workspace {
     }
 }
 
+impl Workspace {
+    /// Ask for the next frame of an animation drawn by `Workspace` itself, without marking it `changed`.
+    fn animate(&self, window: &Window) {
+        anim::next_frame(window, &self.frame);
+    }
+}
+
 impl Focusable for Workspace {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         let pane = self.pane(self.active);
@@ -2715,11 +2750,11 @@ impl Render for Workspace {
         self.fresh = std::mem::take(&mut self.changed);
         // The picker's ember edge moves while it is open.
         match self.picker.is_some() && !cx.reduce_motion() {
-            true => self.picker_tick.schedule(anim::AMBIENT_FRAME, window, cx),
+            true => self.picker_tick.schedule_to(anim::AMBIENT_FRAME, self.frame.downgrade(), window, cx),
             false => self.picker_tick.stop(),
         }
         match self.sidebar_open > 0. && matches!(self.sidebar_view, SidebarView::Sessions(_)) && !cx.reduce_motion() {
-            true => self.shine_tick.schedule(anim::shine().1, window, cx),
+            true => self.shine_tick.schedule_to(anim::shine().1, self.frame.downgrade(), window, cx),
             false => self.shine_tick.stop(),
         }
         // Refilled by each `card` drawn in this frame.
@@ -2727,26 +2762,29 @@ impl Render for Workspace {
         crate::pets::clear_solids(window);
         // Rendering happens whenever a view changes, so this is where document changes
         // are forwarded to language servers.
-        self.sync_lsp(cx);
-        self.sync_lsp_decorations(cx);
-        // The peek of an editor that is no longer active (switched tab/pane) is closed.
-        if self.peek.as_ref().is_some_and(|p| Some(&p.source) != self.active_view().as_ref()) {
-            self.peek = None;
+        if sync_due(self.fresh, self.synced_at.elapsed()) {
+            self.synced_at = Instant::now();
+            self.sync_lsp(cx);
+            self.sync_lsp_decorations(cx);
+            // The peek of an editor that is no longer active (switched tab/pane) is closed.
+            if self.peek.as_ref().is_some_and(|p| Some(&p.source) != self.active_view().as_ref()) {
+                self.peek = None;
+            }
+            self.sync_blame(cx);
+            self.sync_timeline(cx);
+            self.sync_explorer_reveal(cx);
+            self.sync_diffs(cx);
+            self.unload_hidden_images(cx);
+            self.sync_debug_views(cx);
+            self.sync_claude_context(cx);
+            self.autosave_on_focus_change(cx);
         }
-        self.sync_blame(cx);
-        self.sync_timeline(cx);
-        self.sync_explorer_reveal(cx);
         self.step_explorer(window, cx);
-        self.sync_diffs(cx);
-        self.unload_hidden_images(cx);
-        self.sync_debug_views(cx);
-        self.sync_claude_context(cx);
-        self.autosave_on_focus_change(cx);
         self.step_tab_animation(window);
         let reduce = cx.reduce_motion();
-        self.sidebar_open = self.sidebar_anim.drive(if self.sidebar_visible { 1. } else { 0. }, reduce, window);
-        self.panel_open = self.panel_anim.drive(if self.panel.visible { 1. } else { 0. }, reduce, window);
-        self.dock_open = self.dock_anim.drive(if self.dock_visible { 1. } else { 0. }, reduce, window);
+        self.sidebar_open = self.sidebar_anim.drive(if self.sidebar_visible { 1. } else { 0. }, reduce, window, &self.frame);
+        self.panel_open = self.panel_anim.drive(if self.panel.visible { 1. } else { 0. }, reduce, window, &self.frame);
+        self.dock_open = self.dock_anim.drive(if self.dock_visible { 1. } else { 0. }, reduce, window, &self.frame);
         // While dragging, the cursor stays the same even if the mouse leaves its handle.
         let drag_cursor = if self.tab_drag.as_ref().is_some_and(|d| d.moved) {
             Some(CursorStyle::ClosedHand)
@@ -3061,6 +3099,8 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &ToggleAuxiliaryBar, window, cx| this.toggle_claude_sidebar(window, cx)))
             .when(self.title_bar.custom, |d| d.child(self.render_title_bar(window, cx)))
+            // Animation tick target (`frame`); takes no space.
+            .child(div().absolute().child(self.frame.clone()))
             .child(self.render_body(window, cx))
             .when(self.settings.status_bar_visible, |d| d.child(status_bar))
             .when_some(settings_ui_exit, |d, exit| d.child(gpui::deferred(self.render_settings_ui(exit, window, cx)).with_priority(1)))
@@ -3106,6 +3146,13 @@ fn window_title(file: Option<String>, project: Option<String>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn animation_frames_skip_syncing_but_not_for_long() {
+        assert!(sync_due(true, Duration::ZERO));
+        assert!(!sync_due(false, Duration::from_millis(16)));
+        assert!(sync_due(false, SYNC_GAP + Duration::from_millis(1)));
+    }
 
     #[test]
     fn toasts_dedupe_and_cap() {

@@ -1311,17 +1311,65 @@ impl DisplayLine {
     }
 }
 
-/// Highlight cache key (`EditorView::spans`): text version, language, and char range of each
-/// group of visible lines.
 type Spans = Rc<Vec<(Range<usize>, &'static str)>>;
 
-#[derive(PartialEq)]
-struct SpansKey {
-    version: u64,
-    language: Option<&'static str>,
-    /// The tree is still being parsed on another thread (empty highlight): don't reuse once the tree is installed.
-    pending: bool,
-    groups: Vec<Range<usize>>,
+/// Lines per block of the highlight cache.
+const SPAN_BLOCK: usize = 64;
+/// Blocks kept before the ones no longer on screen are dropped.
+const SPAN_BLOCKS_KEPT: usize = 64;
+
+/// Highlight cache (`EditorView::spans`): spans per block of `SPAN_BLOCK` lines, so scrolling only
+/// queries tree-sitter for blocks that come into view, and the text, the minimap, and sticky
+/// headers share them. A span crossing a block edge comes back as two spans of the same scope.
+#[derive(Default)]
+struct SpanCache {
+    /// What the blocks were computed for: text version, language, and whether the tree was still being
+    /// parsed on another thread (empty highlight: not reused once the tree is installed).
+    key: Option<(u64, Option<&'static str>, bool)>,
+    blocks: HashMap<usize, Spans>,
+    /// The joined blocks last asked for, per user (`TEXT_SPANS`, ...): a frame that needs the same
+    /// blocks again copies nothing.
+    joined: [Option<(Vec<usize>, Spans)>; 3],
+}
+
+const TEXT_SPANS: usize = 0;
+const MINIMAP_SPANS: usize = 1;
+const STICKY_SPANS: usize = 2;
+
+impl SpanCache {
+    /// Spans of the blocks containing `lines` (ascending), in order.
+    fn get(&mut self, editor: &Editor, lines: &[usize], user: usize) -> Spans {
+        let key = (editor.version(), editor.language().map(|l| l.name), editor.parse_pending());
+        if self.key != Some(key) {
+            *self = Self { key: Some(key), ..Self::default() };
+        }
+        let mut blocks: Vec<usize> = lines.iter().map(|line| line / SPAN_BLOCK).collect();
+        blocks.dedup();
+        if let Some((b, spans)) = &self.joined[user]
+            && *b == blocks
+        {
+            return spans.clone();
+        }
+        let buffer = editor.buffer();
+        let last = buffer.len_lines().saturating_sub(1);
+        let mut joined = Vec::new();
+        for &block in &blocks {
+            let spans = self.blocks.entry(block).or_insert_with(|| {
+                // Up to the start of the next block, so the blocks leave no gap at the line break.
+                let next = (block + 1) * SPAN_BLOCK;
+                let end = if next <= last { buffer.line_start(next) } else { buffer.len_chars() };
+                Rc::new(editor.highlights(buffer.line_start(block * SPAN_BLOCK)..end))
+            });
+            joined.extend_from_slice(spans);
+        }
+        let joined = Rc::new(joined);
+        self.joined[user] = Some((blocks, joined.clone()));
+        if self.blocks.len() > SPAN_BLOCKS_KEPT {
+            let used: HashSet<usize> = self.joined.iter().flatten().flat_map(|(b, _)| b.iter().copied()).collect();
+            self.blocks.retain(|block, _| used.contains(block));
+        }
+        joined
+    }
 }
 
 struct VisibleLine {
@@ -1513,9 +1561,9 @@ pub struct EditorView {
     scroll_anim: Cell<Option<Tween>>,
     /// Length of the longest line (chars) for that text version: the horizontal scrollbar length.
     longest: Cell<Option<(u64, usize)>>,
-    /// Highlights of the visible lines from the last frame (text, minimap): cursor blinks, cursor movement, and
+    /// Highlights of the lines on screen (text, minimap, sticky headers): cursor blinks, cursor movement, and
     /// hover don't query tree-sitter again (±3 ms per 60 lines).
-    spans: [RefCell<Option<(SpansKey, Spans)>>; 2],
+    spans: RefCell<SpanCache>,
     /// Word wrap break points per line (`RefCell`: measured in prepaint, which only borrows the view).
     wrap: RefCell<wrap::WrapCache>,
     /// Top line (fractional) waiting to be restored at the next layout, once the word wrap break
@@ -2610,11 +2658,12 @@ impl EditorView {
     }
 
     /// Document lines that are roughly visible (from the scroll position; before the first draw
-    /// assumed to be 80 lines tall).
-    pub(crate) fn visible_lines(&self) -> Range<usize> {
+    /// assumed to be 80 lines tall). Word wrap is taken for the current text: `Editor` drops its break
+    /// points on every edit until the next render, and without them display rows would be read as lines.
+    pub(crate) fn visible_lines(&self, cx: &App) -> Range<usize> {
         let lh = self.line_height();
         let height = self.layout.as_ref().map_or(lh * 80., |l| l.bounds.size.height);
-        let map = self.rows();
+        let map = self.rows_from(DisplayMap { folds: self.editor.fold_map(), wraps: self.current_wraps(cx) });
         let total = self.editor.buffer().len_lines();
         let first = (self.scroll.y / lh).floor().max(0.) as usize;
         let rows = (height / lh).ceil() as usize + 1;
@@ -4450,20 +4499,9 @@ impl Element for EditorElement {
         let indices: Vec<usize> = text_rows.iter().map(|(line, ..)| *line).collect();
         let line_end = |line: usize| buffer.line_start(line) + buffer.line_len(line);
 
-        // Highlight per group of contiguous lines, so fold contents aren't queried too.
-        let spans_for = |indices: &[usize], cache: &RefCell<Option<(SpansKey, Spans)>>| -> Spans {
-            let groups = indices.chunk_by(|a, b| b == &(a + 1)).map(|g| buffer.line_start(g[0])..line_end(g[g.len() - 1])).collect();
-            let key = SpansKey { version: view.editor.version(), language: view.editor.language().map(|l| l.name), pending: view.editor.parse_pending(), groups };
-            if let Some((k, spans)) = &*cache.borrow()
-                && *k == key
-            {
-                return spans.clone();
-            }
-            let spans: Spans = Rc::new(key.groups.iter().flat_map(|r| view.editor.highlights(r.clone())).collect());
-            *cache.borrow_mut() = Some((key, spans.clone()));
-            spans
-        };
-        let spans = spans_for(&indices, &view.spans[0]);
+        // Highlights of the blocks the lines are in, so the contents of a long fold aren't queried too.
+        let spans_for = |indices: &[usize], user: usize| -> Spans { view.spans.borrow_mut().get(&view.editor, indices, user) };
+        let spans = spans_for(&indices, TEXT_SPANS);
         let mut next_span = 0;
         let (inlay_font, inlay_size) = view.inlay_style();
         // Filtered once per frame, not per visible line (large files can have thousands of diagnostics).
@@ -5260,9 +5298,12 @@ impl Element for EditorElement {
         // Whitespace: a dot in the middle of spaces, a horizontal line on tabs.
         let mut whitespace = Vec::new();
         let ws_mode = o.render_whitespace.as_str();
-        if !view.single_line && ws_mode != "none" {
-            let selected: Vec<Range<usize>> =
-                view.editor.selections().iter().filter(|s| !s.is_empty()).map(|s| s.range()).collect();
+        let selected: Vec<Range<usize>> = match ws_mode {
+            "selection" => view.editor.selections().iter().filter(|s| !s.is_empty()).map(|s| s.range()).collect(),
+            _ => Vec::new(),
+        };
+        // The default mode draws nothing without a selection: skip the per-character walk.
+        if !view.single_line && ws_mode != "none" && !(ws_mode == "selection" && selected.is_empty()) {
             let dot = (lh * 0.1).clamp(px(1.5), px(2.5));
             for l in &lines {
                 let chars: Vec<char> = buffer.line(l.index).chars().collect();
@@ -5340,7 +5381,7 @@ impl Element for EditorElement {
                 .collect();
             let mut indices: Vec<usize> = rows.iter().map(|&(_, line, _)| line).collect();
             indices.dedup();
-            let spans = spans_for(&indices, &view.spans[1]);
+            let spans = spans_for(&indices, MINIMAP_SPANS);
             let tab = view.tab_size.max(1);
             let max_cols = ((mm_width - 8.) / MINIMAP_CHAR) as usize;
             let mut next_span = 0;
@@ -5360,6 +5401,8 @@ impl Element for EditorElement {
                     }
                 };
                 let (mut span, mut col, mut run) = (next_span, indent, None::<(usize, usize, Hsla)>);
+                // Color of the span last looked up: one theme lookup per span, not per character.
+                let mut span_color = None::<(usize, Hsla)>;
                 for (i, c) in buffer.rope().line(index).chars().enumerate().take(to).skip(from) {
                     if col >= max_cols {
                         break;
@@ -5373,7 +5416,10 @@ impl Element for EditorElement {
                             span += 1;
                         }
                         let color = match spans.get(span) {
-                            Some((r, scope)) if r.start <= offset => view.token(scope).0,
+                            Some((r, scope)) if r.start <= offset => match span_color {
+                                Some((at, color)) if at == span => color,
+                                _ => span_color.insert((span, view.token(scope).0)).1,
+                            },
                             _ => foreground,
                         };
                         match &mut run {
@@ -5491,12 +5537,17 @@ impl Element for EditorElement {
             let regions = view.editor.fold_regions();
             let line_at = |row: usize| folds.row_to_line(row.min(total_rows - 1)).0;
             let end_row = |line: usize| (folds.line_to_row(line) + wraps.rows(line)) as f32;
-            for (slot, (index, y)) in sticky_headers(&regions, max, scroll.y / lh, line_at, end_row).into_iter().enumerate() {
+            let headers = sticky_headers(&regions, max, scroll.y / lh, line_at, end_row);
+            let mut header_lines: Vec<usize> = headers.iter().map(|(index, _)| *index).collect();
+            header_lines.sort_unstable();
+            let spans = spans_for(&header_lines, STICKY_SPANS);
+            for (slot, (index, y)) in headers.into_iter().enumerate() {
                 let (start, end) = (buffer.line_start(index), line_end(index));
                 let display = DisplayLine::new(&buffer.line(index), view.tab_size);
                 let mut runs = Vec::new();
                 let mut pos = 0;
-                for (r, scope) in view.editor.highlights(start..end) {
+                let from = spans.partition_point(|(r, _)| r.end <= start);
+                for (r, scope) in spans[from..].iter().take_while(|(r, _)| r.start < end) {
                     let a = display.col_to_byte(r.start.max(start) - start).max(pos);
                     let b = display.col_to_byte(r.end.min(end) - start);
                     if a > pos {
@@ -5847,8 +5898,9 @@ impl Element for EditorElement {
 
 #[cfg(test)]
 mod tests {
-    use super::{Colors, DisplayLine, Extra, MIN_THUMB, Rows, SemanticToken, completion_changes_text, completion_edits, inspect_rows, item_prefix, max_scroll, minimap_scroll, next_marker_row, line_pieces, restyle, scrollbar_thumb, slice_runs, shift_offset};
-    use editor::{Break, Buffer, DisplayMap, FoldMap, WrapMap};
+    use super::{Colors, MINIMAP_SPANS, SPAN_BLOCK, SPAN_BLOCKS_KEPT, SpanCache, TEXT_SPANS, DisplayLine, Extra, MIN_THUMB, Rows, SemanticToken, completion_changes_text, completion_edits, inspect_rows, item_prefix, max_scroll, minimap_scroll, next_marker_row, line_pieces, restyle, scrollbar_thumb, slice_runs, shift_offset};
+    use editor::{Break, Buffer, DisplayMap, Editor, FoldMap, WrapMap};
+    use std::ops::Range;
     use std::rc::Rc;
     use gpui::{TextRun, font, px};
 
@@ -5929,6 +5981,57 @@ mod tests {
         assert_eq!(item_prefix(&buffer, head, head).as_deref(), Some(""));
         assert_eq!(item_prefix(&buffer, head, start), None); // cursor before the range start
         assert_eq!(item_prefix(&buffer, 0, head), None); // another line
+    }
+
+    /// Scope per char; spans split at a block edge must still cover the same chars.
+    fn scope_per_char(spans: &[(Range<usize>, &'static str)], len: usize) -> Vec<Option<&'static str>> {
+        let mut scopes = vec![None; len];
+        for (r, scope) in spans {
+            scopes[r.start.min(len)..r.end.min(len)].fill(Some(*scope));
+        }
+        scopes
+    }
+
+    #[test]
+    fn span_blocks_color_every_char_like_one_query() {
+        // Block comments, strings, and fenced code that cross the block edges (every 64 lines).
+        let rust: String = (0..40).map(|i| format!("fn f{i}() {{\n    /* a\n    b */ let s = \"x\ny\";\n    g({i});\n}}\n")).collect();
+        let md: String = (0..30).map(|i| format!("# T{i}\n\n*a* `b`\n\n```rust\nfn f() {{\n    let s = \"x\";\n}}\n```\n")).collect();
+        let js: String = (0..40).map(|i| format!("/**\n * @param {{number}} a{i}\n */\nfunction f{i}(a) {{ return /a+/.test(`x${{a}}\ny`); }}\n")).collect();
+        for (name, text) in [("a.rs", rust), ("a.md", md), ("a.js", js)] {
+            let editor = Editor::new(Buffer::from_text(&text), Some(name.into()));
+            let len = editor.buffer().len_chars();
+            let whole = editor.highlights(0..len);
+            assert!(!whole.is_empty(), "{name}");
+            let mut cache = SpanCache::default();
+            let lines: Vec<usize> = (0..editor.buffer().len_lines()).collect();
+            let all = cache.get(&editor, &lines, TEXT_SPANS);
+            assert!(all.is_sorted_by_key(|(r, _)| r.start), "{name}");
+            assert_eq!(scope_per_char(&all, len), scope_per_char(&whole, len), "{name}");
+            // A window further down (the minimap, or after scrolling): same colors for its blocks, and
+            // asking again inside the same blocks returns the joined list as is.
+            let part = cache.get(&editor, &[70, 71, 130], MINIMAP_SPANS);
+            let (from, to) = (editor.buffer().line_start(64), editor.buffer().line_start(192));
+            assert_eq!(scope_per_char(&part, len)[from..to], scope_per_char(&whole, len)[from..to], "{name}");
+            assert!(part.iter().all(|(r, _)| r.end > from && r.start < to), "{name}");
+            assert!(Rc::ptr_eq(&part, &cache.get(&editor, &[100, 190], MINIMAP_SPANS)), "{name}");
+        }
+    }
+
+    #[test]
+    fn span_blocks_follow_edits_and_drop_what_left_the_screen() {
+        let text: String = (0..SPAN_BLOCK * (SPAN_BLOCKS_KEPT + 8)).map(|i| format!("let a{i} = {i};\n")).collect();
+        let mut editor = Editor::new(Buffer::from_text(&text), Some("a.rs".into()));
+        let mut cache = SpanCache::default();
+        for block in 0..SPAN_BLOCKS_KEPT + 4 {
+            cache.get(&editor, &[block * SPAN_BLOCK], TEXT_SPANS);
+        }
+        assert!(cache.blocks.len() <= SPAN_BLOCKS_KEPT);
+        let before = cache.get(&editor, &[0], TEXT_SPANS);
+        editor.insert("// ");
+        let after = cache.get(&editor, &[0], TEXT_SPANS);
+        assert_ne!(before, after);
+        assert_eq!(scope_per_char(&after, 40), scope_per_char(&editor.highlights(0..editor.buffer().line_start(SPAN_BLOCK)), 40));
     }
 
     #[test]

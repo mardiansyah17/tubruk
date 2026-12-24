@@ -36,6 +36,7 @@ mod claude_chat;
 mod claude_manage;
 mod codex_chat;
 mod gemini_chat;
+mod aside;
 mod dialog;
 mod edit_diff;
 mod mascot;
@@ -574,6 +575,55 @@ fn entry_status(entry: &Entry) -> Status {
     }
 }
 
+/// Add streamed answer text: to the last entry if it is an answer still `open`, otherwise as a new
+/// entry. Returns the entry's index; its `blocks` are stale until parsed again.
+/// Values computed from a (language, text) pair, kept while they are in use: when `FULL`, what was
+/// not asked for since the last time it filled up is dropped (a streaming code block adds a value per
+/// chunk; the blocks on screen are asked for every frame and stay).
+// ponytail: keyed by a 64-bit hash plus the length instead of the text itself (a copy of every code
+// block per frame); two texts with the same key would share colors.
+struct Recent<V> {
+    new: HashMap<(u64, usize), V>,
+    old: HashMap<(u64, usize), V>,
+}
+
+impl<V> Default for Recent<V> {
+    fn default() -> Self {
+        Self { new: HashMap::new(), old: HashMap::new() }
+    }
+}
+
+impl<V> Recent<V> {
+    const FULL: usize = 256;
+
+    fn get(&mut self, lang: &str, text: &str, compute: impl FnOnce() -> V) -> &V {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (lang, text).hash(&mut hasher);
+        let key = (hasher.finish(), text.len());
+        if !self.new.contains_key(&key) {
+            if self.new.len() >= Self::FULL {
+                self.old = std::mem::take(&mut self.new);
+            }
+            let value = self.old.remove(&key).unwrap_or_else(compute);
+            self.new.insert(key, value);
+        }
+        &self.new[&key]
+    }
+
+    fn clear(&mut self) {
+        (self.new, self.old) = (HashMap::new(), HashMap::new());
+    }
+}
+
+fn push_text(entries: &mut Vec<Entry>, open: bool, text: String) -> usize {
+    match entries.last_mut().filter(|_| open) {
+        Some(Entry::Text { text: t, .. }) => t.push_str(&text),
+        _ => entries.push(Entry::Text { text, blocks: Vec::new() }),
+    }
+    entries.len() - 1
+}
+
 /// GitHub-style diffstat boxes (5 boxes): (green, red), the rest neutral. Small changes fill
 /// as many as their lines; additions and deletions that are both present each get at least one.
 fn diffstat_blocks(added: usize, removed: usize) -> (usize, usize) {
@@ -692,7 +742,8 @@ enum Entry {
     Notice(String),
     /// The model switched to this model: a flowing orange wave line.
     ModelSwitch(String),
-    /// Agent answer; `blocks` = markdown parse result of `text`, updated on each delta.
+    /// Agent answer; `blocks` = markdown parse result of `text`, updated after each burst of deltas
+    /// (`AgentView::parse_pending`).
     Text { text: String, blocks: Vec<Md> },
     Thinking(String),
     Tool(Box<Tool>),
@@ -1006,15 +1057,15 @@ pub(crate) struct AgentView {
     /// The entry being rendered has settled: its appear animation jumps straight to the final state.
     settled: Cell<bool>,
     /// Syntax colors of code blocks per (language, content); computed once, not every frame.
-    code_colors: RefCell<HashMap<(String, String), Vec<(std::ops::Range<usize>, gpui::HighlightStyle)>>>,
+    code_colors: RefCell<Recent<Vec<(std::ops::Range<usize>, gpui::HighlightStyle)>>>,
     /// Tool cards just closed: their content is still drawn briefly while fading out.
     closing_tools: HashMap<String, anim::Closing<()>>,
     /// Composer slot: the composer or the question card replacing it (see `render_composer`).
     dock: RefCell<Dock>,
     entries: Vec<Entry>,
-    /// Messages sent while the agent is working and not yet consumed by the CLI; moved into `entries` on
-    /// [`consumes_queue`].
-    queued: Vec<Entry>,
+    /// Messages sent while the agent is working and not yet consumed by the CLI; moved into `entries` by
+    /// [`take_started`] or on [`consumes_queue`].
+    queued: Vec<Queued>,
     busy: bool,
     /// An old session is loading: a conversation skeleton replaces the welcome screen.
     loading: bool,
@@ -1042,10 +1093,14 @@ pub(crate) struct AgentView {
     mascot: std::rc::Rc<RefCell<mascot::Mascot>>,
     /// The last turn has finished: the next text becomes a new entry.
     sealed: bool,
+    /// Answer entry whose `text` grew since its `blocks` were parsed (see [`Self::parse_pending`]).
+    unparsed: Option<usize>,
     /// Subagents, background commands, and workflows of this conversation, in the order they started.
     tasks: Vec<agent_protocol::TaskUpdate>,
     /// Dialog with the agent map or the details of one task.
     task_panel: Option<TaskPanel>,
+    /// Side chat (`/btw`) next to the conversation.
+    aside: aside::Aside,
     /// Width of the chat at the last render (see [`Self::measure`]); 0 = not laid out yet.
     width: f32,
     /// Ticks every second for the running time of tasks in the composer pill and the task dialog.
@@ -1110,6 +1165,7 @@ impl AgentView {
         // every `anim::LOOP_STEP`, so streaming text is picked up at that step and does not
         // add rebuilds (expensive for long chats) outside the schedule.
         cx.observe_self(|this, cx| {
+            this.aside.changed(cx);
             if !(this.transcript_ticking && this.busy && !cx.reduce_motion()) {
                 this.transcript.update(cx, |_, cx| cx.notify());
             }
@@ -1128,6 +1184,7 @@ impl AgentView {
         });
         let me = cx.weak_entity();
         let transcript = cx.new(|_| Transcript { agent: me });
+        let aside = aside::Aside::new(["aside_width", "aside_height"].map(|key| saved[key].as_str()?.parse().ok()), settings, theme, cx);
         let wheeled = Rc::new(Cell::new(false));
         let mut this = Self {
             agent,
@@ -1215,8 +1272,10 @@ impl AgentView {
             shine: anim::Ticker::default(),
             tasks: Vec::new(),
             task_panel: None,
+            aside,
             width: 0.,
             sealed: false,
+            unparsed: None,
             clock: anim::Ticker::default(),
             transcript,
             transcript_ticking: false,
@@ -1292,6 +1351,7 @@ impl AgentView {
         self.theme = theme.clone();
         self.code_colors.get_mut().clear();
         self.input.update(cx, |v, cx| v.set_theme(theme, cx));
+        self.aside.input.update(cx, |v, cx| v.set_theme(theme, cx));
         cx.notify();
     }
 
@@ -1312,6 +1372,7 @@ impl AgentView {
         (self.text_scale, self.code_scale) = (text_scale(settings), code_scale(settings));
         self.line_height = (settings.font_size * 1.5).round();
         self.input.update(cx, |v, cx| v.set_settings(settings, cx));
+        self.aside.input.update(cx, |v, cx| v.set_settings(settings, cx));
         cx.notify();
     }
 
@@ -1444,6 +1505,7 @@ impl AgentView {
                                 }
                             }
                         });
+                        this.parse_pending();
                         cx.notify();
                     }
                 });
@@ -1461,18 +1523,32 @@ impl AgentView {
         })
     }
 
+    /// Parse the answer that grew in this burst of deltas. Once per burst instead of per delta: each
+    /// parse reads the whole message, so per delta a long answer costs its length squared.
+    fn parse_pending(&mut self) {
+        if let Some(Entry::Text { text, blocks }) = self.unparsed.take().and_then(|i| self.entries.get_mut(i)) {
+            *blocks = markdown::parse(text);
+        }
+    }
+
     fn on_event(&mut self, event: Event) {
-        let flush = consumes_queue(&event, self.busy);
+        // Claude tells which message it starts on; the rest of its queue is only shown if it stops.
+        let whole = self.agent != Agent::Claude || matches!(event, Event::Exited { .. });
+        let flush = whole && consumes_queue(&event, self.busy);
+        self.entries.extend(take_started(&mut self.queued, &event));
         self.apply(event);
         if flush {
-            self.entries.append(&mut self.queued);
+            self.entries.extend(self.queued.drain(..).map(|q| q.entry));
         }
     }
 
     fn apply(&mut self, event: Event) {
         match event {
             Event::Init { session_id, model, permission_mode } => {
-                self.session_id = Some(session_id);
+                if self.session_id.as_ref() != Some(&session_id) {
+                    self.session_id = Some(session_id);
+                    self.carry_aside();
+                }
                 // A turn started by the CLI itself (background task finished, queued message): keeps
                 // showing as working until `TurnEnd`.
                 if self.agent == Agent::Claude {
@@ -1495,7 +1571,7 @@ impl AgentView {
             // The echo of a message sent from here gives its entry a uuid; otherwise it is old session content.
             // ponytail: images in the transcript are not shown again when an old session is opened.
             Event::User { text, uuid } => {
-                if !attach_uuid(self.entries.iter_mut().chain(&mut self.queued), &text, &uuid) {
+                if !attach_uuid(self.entries.iter_mut().chain(self.queued.iter_mut().map(|q| &mut q.entry)), &text, &uuid) {
                     let (files, text) = split_mentions(&text);
                     self.entries.push(Entry::User { text, files, context: None, images: Vec::new(), uuid: Some(uuid) });
                 }
@@ -1503,13 +1579,13 @@ impl AgentView {
             // Subagent text is not streamed by the CLI; its steps show as tools under the `Agent` tool.
             // A new turn without a user message (after a background task finished) does not continue
             // the previous turn's text.
-            Event::TextDelta { parent: None, text } => match self.entries.last_mut().filter(|_| !std::mem::take(&mut self.sealed)) {
-                Some(Entry::Text { text: t, blocks }) => {
-                    t.push_str(&text);
-                    *blocks = markdown::parse(t);
+            Event::TextDelta { parent: None, text } => {
+                let open = !self.entries.is_empty() && !std::mem::take(&mut self.sealed);
+                if !matches!(self.entries.last(), Some(Entry::Text { .. }) if open) {
+                    self.parse_pending();
                 }
-                _ => self.entries.push(Entry::Text { blocks: markdown::parse(&text), text }),
-            },
+                self.unparsed = Some(push_text(&mut self.entries, open, text));
+            }
             Event::ThinkingDelta { parent: None, text } => match self.entries.last_mut() {
                 Some(Entry::Thinking(t)) => t.push_str(&text),
                 _ => self.entries.push(Entry::Thinking(text)),
@@ -1650,6 +1726,7 @@ impl AgentView {
         self.queued.clear();
         self.tasks.clear();
         self.task_panel = None;
+        self.aside.reset();
         self.rewinding = None;
         self.busy = false;
         self.status = None;
@@ -2083,6 +2160,14 @@ impl AgentView {
         if let Some(subtype) = dialog::command_request(&text).filter(|s| self.agent.supports_dialog(s)) {
             return self.open_dialog(subtype, cx);
         }
+        if let Some(question) = aside::question(&text).filter(|_| self.agent == Agent::Claude) {
+            if question.is_empty() {
+                self.open_aside(cx);
+            } else if !self.ask_aside(question.to_string(), cx) {
+                return;
+            }
+            return self.input.update(cx, |v, cx| v.set_text("", cx));
+        }
         if let Some(action) = slash_action(self.agent, &text) {
             self.input.update(cx, |v, cx| v.set_text("", cx));
             return self.run_action(action, cx);
@@ -2112,10 +2197,10 @@ impl AgentView {
         let prepared: Vec<_> = images.iter().filter_map(|i| prepare_image(i.format, &i.bytes)).collect();
         let blocks: Vec<(&str, &[u8])> = prepared.iter().map(|(mime, data)| (*mime, data.as_slice())).collect();
         let prompt = user_prompt(&files, &text);
-        session.send_message(&prompt, &context.iter().map(IdeContext::block).collect::<Vec<_>>(), &blocks);
+        let sent = session.send_message(&prompt, &context.iter().map(IdeContext::block).collect::<Vec<_>>(), &blocks);
         self.title.get_or_insert_with(|| prompt.lines().next().unwrap_or_default().to_string());
         let entry = Entry::User { text, files, context: context.map(|c| c.label()), images, uuid: None };
-        if self.busy { self.queued.push(entry) } else { self.entries.push(entry) }
+        if self.busy { self.queued.push(Queued { entry, sent, sending: false }) } else { self.entries.push(entry) }
         self.busy = true;
         self.suggestion = None;
         self.follow_end();
@@ -2628,16 +2713,9 @@ impl AgentView {
 
     /// Syntax colors of ```` ```lang ```` code blocks, from the active theme.
     fn code_highlights(&self, lang: &str, text: &str) -> Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> {
-        let mut cache = self.code_colors.borrow_mut();
-        // ponytail: the cache is cleared entirely when full (a streaming block adds an
-        // entry per chunk); LRU if it turns out to be recomputed often.
-        if cache.len() > 256 {
-            cache.clear();
-        }
-        let key = (lang.to_string(), text.to_string());
-        cache
-            .entry(key)
-            .or_insert_with(|| {
+        self.code_colors
+            .borrow_mut()
+            .get(lang, text, || {
                 let spans = syntax::highlight_text(lang, text);
                 spans
                     .into_iter()
@@ -2693,7 +2771,7 @@ impl AgentView {
             if painted.contains(&item) {
                 let range = item * SEGMENT_STRIDE..(item + 1) * SEGMENT_STRIDE;
                 parts.extend(segments.range(range).filter_map(|(id, (_, text))| Some(text.get(selected_range(selection, *id, text.len())?)?.to_string())));
-            } else if let Some(entry) = self.entries.get(item).or_else(|| self.queued.get(item.checked_sub(self.queue_start())?)) {
+            } else if let Some(entry) = self.entries.get(item).or_else(|| Some(&self.queued.get(item.checked_sub(self.queue_start())?)?.entry)) {
                 parts.push(entry_plain_text(entry, &self.cwd));
             }
         }
@@ -4039,7 +4117,7 @@ impl AgentView {
                     }))
                     .when(!files.is_empty(), |d| {
                         let key = format!("sent-file-{}", index.unwrap_or(usize::MAX));
-                        d.child(div().flex().flex_wrap().gap_1p5().children(files.iter().map(|f| self.file_chip(&key, f, None, cx))))
+                        d.child(div().flex().flex_wrap().gap_1p5().py(px(3.)).children(files.iter().map(|f| self.file_chip(&key, f, None, cx))))
                     })
                     .when(!images.is_empty(), |d| {
                         let at = index.unwrap_or(usize::MAX);
@@ -4958,21 +5036,26 @@ impl AgentView {
             .flex_none()
             .max_w(px(280.))
             .items_center()
-            .gap(px(7.))
-            .h(px(32.))
-            .pl(px(5.))
-            .pr(px(if remove.is_some() { 4. } else { 10. }))
+            .gap(px(9.))
+            // A file without a folder is as tall as one with it (two lines of text, padding, border).
+            .min_h(self.fs(31.5) + px(14.))
+            .py(px(6.))
+            .pl(px(7.))
+            .pr(px(if remove.is_some() { 6. } else { 12. }))
             .rounded(px(9.))
             .border_1()
             .border_color(self.faint("widget.border", 0.9))
-            .bg(self.color("editorWidget.background"))
+            // In a message the card takes on the bubble's tint instead of standing out as a dark box.
+            .bg(if remove.is_some() { self.color("editorWidget.background") } else { self.faint("foreground", 0.06) })
             .hover(|s| s.border_color(self.tint("widget.border", 0.6)))
-            .child(div().flex().flex_none().items_center().justify_center().size(px(22.)).rounded(px(6.)).bg(tone).child(icon(glyph, 13., icons::color(color))))
+            .child(div().flex().flex_none().items_center().justify_center().size(px(28.)).rounded(px(7.)).bg(tone).child(icon(glyph, 15., icons::color(color))))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .min_w_0()
+                    // Not the line height of the chat text: two of those don't fit a small card.
+                    .line_height(gpui::relative(1.35))
                     .child(div().truncate().text_size(self.fs(12.5)).font_weight(FontWeight::MEDIUM).text_color(fg).child(name.to_string()))
                     .when(!dir.is_empty(), |d| d.child(div().truncate().text_size(self.fs(10.5)).text_color(muted).child(dir.to_string()))),
             )
@@ -5151,9 +5234,9 @@ impl AgentView {
             .children(anim::shine().0.filter(|_| lit && !cx.reduce_motion()).map(anim::shine_glint))
             .child(icon(if stop { Icon::Stop } else { Icon::ArrowUp }, 15., if lit { on_fg } else { muted }))
             .on_click(cx.listener(move |this, _, _, cx| if stop { this.interrupt(cx) } else { this.send(cx) }));
-        // The task pill needs the space of the effort, the cache timer and the context meter in a narrow panel; the
-        // model menu and the agent map still show the effort and the context.
-        let room = !self.narrow() || self.tasks.is_empty();
+        // The task pill and the side chat button need the space of the effort, the cache timer and the context meter in
+        // a narrow panel; the model menu and the agent map still show the effort and the context.
+        let room = self.roomy() || (self.tasks.is_empty() && !self.aside.in_use());
         let model = model_label(&self.models, self.model_choice.as_deref(), self.model.as_deref()).map(|label| {
             // Effort is shown in the chip like the extension ("Opus 5.5 High").
             let effort = self.effort.as_deref().filter(|_| room && !self.effort_levels().is_empty()).map(effort_name);
@@ -5254,7 +5337,7 @@ impl AgentView {
                 .relative()
                 .child(crate::pets::solid("agent-composer"))
                 // The mascot stands on the top edge; hidden while a popup sits above the composer.
-                .when(self.mascot_enabled() && self.menu.is_none() && self.mention.is_none(), |d| {
+                .when(self.mascot_enabled() && self.menu.is_none() && self.mention.is_none() && !self.aside.covers_composer(), |d| {
                     let typing = self.typed.1.is_some_and(|t| t.elapsed() < Duration::from_millis(600));
                     // The click area follows the previous frame's position: click = pet it, drag = move it
                     // along the top edge of the composer.
@@ -5311,6 +5394,7 @@ impl AgentView {
                         .child(div().flex_1())
                         .children(context_meter)
                         .children(self.render_task_pill(cx))
+                        .children(self.render_aside_chip(cx))
                         .children(cache)
                         .children(model)
                         .child(history)
@@ -5330,9 +5414,9 @@ impl AgentView {
 }
 
 impl AgentView {
-    /// Focus is in this view's composer or transcript.
+    /// Focus is in this view's composer, side chat or transcript.
     pub(crate) fn contains_focused(&self, window: &Window, cx: &App) -> bool {
-        self.input.focus_handle(cx).contains_focused(window, cx) || self.transcript_focus.contains_focused(window, cx)
+        self.input.focus_handle(cx).contains_focused(window, cx) || self.aside.input.focus_handle(cx).contains_focused(window, cx) || self.transcript_focus.contains_focused(window, cx)
     }
 }
 
@@ -5420,7 +5504,8 @@ impl AgentView {
         let top_of = |ix: usize| self.list.bounds_for_item(ix).map(|b| f32::from(b.top() - viewport_top));
         let (index, push) = sticky_prompt(&prompts, top, top_of, STICKY_BAND_HEIGHT)?;
         let Some(Entry::User { text, files, .. }) = self.entries.get(index) else { return None };
-        let line: String = user_prompt(files, text).lines().find(|l| !l.trim().is_empty()).unwrap_or_default().to_string();
+        let prompt = user_prompt(files, text);
+        let line = prompt.lines().find(|l| !l.trim().is_empty()).unwrap_or_default().to_string();
         let list = self.list.clone();
         let p = self.palette();
         let background = self.color("editor.background");
@@ -5460,7 +5545,11 @@ impl AgentView {
                     .child(icon(Icon::ArrowUp, 11., muted))
                     .child("Jump"),
             )
-            .on_click(cx.listener(move |_, _, _, cx| {
+            // The bubble shows one line: hovering shows the whole prompt.
+            .hoverable_tooltip(crate::workspace::long_tooltip(prompt.into(), platform::default_ui_font().into(), STICKY_BUBBLE_HEIGHT, &self.theme))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                // At the bottom the transcript follows its end, which would undo the jump.
+                this.follow = false;
                 list.scroll_to(ListOffset { item_ix: index, offset_in_item: px(0.) });
                 cx.notify();
             }));
@@ -5639,6 +5728,54 @@ impl AgentView {
         self.entries.len() + usize::from(self.busy)
     }
 
+    /// A queued message, dimmed, with its state below it and a button to send it without waiting.
+    fn render_queued(&self, q: &Queued, cx: &Context<Self>) -> AnyElement {
+        let muted = self.color("descriptionForeground");
+        let accent = rgba(self.palette().accent);
+        let hover = self.color("toolbar.hoverBackground");
+        let send_now = q.uuid().filter(|_| !q.sending).map(|uuid| {
+            let id = uuid.to_string();
+            div()
+                .id(SharedString::from(format!("send-now-{uuid}")))
+                .flex()
+                .items_center()
+                .gap_1()
+                .px(px(8.))
+                .py(px(2.))
+                .rounded(px(6.))
+                .text_color(accent)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .active(|s| s.opacity(0.8))
+                .child(icon(Icon::ArrowUp, 11., accent))
+                .child("Send now")
+                .tooltip(crate::workspace::tooltip(
+                    "Send without waiting: a running command moves to the background, a reply being written stops".into(),
+                    platform::default_ui_font().into(),
+                    &self.theme,
+                ))
+                .on_click(cx.listener(move |this, _, _, cx| this.send_now(id.clone(), cx)))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap_1()
+            .child(div().w_full().opacity(0.6).child(self.render_entry(None, &q.entry, cx)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_size(self.fs(11.5))
+                    .text_color(muted)
+                    .child(icon(Icon::Clock, 11., muted))
+                    .child(if q.sending { "Sending…" } else { "Queued" })
+                    .children(send_now),
+            )
+            .into_any_element()
+    }
+
     /// One transcript list item (see `list`): entry `ix`, the working indicator, a queued message, or
     /// the spacer. Its text segments are recorded with this item's number (`seg_cursor`), and painted
     /// items are marked in `painted`.
@@ -5678,17 +5815,8 @@ impl AgentView {
             }
         } else if self.busy && ix == n {
             self.render_working(cx).into_any_element()
-        } else if let Some(e) = ix.checked_sub(self.queue_start()).and_then(|i| self.queued.get(i)) {
-            let muted = self.color("descriptionForeground");
-            div()
-                .flex()
-                .flex_col()
-                .items_end()
-                .gap_1()
-                .opacity(0.6)
-                .child(div().w_full().child(self.render_entry(None, e, cx)))
-                .child(div().flex().items_center().gap_1().text_size(self.fs(11.5)).text_color(muted).child(icon(Icon::Clock, 11., muted)).child("Queued"))
-                .into_any_element()
+        } else if let Some(q) = ix.checked_sub(self.queue_start()).and_then(|i| self.queued.get(i)) {
+            self.render_queued(q, cx)
         } else {
             return div().h(px(self.list_spacer)).into_any_element();
         };
@@ -5873,6 +6001,7 @@ impl AgentView {
                         hover: self.color("scrollbarSlider.hoverBackground"),
                         active: self.color("scrollbarSlider.activeBackground"),
                     },
+                    |_, _| {},
                 ))
             })
             // After the scroll area so it is drawn over its text.
@@ -5955,11 +6084,15 @@ impl Render for AgentView {
             true => self.shine.schedule_to(anim::shine().1, self.pulse.downgrade(), window, cx),
             false => self.shine.stop(),
         }
+        let (column, sheet) = match self.render_aside(window, cx) {
+            Some((true, el)) => (Some(el), None),
+            Some((false, el)) => (None, Some(el)),
+            None => (None, None),
+        };
         div()
             .relative()
             .size_full()
             .flex()
-            .flex_col()
             .bg(self.color("editor.background"))
             .text_color(self.color("editor.foreground"))
             .font_family(self.chat_font.clone())
@@ -5996,8 +6129,9 @@ impl Render for AgentView {
                     cx.stop_propagation();
                 }
             }))
-            .capture_action(cx.listener(|this, _: &Paste, _, cx| {
-                if this.paste_image(cx) {
+            .capture_action(cx.listener(|this, _: &Paste, window, cx| {
+                // Images go to the composer; the side chat only takes text.
+                if !this.aside.input.focus_handle(cx).is_focused(window) && this.paste_image(cx) {
                     cx.stop_propagation();
                 }
             }))
@@ -6042,11 +6176,25 @@ impl Render for AgentView {
                 }
                 cx.notify();
             }))
-            // Conversation content: its own cached view (see `Transcript`).
-            .child(self.transcript.clone().cached(gpui::StyleRefinement::default().flex_1().min_h_0()))
+            .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, _, cx| this.drag_aside(e, cx)))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &gpui::MouseUpEvent, _, _| this.drop_aside()))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _: &gpui::MouseUpEvent, _, _| this.drop_aside()))
+            .child(self.measure_aside())
             // Decoration tick target (`Pulse`); takes no space.
             .child(div().absolute().child(self.pulse.clone()))
-            .child(self.render_composer(window, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    // Conversation content: its own cached view (see `Transcript`).
+                    .child(self.transcript.clone().cached(gpui::StyleRefinement::default().flex_1().min_h_0()))
+                    .children(sheet)
+                    .child(self.render_composer(window, cx)),
+            )
+            .children(column)
             .children(self.render_drop_hint(cx))
             .children(self.dialog.as_ref().map(|d| self.render_dialog(d, None, cx)))
             .children(self.page.as_ref().map(|p| self.render_page(p, None, cx)))
@@ -6182,9 +6330,14 @@ fn editor_tools() -> Vec<McpTool> {
 }
 
 /// Give a `uuid` to the oldest user message that has none and whose text is `text` (a message sent
-/// from here, echoed by the CLI). `false` if nothing matches.
+/// from here, echoed by the CLI). `false` if nothing matches. A message that already has this `uuid` (see
+/// [`take_started`]) matches whatever its text: the CLI joins messages it takes together in one echo.
 fn attach_uuid<'a>(entries: impl IntoIterator<Item = &'a mut Entry>, text: &str, uuid: &str) -> bool {
-    let pending = entries.into_iter().find_map(|e| match e {
+    let mut entries: Vec<_> = entries.into_iter().filter(|e| matches!(e, Entry::User { .. })).collect();
+    if entries.iter().any(|e| matches!(e, Entry::User { uuid: Some(id), .. } if id == uuid)) {
+        return true;
+    }
+    let pending = entries.iter_mut().find_map(|e| match e {
         Entry::User { text: t, files, uuid: id @ None, .. } if user_prompt(files, t) == text => Some(id),
         _ => None,
     });
@@ -6227,6 +6380,7 @@ fn slash_matches(agent: Agent, commands: &[SlashCommand], query: &str) -> Vec<Pi
         .filter(|d| agent.supports_dialog(d.2))
         .filter(|d| !commands.iter().any(|c| c.name == d.0))
         .map(|d| SlashCommand { name: d.0.into(), description: d.1.into(), argument_hint: String::new() })
+        .chain((agent == Agent::Claude).then(aside::command))
         .collect();
     let commands = commands
         .iter()
@@ -6683,7 +6837,39 @@ fn elapsed_label(secs: i64) -> String {
     }
 }
 
-/// Event marking that the CLI has consumed the queued messages: the message is inserted along with the next tool
+/// A message sent while the agent was working, not consumed yet.
+struct Queued {
+    entry: Entry,
+    /// The message as the CLI got it; only Claude can give one back (see `AgentView::send_now`).
+    sent: Option<claude::Sent>,
+    /// "Send now" was clicked.
+    sending: bool,
+}
+
+impl Queued {
+    fn uuid(&self) -> Option<&str> {
+        self.sent.as_ref().map(claude::Sent::uuid)
+    }
+}
+
+/// The queued message Claude reports to have started on, by uuid: one at a time, because after "Send now"
+/// the others stay queued. The echo of the message counts too, should a CLI not report the start.
+fn take_started(queued: &mut Vec<Queued>, event: &Event) -> Option<Entry> {
+    let started = match event {
+        Event::Other(v) if v["type"] == "command_lifecycle" && v["state"] == "started" => v["command_uuid"].as_str()?,
+        Event::User { uuid, .. } => uuid,
+        _ => return None,
+    };
+    let at = queued.iter().position(|q| q.uuid() == Some(started))?;
+    let mut entry = queued.remove(at).entry;
+    if let Entry::User { uuid, .. } = &mut entry {
+        *uuid = Some(started.to_string());
+    }
+    Some(entry)
+}
+
+/// Event marking that the CLI has consumed all queued messages, for agents that don't tell which ones (all
+/// but Claude) and for a stopped process: the message is inserted along with the next tool
 /// result in the main conversation, or becomes a new turn (`init` after the previous turn
 /// finished; the first turn's `init` arrives while `busy`). If the process stops, the message is still
 /// shown in the chat.
@@ -6905,7 +7091,7 @@ mod tests {
         let all = slash_matches(claude, &commands, "");
         let actions = ACTIONS.iter().filter(|a| claude.supports(a.0)).count();
         // `context` from the CLI; other dialog commands are added even if not advertised by the CLI.
-        assert_eq!(all.len(), actions + 3 + DIALOG_COMMANDS.len() - 1, "clear replaced by an editor action, __hidden not shown");
+        assert_eq!(all.len(), actions + 3 + DIALOG_COMMANDS.len() - 1 + 1, "`/btw` added, clear replaced by an editor action, __hidden not shown");
         assert_eq!(all[0], Pick::Action(Action::Attach));
         assert_eq!(all[actions], Pick::Command(command("compact")), "the CLI's /compact is not replaced by a Codex-specific action");
         assert_eq!(slash_matches(claude, &commands, "rev"), vec![Pick::Command(command("review"))]);
@@ -7190,6 +7376,28 @@ mod tests {
         assert!(attach_uuid(&mut entries, "fix", "u3"));
         assert_eq!(entries.iter().map(uuid_of).collect::<Vec<_>>(), [Some("u0"), Some("u1"), Some("u2"), Some("u3")].map(|u| u.map(str::to_string)));
         assert!(!attach_uuid(&mut entries, "fix", "u4"), "all filled: new entry (old session content)");
+        assert!(attach_uuid(&mut entries, "hi\nfix", "u3"), "joined echo of a message already shown");
+    }
+
+    #[test]
+    fn claude_messages_leave_the_queue_one_by_one() {
+        let queued = |text: &str| Queued {
+            entry: Entry::User { text: text.into(), files: Vec::new(), context: None, images: Vec::new(), uuid: None },
+            sent: Some(claude::Sent::new(text, &[], &[])),
+            sending: false,
+        };
+        let mut queue = vec![queued("a"), queued("b"), queued("c")];
+        let ids: Vec<String> = queue.iter().map(|q| q.uuid().unwrap().to_string()).collect();
+        let lifecycle = |id: &str, state: &str| Event::Other(json!({"type": "command_lifecycle", "command_uuid": id, "state": state}));
+        assert!(take_started(&mut queue, &lifecycle(&ids[1], "queued")).is_none());
+        assert!(take_started(&mut queue, &lifecycle("other", "started")).is_none());
+        // Sent right away: the ones queued before it stay.
+        let taken = take_started(&mut queue, &lifecycle(&ids[1], "started"));
+        assert!(matches!(&taken, Some(Entry::User { text, uuid: Some(id), .. }) if text == "b" && *id == ids[1]));
+        // Taken together with "a": the echo has both texts.
+        let taken = take_started(&mut queue, &Event::User { text: "a\nc".into(), uuid: ids[2].clone() });
+        assert!(matches!(&taken, Some(Entry::User { text, .. }) if text == "c"));
+        assert_eq!(queue.len(), 1);
     }
 
     #[test]
@@ -7380,6 +7588,39 @@ mod tests {
         assert_eq!(elapsed_label(45), "45s");
         assert_eq!(elapsed_label(192), "3m 12s");
         assert_eq!(elapsed_label(3900), "1h 05m");
+    }
+
+    #[test]
+    fn recent_values_in_use_survive_filling_up() {
+        let mut cache = Recent::default();
+        let computed = Cell::new(0);
+        let get = |cache: &mut Recent<String>, lang: &str, text: &str| {
+            cache.get(lang, text, || {
+                computed.set(computed.get() + 1);
+                format!("{lang}:{text}")
+            }).clone()
+        };
+        // A block on screen is asked for between the chunks of a streaming one.
+        for i in 0..3 * Recent::<String>::FULL {
+            assert_eq!(get(&mut cache, "rs", "shown"), "rs:shown");
+            assert_eq!(get(&mut cache, "rs", &format!("chunk {i}")), format!("rs:chunk {i}"));
+        }
+        assert_eq!(computed.get(), 3 * Recent::<String>::FULL + 1, "the shown block is computed once");
+        assert!(cache.new.len() + cache.old.len() <= 2 * Recent::<String>::FULL);
+        assert_eq!(get(&mut cache, "js", "shown"), "js:shown", "the language is part of the key");
+    }
+
+    #[test]
+    fn streamed_text_joins_the_open_answer_and_marks_it_for_parsing() {
+        let mut entries = Vec::new();
+        assert_eq!(push_text(&mut entries, false, "# Ti".into()), 0);
+        assert_eq!(push_text(&mut entries, true, "tle\n\ntext".into()), 0);
+        // A sealed turn, or a tool in between, starts a new answer.
+        assert_eq!(push_text(&mut entries, false, "next".into()), 1);
+        entries.push(Entry::Notice("n".into()));
+        assert_eq!(push_text(&mut entries, true, "last".into()), 3);
+        let texts: Vec<&str> = entries.iter().filter_map(|e| if let Entry::Text { text, .. } = e { Some(text.as_str()) } else { None }).collect();
+        assert_eq!(texts, ["# Title\n\ntext", "next", "last"]);
     }
 
     #[test]

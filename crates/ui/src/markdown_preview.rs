@@ -10,7 +10,7 @@
 //! are first downloaded to a cache folder (the OS's built-in `curl`). SVG images are drawn at the width they are shown at.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, FontStyle, FontWeight, HighlightStyle, Hsla, InteractiveText,
+    AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, FontStyle, FontWeight, HighlightStyle, Hsla, InteractiveText, ListAlignment, ListOffset, ListScrollEvent, ListState,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParsedSvg, Pixels, Point, Render, RenderImage, ScrollEvent, ScrollHandle, SharedString, StyledText,
     Subscription, Task, TextLayout, Window, canvas, combine_highlights, div, img, prelude::*, px, rgba,
 };
@@ -85,6 +85,9 @@ pub(crate) struct MarkdownPreview {
     /// ([`plain`]; one per table cell, empty for blocks without selectable text), to
     /// turn a mouse position into a [`Spot`].
     layouts: RefCell<Vec<Vec<(usize, TextLayout)>>>,
+    /// Blocks painted in the last frame: only their layouts have bounds (`TextLayout::bounds` panics before
+    /// prepaint, and the list also renders blocks just to measure them).
+    painted: Rc<RefCell<HashSet<usize>>>,
     remote: HashMap<String, Remote>,
     svgs: HashMap<PathBuf, SvgImage>,
     /// Width available to images at the last frame.
@@ -97,7 +100,9 @@ pub(crate) struct MarkdownPreview {
     mono: SharedString,
     font_size: f32,
     focus: FocusHandle,
-    scroll: ScrollHandle,
+    /// One item per block: only the blocks on screen are rendered. All of them are measured once (and again
+    /// when the width changes), so the scroll bar knows the document's height.
+    list: ListState,
     code_scroll: HashMap<usize, ScrollHandle>,
     scroll_drag: scrollbar::Drag,
     _observe: Subscription,
@@ -120,6 +125,7 @@ impl MarkdownPreview {
             selection: None,
             selecting: false,
             layouts: RefCell::default(),
+            painted: Rc::default(),
             remote: HashMap::new(),
             svgs: HashMap::new(),
             image_width: Rc::default(),
@@ -130,7 +136,7 @@ impl MarkdownPreview {
             mono: settings.primary_font().to_string().into(),
             font_size: settings.font_size,
             focus: cx.focus_handle(),
-            scroll: ScrollHandle::new(),
+            list: ListState::new(0, ListAlignment::Top, px(600.)).measure_all(),
             code_scroll: HashMap::new(),
             scroll_drag: scrollbar::Drag::default(),
             _observe: cx.observe(source, |this, source, cx| this.sync(&source, cx)),
@@ -140,6 +146,7 @@ impl MarkdownPreview {
                 }
             }),
         };
+        this.list.set_scroll_handler(cx.listener(|this, _: &ListScrollEvent, window, cx| this.preview_scrolled(window, cx)));
         this.sync(source, cx);
         this
     }
@@ -160,7 +167,7 @@ impl MarkdownPreview {
     /// Char offset in the source for Show Source: start of the selected block, or the top visible
     /// block.
     pub(crate) fn source_offset(&self) -> usize {
-        let block = self.selection.map_or_else(|| self.scroll.logical_scroll_top().0, |((a, _), (b, _))| a.min(b));
+        let block = self.selection.map_or_else(|| self.list.logical_scroll_top().item_ix, |((a, _), (b, _))| a.min(b));
         self.sources.get(block).map_or(0, |s| self.text[..s.start].chars().count())
     }
 
@@ -191,7 +198,16 @@ impl MarkdownPreview {
             self.version = (!view.editor.parse_pending()).then_some(version);
             self.path = view.editor.path();
             self.text = view.text();
-            (self.blocks, self.sources) = markdown::parse_with_sources(&self.text);
+            let (blocks, sources) = markdown::parse_with_sources(&self.text);
+            // Blocks that didn't change keep their place in the list (and their measured height).
+            let (replaced, count) = changed_blocks(&self.blocks, &blocks);
+            let top = self.list.logical_scroll_top();
+            self.list.splice(replaced.clone(), count);
+            // Replacing the block at the top of the view moves the view to that block's start: put it back.
+            if replaced.contains(&top.item_ix) && top.item_ix < blocks.len() {
+                self.list.scroll_to(top);
+            }
+            (self.blocks, self.sources) = (blocks, sources);
             let breaks: Vec<usize> = self.text.match_indices('\n').map(|(i, _)| i).collect();
             self.lines = self.sources.iter().map(|s| breaks.partition_point(|b| *b < s.start)).collect();
             self.code = self.blocks.iter().zip(&self.sources).map(|(block, source)| code_highlights(&self.text, block, source, &view.editor)).collect();
@@ -205,11 +221,11 @@ impl MarkdownPreview {
             self.refresh_matches();
             self.fetch_images(cx);
         }
-        let top = source.read(cx).visible_lines().start;
+        let top = source.read(cx).visible_lines(cx).start;
         if self.top_line != Some(top) {
             self.top_line = Some(top);
             if self.user_scroll_at.is_none_or(|t| t.elapsed() > Duration::from_millis(400)) {
-                self.scroll.scroll_to_top_of_item(self.lines.partition_point(|l| *l <= top).saturating_sub(1));
+                self.scroll_to_block(self.lines.partition_point(|l| *l <= top).saturating_sub(1));
                 changed = true;
             }
         }
@@ -254,7 +270,7 @@ impl MarkdownPreview {
         };
         let Some(m) = next.cloned() else { return };
         self.selection = Some(spot(&m));
-        self.scroll.scroll_to_item(m.0);
+        self.list.scroll_to_reveal_item(m.0);
         cx.notify();
     }
 
@@ -284,6 +300,7 @@ impl MarkdownPreview {
                     .await;
                 this.update(cx, |this, cx| {
                     this.remote.insert(url, if result.is_ok() { Remote::Ready(path) } else { Remote::Failed });
+                    this.list.remeasure_items(0..this.blocks.len());
                     cx.notify();
                 })
                 .ok();
@@ -360,6 +377,10 @@ impl MarkdownPreview {
         }
     }
 
+    fn scroll_to_block(&self, block: usize) {
+        self.list.scroll_to(ListOffset { item_ix: block, offset_in_item: px(0.) });
+    }
+
     fn preview_scrolled(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.user_scroll_at = Some(Instant::now());
         cx.on_next_frame(window, |this, _, cx| this.follow_preview(cx));
@@ -369,10 +390,10 @@ impl MarkdownPreview {
     /// (interpolated within a block).
     fn follow_preview(&mut self, cx: &mut Context<Self>) {
         let view = self.source.clone();
-        let (i, offset) = self.scroll.logical_scroll_top();
-        let (Some(&start), Some(bounds)) = (self.lines.get(i), self.scroll.bounds_for_item(i)) else { return };
+        let ListOffset { item_ix: i, offset_in_item: offset } = self.list.logical_scroll_top();
+        let (Some(&start), Some(bounds)) = (self.lines.get(i), self.list.bounds_for_item(i)) else { return };
         let end = self.lines.get(i + 1).copied().unwrap_or_else(|| self.text.matches('\n').count() + 1);
-        let fraction = if bounds.size.height > px(0.) { (-offset / bounds.size.height).clamp(0., 1.) } else { 0. };
+        let fraction = if bounds.size.height > px(0.) { (offset / bounds.size.height).clamp(0., 1.) } else { 0. };
         let line = start as f32 + fraction * end.saturating_sub(start) as f32;
         view.update(cx, |v, cx| v.scroll_to_line(line, cx));
     }
@@ -382,8 +403,9 @@ impl MarkdownPreview {
     /// In a table block: the cell in the mouse's row that is horizontally closest.
     fn hit(&self, position: Point<Pixels>) -> Option<Spot> {
         let layouts = self.layouts.borrow();
+        let painted = self.painted.borrow();
         let mut last = None;
-        for (i, parts) in layouts.iter().enumerate() {
+        for (i, parts) in layouts.iter().enumerate().filter(|(i, _)| painted.contains(i)) {
             let (Some(first), Some(end)) = (parts.first(), parts.last()) else { continue };
             if position.y < first.1.bounds().top() {
                 return Some((i, first.0));
@@ -432,6 +454,7 @@ impl MarkdownPreview {
     pub(crate) fn set_settings(&mut self, settings: &Settings, cx: &mut Context<Self>) {
         self.mono = settings.primary_font().to_string().into();
         self.font_size = settings.font_size;
+        self.list.remeasure_items(0..self.blocks.len());
         cx.notify();
     }
 
@@ -469,7 +492,7 @@ impl MarkdownPreview {
         if let Some(anchor) = target.strip_prefix('#') {
             let heading = self.blocks.iter().position(|b| matches!(b, Block::Heading(_, inline) if markdown::slug(&inline.text) == anchor));
             if let Some(i) = heading {
-                self.scroll.scroll_to_top_of_item(i);
+                self.scroll_to_block(i);
                 cx.notify();
             }
             return;
@@ -541,6 +564,30 @@ impl MarkdownPreview {
             .on_click(ranges, move |i, _, cx| {
                 view.update(cx, |this, cx| this.open_target(&targets[i], cx)).ok();
             })
+            .into_any_element()
+    }
+
+    /// One list item: block `i` in the centered column, marked in `painted` once it is drawn.
+    fn render_item(&self, i: usize, cx: &Context<Self>) -> AnyElement {
+        let Some(block) = self.blocks.get(i) else { return div().into_any_element() };
+        // A block rendered twice in a frame (measured, then drawn) keeps only its last layouts.
+        if let Some(slot) = self.layouts.borrow_mut().get_mut(i) {
+            slot.clear();
+        }
+        // List items are packed tightly; full spacing after other blocks.
+        let item = |b: Option<&Block>| matches!(b, Some(Block::Item { .. }));
+        let tight = item(Some(block)) && item(self.blocks.get(i + 1));
+        let painted = self.painted.clone();
+        div()
+            .relative()
+            .w_full()
+            .flex()
+            .justify_center()
+            .px_6()
+            .child(div().w_full().max_w(px(860.)).pb(px(if tight { 6. } else { 12. })).child(self.render_block(i, block, cx)))
+            .child(canvas(|_, _, _| (), move |_, _, _, _| {
+                painted.borrow_mut().insert(i);
+            }).absolute().size_0())
             .into_any_element()
     }
 
@@ -727,7 +774,8 @@ fn code_highlights(text: &str, block: &Block, source: &Source, editor: &Editor) 
     if code.is_empty() || text.get(at..at + code.len()) != Some(code.as_str()) {
         return Vec::new();
     }
-    let start = text[..at].chars().count();
+    // `text` is the editor's text: the rope knows the char offset without counting from the start.
+    let start = editor.buffer().rope().byte_to_char(at);
     let bytes: Vec<usize> = code.char_indices().map(|(b, _)| b).chain([code.len()]).collect();
     let end = start + bytes.len() - 1;
     editor
@@ -739,6 +787,19 @@ fn code_highlights(text: &str, block: &Block, source: &Source, editor: &Editor) 
 }
 
 /// Matches of `query` in each block's plain text (the same as what is copied).
+/// Space above the first and below the last block.
+const LIST_PAD: f32 = 16.;
+
+/// List items to replace when the blocks `old` become `new`: (old items, number of new items). The equal
+/// blocks around them keep their items; one more block in front is replaced, because a block's spacing
+/// depends on the block after it.
+fn changed_blocks(old: &[Block], new: &[Block]) -> (Range<usize>, usize) {
+    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let suffix = old[prefix..].iter().rev().zip(new[prefix..].iter().rev()).take_while(|(a, b)| a == b).count();
+    let start = prefix.saturating_sub(1);
+    (start..old.len() - suffix, new.len() - suffix - start)
+}
+
 fn find_matches(blocks: &[Block], query: &Query) -> Vec<(usize, Range<usize>)> {
     blocks.iter().enumerate().flat_map(|(i, block)| query.find(&plain(block)).filter(|r| !r.is_empty()).map(move |r| (i, r)).collect::<Vec<_>>()).collect()
 }
@@ -823,18 +884,18 @@ impl Render for MarkdownPreview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.update_svgs(window, cx);
         *self.layouts.borrow_mut() = vec![Vec::new(); self.blocks.len()];
-        let blocks = self.blocks.iter().enumerate().map(|(i, block)| {
-            // List items are packed tightly; full spacing after other blocks.
-            let item = |b: Option<&Block>| matches!(b, Some(Block::Item { .. }));
-            let tight = item(Some(block)) && item(self.blocks.get(i + 1));
-            div()
-                .flex_none()
-                .w_full()
-                .max_w(px(860.))
-                .pb(px(if tight { 6. } else { 12. }))
-                .child(self.render_block(i, block, cx))
-        });
+        self.painted.borrow_mut().clear();
         let preview = cx.weak_entity();
+        let content = match self.blocks.is_empty() {
+            true => div().size_full().flex().justify_center().px_6().py_4().child(div().text_color(self.color("descriptionForeground")).child("Empty document")).into_any_element(),
+            false => {
+                let view = preview.clone();
+                gpui::list(self.list.clone(), move |i, _, cx| view.update(cx, |this, cx| this.render_item(i, cx)).unwrap_or_else(|_| div().into_any_element()))
+                    .size_full()
+                    .py(px(LIST_PAD))
+                    .into_any_element()
+            }
+        };
         div()
             .track_focus(&self.focus)
             .key_context("MarkdownPreview")
@@ -880,27 +941,11 @@ impl Render for MarkdownPreview {
             .font_family(platform::default_ui_font())
             .text_size(px(14.))
             .line_height(px(22.))
-            .child(
-                div()
-                    .id("markdown-preview")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .restrict_scroll_to_axis()
-                    .track_scroll(&self.scroll)
-                    .on_scroll(cx.listener(|this, _: &ScrollEvent, window, cx| {
-                        this.preview_scrolled(window, cx);
-                    }))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .px_6()
-                    .py_4()
-                    .children(blocks)
-                    .when(self.blocks.is_empty(), |d| d.child(div().text_color(self.color("descriptionForeground")).child("Empty document"))),
-            )
-            .child(scrollbar::vertical_for_div(
-                self.scroll.clone(),
+            .child(content)
+            .child(scrollbar::vertical(
+                self.list.clone(),
                 self.scroll_drag.clone(),
+                LIST_PAD * 2.,
                 scrollbar::Colors {
                     thumb: rgba(self.theme.color("scrollbarSlider.background")),
                     hover: rgba(self.theme.color("scrollbarSlider.hoverBackground")),
@@ -915,6 +960,27 @@ impl Render for MarkdownPreview {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn typing_replaces_only_the_list_items_around_the_edit() {
+        let blocks = |text: &str| markdown::parse_with_sources(text).0;
+        let old = blocks("# Title\n\none\n\ntwo\n\nthree\n");
+        // Nothing changed: nothing to replace besides the empty range.
+        assert_eq!(changed_blocks(&old, &old).1, changed_blocks(&old, &old).0.len());
+        // One paragraph edited: it and the block before it.
+        assert_eq!(changed_blocks(&old, &blocks("# Title\n\none\n\ntwo!\n\nthree\n")), (1..3, 2));
+        // A block added in the middle, one removed at the end, and from/to an empty document.
+        assert_eq!(changed_blocks(&old, &blocks("# Title\n\none\n\nnew\n\ntwo\n\nthree\n")), (1..2, 2));
+        assert_eq!(changed_blocks(&old, &blocks("# Title\n\none\n\ntwo\n")), (2..4, 1));
+        assert_eq!(changed_blocks(&[], &old), (0..0, 4));
+        assert_eq!(changed_blocks(&old, &[]), (0..4, 0));
+        // Applying the answer to a list of that length always gives the new length.
+        for new in [blocks("x\n"), blocks("# Title\n\nthree\n"), blocks("one\n\none\n\none\n\none\n\none\n")] {
+            let (range, count) = changed_blocks(&old, &new);
+            assert!(range.start <= range.end && range.end <= old.len());
+            assert_eq!(old.len() - range.len() + count, new.len());
+        }
+    }
+
     #[test]
     fn code_scroll_stays_within_the_long_line() {
         let shift = |offset, delta| super::code_scroll_x(gpui::px(offset), gpui::px(delta), gpui::px(100.));
@@ -968,7 +1034,7 @@ mod tests {
 
     #[test]
     fn code_blocks_take_scopes_from_the_markdown_source() {
-        let md = "# A\n\n```rust\nfn main() {}\n```\n\n> ```rust\n> fn x() {}\n> fn y() {}\n> ```\n";
+        let md = "# Á é\n\n```rust\nfn main() {}\n```\n\n> ```rust\n> fn x() {}\n> fn y() {}\n> ```\n";
         let editor = Editor::new(Buffer::from_text(md), Some("a.md".into()));
         let (blocks, sources) = markdown::parse_with_sources(md);
         let Block::Code { text, .. } = &blocks[1] else { panic!("{blocks:?}") };

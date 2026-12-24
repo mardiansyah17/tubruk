@@ -6,9 +6,13 @@ mod history;
 
 pub use history::{HistoryEntry, LocalHistory};
 
+use std::borrow::Cow;
 use std::collections::HashSet;
+use std::io::Read;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use editor::Query;
 use ignore::WalkBuilder;
@@ -81,15 +85,54 @@ impl Project {
 
     /// All files (not folders), relative to the root, sorted.
     pub fn files(&self) -> Vec<PathBuf> {
-        let mut files: Vec<PathBuf> = self
-            .walker(&self.root)
-            .build()
-            .filter_map(Result::ok)
-            .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
-            .filter_map(|e| e.path().strip_prefix(&self.root).ok().map(Path::to_path_buf))
-            .collect();
+        // Folders are read on several threads; the order comes from the sort.
+        let found = Mutex::new(Vec::new());
+        self.walker(&self.root).build_parallel().run(|| {
+            Box::new(|entry| {
+                if let Ok(e) = entry
+                    && e.file_type().is_some_and(|t| t.is_file())
+                    && let Ok(rel) = e.path().strip_prefix(&self.root)
+                {
+                    found.lock().unwrap().push(rel.to_path_buf());
+                }
+                ignore::WalkState::Continue
+            })
+        });
+        let mut files = found.into_inner().unwrap();
         files.sort();
         files
+    }
+
+    /// The top-level folders holding `paths` (absolute), if every path lies inside a top-level folder
+    /// that the root `.gitignore` excludes (`target/`, `node_modules/`): such changes can't alter the
+    /// file list or the search. `None` as soon as one path is anywhere else.
+    // ponytail: only top-level folders and only the root `.gitignore`: a folder excluded there can't be
+    // re-included by any other git ignore file. With a root `.ignore` (which outranks `.gitignore` in the
+    // walker) the answer is always `None`; one in a parent folder of the project is not looked at.
+    pub fn ignored_top_dirs(&self, paths: &[PathBuf]) -> Option<Vec<PathBuf>> {
+        if paths.is_empty() || self.root.join(".ignore").exists() {
+            return None;
+        }
+        let mut builder = ignore::gitignore::GitignoreBuilder::new(&self.root);
+        if builder.add(self.root.join(".gitignore")).is_some() {
+            return None;
+        }
+        let rules = builder.build().ok()?;
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for path in paths {
+            let mut parts = path.strip_prefix(&self.root).ok()?.components();
+            let top = parts.next()?;
+            // A path with nothing below its first part may be a file: not known to be a folder.
+            parts.next()?;
+            if !rules.matched(Path::new(top.as_os_str()), true).is_ignore() {
+                return None;
+            }
+            let dir = self.root.join(top);
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+        Some(dirs)
     }
 
     /// Direct contents of a folder (relative to the root) for the explorer, ordered like VS Code
@@ -122,27 +165,68 @@ impl Project {
         entries
     }
 
-    /// Search for `query` in all text (UTF-8) files of the project. Stops after `limit` matches.
-    // ponytail: sequential on one thread and reads file contents from disk (not unsaved
-    // changes); use WalkParallel + open buffer contents if needed.
-    pub fn search(&self, query: &Query, limit: usize) -> Vec<FileMatches> {
-        let mut out = Vec::new();
-        let mut total = 0;
-        for path in self.files() {
-            let Ok(text) = std::fs::read_to_string(self.root.join(&path)) else { continue };
-            // Match the editor contents: no BOM, lines separated by `\n`.
-            let text = text.strip_prefix('\u{feff}').unwrap_or(&text).replace("\r\n", "\n");
-            let matches = search_text(query, &text, limit - total);
-            if !matches.is_empty() {
-                total += matches.len();
-                out.push(FileMatches { path, matches });
-                if total >= limit {
-                    break;
+    /// Search for `query` in all text (UTF-8) files of the project, in file order. Stops after `limit`
+    /// matches, or early with what it has once `cancel` is set (a newer search replaced this one).
+    /// Files with a NUL byte in their first `SNIFF` bytes count as binary and are skipped, like VS Code.
+    // ponytail: reads file contents from disk (not unsaved changes); use open buffer contents if needed.
+    pub fn search(&self, query: &Query, limit: usize, cancel: &AtomicBool) -> Vec<FileMatches> {
+        let files = self.files();
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let (mut out, mut total) = (Vec::new(), 0);
+        // Files of one batch are read on all cores, then merged in file order: the result is the same
+        // as reading them one by one, and a search that fills `limit` early doesn't read the rest.
+        for batch in files.chunks(threads * 64) {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let found: Vec<Vec<LineMatch>> = std::thread::scope(|s| {
+                let workers: Vec<_> = batch
+                    .chunks(batch.len().div_ceil(threads))
+                    .map(|part| s.spawn(move || part.iter().map(|path| self.search_file(path, query, limit, cancel)).collect::<Vec<_>>()))
+                    .collect();
+                workers.into_iter().flat_map(|w| w.join().expect("search worker")).collect()
+            });
+            for (path, mut matches) in batch.iter().zip(found) {
+                matches.truncate(limit - total);
+                if !matches.is_empty() {
+                    total += matches.len();
+                    out.push(FileMatches { path: path.clone(), matches });
+                    if total >= limit {
+                        return out;
+                    }
                 }
             }
         }
         out
     }
+
+    /// Up to `limit` matches in one file (relative to the root); none if it isn't UTF-8 text.
+    fn search_file(&self, path: &Path, query: &Query, limit: usize, cancel: &AtomicBool) -> Vec<LineMatch> {
+        if cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let Some(text) = read_text(&self.root.join(path)) else { return Vec::new() };
+        // Match the editor contents: no BOM, lines separated by `\n`.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        let text = if text.contains('\r') { Cow::Owned(text.replace("\r\n", "\n")) } else { Cow::Borrowed(text) };
+        search_text(query, &text, limit)
+    }
+}
+
+/// Bytes checked for NUL before the rest of a file is read.
+const SNIFF: usize = 8192;
+
+/// Contents of a UTF-8 text file; `None` for binary files (decided from the first `SNIFF` bytes, so a
+/// large binary isn't read whole) and unreadable ones.
+fn read_text(path: &Path) -> Option<String> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.by_ref().take(SNIFF as u64).read_to_end(&mut bytes).ok()?;
+    if bytes.contains(&0) {
+        return None;
+    }
+    file.read_to_end(&mut bytes).ok()?;
+    String::from_utf8(bytes).ok()
 }
 
 /// Matches per line in `text` (lines separated by `\n`).
@@ -188,7 +272,9 @@ fn score(query: &str, text: &str) -> Option<i64> {
     let mut q = query.chars().flat_map(char::to_lowercase).peekable();
     for (i, c) in text.chars().enumerate() {
         let Some(&want) = q.peek() else { break };
-        if c.to_lowercase().eq(std::iter::once(want)) {
+        // ASCII (nearly every path) lowercases to one char without going through the Unicode tables.
+        let hit = if c.is_ascii() { c.to_ascii_lowercase() == want } else { c.to_lowercase().eq(std::iter::once(want)) };
+        if hit {
             total += 1;
             if last_match == Some(i.wrapping_sub(1)) {
                 total += 5;
@@ -385,8 +471,9 @@ mod tests {
     fn searches_files_by_line() {
         let root = temp_project("search");
         let p = Project::open(&root);
-        let results = p.search(&Query::new("hello", false, false, false).unwrap(), 100);
-        let limited = p.search(&Query::new("hello", false, false, false).unwrap(), 1);
+        let go = AtomicBool::new(false);
+        let results = p.search(&Query::new("hello", false, false, false).unwrap(), 100, &go);
+        let limited = p.search(&Query::new("hello", false, false, false).unwrap(), 1, &go);
         std::fs::remove_dir_all(&root).unwrap();
 
         assert_eq!(results.len(), 2, "target/ is ignored");
@@ -403,6 +490,68 @@ mod tests {
         let q = Query::new("x", true, false, false).unwrap();
         let m = search_text(&q, "é x\n\nax", 10);
         assert_eq!(m.iter().map(|m| (m.line, m.cols.clone())).collect::<Vec<_>>(), vec![(0, 2..3), (2, 1..2)]);
+    }
+
+    #[test]
+    fn search_over_many_files_keeps_file_order_and_the_limit() {
+        let root = temp_project("many");
+        // More files than one batch on any machine, three matches each; binary and non-UTF-8 files are skipped.
+        let count = std::thread::available_parallelism().map_or(1, |n| n.get()) * 64 + 40;
+        for i in 0..count {
+            std::fs::write(root.join(format!("src/f{i:05}.txt")), "needle\r\nneedle needle\r\n").unwrap();
+        }
+        std::fs::write(root.join("src/binary.bin"), b"needle\0needle").unwrap();
+        std::fs::write(root.join("src/latin1.txt"), b"needle \xe9").unwrap();
+        let p = Project::open(&root);
+        let query = Query::new("needle", true, false, false).unwrap();
+        let go = AtomicBool::new(false);
+        let all = p.search(&query, usize::MAX, &go);
+        let names: Vec<PathBuf> = (0..count).map(|i| Path::new("src").join(format!("f{i:05}.txt"))).collect();
+        assert_eq!(all.iter().map(|f| f.path.clone()).collect::<Vec<_>>(), names);
+        assert!(all.iter().all(|f| f.matches.iter().map(|m| (m.line, m.cols.clone())).eq([(0, 0..6), (1, 0..6), (1, 7..13)])));
+        // The limit cuts inside a file, exactly as a file-by-file search would.
+        let limited = p.search(&query, 3 * 10 + 2, &go);
+        assert_eq!(limited.len(), 11);
+        assert_eq!(limited[..10], all[..10]);
+        assert_eq!(limited[10].matches, all[10].matches[..2]);
+        // A search that was replaced stops without reading on.
+        assert!(p.search(&query, usize::MAX, &AtomicBool::new(true)).is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn only_changes_inside_ignored_top_folders_count_as_ignored() {
+        let root = temp_project("ignored");
+        std::fs::write(root.join(".gitignore"), "target/\n*.log\n/dist\n!keep/\n").unwrap();
+        let p = Project::open(&root);
+        let at = |names: &[&str]| names.iter().map(|n| root.join(n)).collect::<Vec<_>>();
+        assert_eq!(p.ignored_top_dirs(&at(&["target/debug/a.o", "dist/x.js", "target/b"])), Some(at(&["target", "dist"])));
+        // One path elsewhere, a top-level entry that may be a file, a nested folder of the same name, git state.
+        assert_eq!(p.ignored_top_dirs(&at(&["target/a.o", "src/main.rs"])), None);
+        assert_eq!(p.ignored_top_dirs(&at(&["build.log"])), None);
+        assert_eq!(p.ignored_top_dirs(&at(&["target"])), None);
+        assert_eq!(p.ignored_top_dirs(&at(&["src/dist/x.js"])), None);
+        assert_eq!(p.ignored_top_dirs(&at(&["target/a.o", ".git/index"])), None);
+        assert_eq!(p.ignored_top_dirs(&at(&["keep/a"])), None);
+        assert_eq!(p.ignored_top_dirs(&[]), None);
+        assert_eq!(p.ignored_top_dirs(&[PathBuf::from("/elsewhere/target/a")]), None);
+        // What it promises: the file list doesn't contain anything from those folders.
+        std::fs::create_dir_all(root.join("dist")).unwrap();
+        std::fs::write(root.join("dist/x.js"), "").unwrap();
+        assert!(p.files().iter().all(|f| !f.starts_with("target") && !f.starts_with("dist")));
+        // `.ignore` outranks `.gitignore` in the walker: no promise then.
+        std::fs::write(root.join(".ignore"), "!target/\n").unwrap();
+        assert_eq!(p.ignored_top_dirs(&at(&["target/a.o"])), None);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn fuzzy_score_folds_case_for_ascii_and_other_letters() {
+        assert_eq!(fuzzy_score("MAIN", "src/main.rs"), fuzzy_score("main", "src/Main.rs"));
+        assert!(fuzzy_score("éa", "src/École/a.rs").is_some());
+        assert!(fuzzy_score("aé", "src/École/a.rs").is_none());
+        assert!(fuzzy_score("éc", "src/École.rs").is_some());
+        assert!(fuzzy_score("mx", "src/main.rs").is_none());
     }
 
     #[test]

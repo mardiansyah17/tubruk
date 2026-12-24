@@ -1093,7 +1093,7 @@ impl Workspace {
             false => s.search_closed.get().and_then(|at| anim::exit_progress(at.elapsed(), anim::EXIT)),
         };
         if closing.is_some() {
-            window.request_animation_frame();
+            self.animate(window);
         }
         let toolbar = if let Some(t) = closing {
             let ghost = div()
@@ -1277,7 +1277,7 @@ impl Workspace {
             Some((_, Some(drag))) => drag,
             _ if s.tab_pos.target() == target => {
                 if s.tab_pos.is_running(now) {
-                    window.request_animation_frame();
+                    self.animate(window);
                 }
                 s.tab_pos.value_at(now)
             }

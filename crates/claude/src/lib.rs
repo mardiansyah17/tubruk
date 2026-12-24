@@ -154,6 +154,15 @@ fn limits_from_get_usage(response: &Value) -> Vec<Limit> {
         .collect()
 }
 
+/// Text of a `side_question` response. `synthetic`: a notice of the CLI (an API error, a limit) in place of an answer.
+fn side_answer(response: &Value) -> Result<String> {
+    match response["response"].as_str().map(str::trim).filter(|t| !t.is_empty()) {
+        Some(notice) if response["synthetic"] == true => Err(anyhow!("{notice}")),
+        Some(answer) => Ok(answer.to_string()),
+        None => Err(anyhow!("Claude gave no answer")),
+    }
+}
+
 /// User message for the CLI's stdin: context text blocks first, then images (`(MIME type, data)`),
 /// then the user's text.
 fn user_message(text: &str, context: &[String], images: &[(&str, &[u8])]) -> Value {
@@ -174,7 +183,32 @@ fn user_message(text: &str, context: &[String], images: &[(&str, &[u8])]) -> Val
         "message": {"role": "user", "content": content},
         "parent_tool_use_id": null,
         "session_id": "",
+        "uuid": uuid::Uuid::new_v4().to_string(),
     })
+}
+
+/// A user message as written to the CLI: enough to take it back out of the CLI's queue and send it again.
+/// The CLI reports its uuid when it starts on it (`command_lifecycle`) and in its echo ([`Event::User`]).
+pub struct Sent(Value);
+
+impl Sent {
+    pub fn new(text: &str, context: &[String], images: &[(&str, &[u8])]) -> Self {
+        Self(user_message(text, context, images))
+    }
+
+    pub fn uuid(&self) -> &str {
+        self.0["uuid"].as_str().unwrap_or_default()
+    }
+
+    /// The same message, but not queued: the CLI moves a running command or subagent to the background, or
+    /// interrupts the reply being written. `origin` is what makes it try the background first. A new
+    /// uuid, because the CLI ignores a uuid it has seen.
+    fn right_away(mut self) -> Self {
+        self.0["uuid"] = uuid::Uuid::new_v4().to_string().into();
+        self.0["priority"] = "now".into();
+        self.0["origin"] = json!({"kind": "human"});
+        self
+    }
 }
 
 /// Turn one stdout message (other than control messages) into events. Messages only useful to
@@ -386,8 +420,34 @@ impl Session {
 
     /// Send a user message, preceded by `context` blocks (e.g. the editor selection) and images
     /// `(MIME type, data)` if any. If Claude is busy, the message is queued by the CLI.
-    pub fn send_message(&self, text: &str, context: &[String], images: &[(&str, &[u8])]) {
-        let _ = self.outgoing.send(Some(user_message(text, context, images)));
+    pub fn send_message(&self, text: &str, context: &[String], images: &[(&str, &[u8])]) -> Sent {
+        let sent = Sent::new(text, context, images);
+        let _ = self.outgoing.send(Some(sent.0.clone()));
+        sent
+    }
+
+    /// Take message `uuid` out of the CLI's queue; `false` if the CLI has already started on it.
+    pub fn cancel_message(&self, uuid: &str) -> impl Future<Output = Result<bool>> + use<> {
+        let response = self.request("cancel_async_message", json!({"message_uuid": uuid}));
+        async move { Ok(response.await?["cancelled"] == true) }
+    }
+
+    /// Send a message taken back with [`Self::cancel_message`] again, this time without queueing.
+    // ponytail: with other messages queued and a command started less than about 3 seconds ago, the CLI
+    // (2.1.357) waits for that command instead of moving it to the background.
+    pub fn send_now(&self, sent: Sent) -> Sent {
+        let sent = sent.right_away();
+        let _ = self.outgoing.send(Some(sent.0.clone()));
+        sent
+    }
+
+    /// Side question (`/btw` in the terminal, which the CLI refuses as a message in this mode): answered from
+    /// the conversation so far without tools, next to a running turn and without becoming part of the history.
+    /// `before`: earlier side questions and their answers, which the CLI does not remember.
+    pub fn side_question(&self, question: &str, before: &[(String, String)]) -> impl Future<Output = Result<String>> + use<> {
+        let history: Vec<_> = before.iter().map(|(question, response)| json!({"question": question, "response": response})).collect();
+        let response = self.request("side_question", json!({"question": question, "history": history}));
+        async move { side_answer(&response.await?) }
     }
 
     /// Control request `subtype` with extra parameters `params` (object or `null`).
@@ -641,6 +701,18 @@ mod tests {
     }
 
     #[test]
+    fn a_message_sent_right_away_is_the_same_message_with_a_new_uuid() {
+        let message = user_message("hi", &["<ctx/>".into()], &[]);
+        let queued = Sent(message.clone());
+        assert!(!queued.uuid().is_empty());
+        assert!(message["priority"].is_null(), "queued by default");
+        let now = Sent(message.clone()).right_away();
+        assert_ne!(now.uuid(), queued.uuid(), "the CLI ignores a uuid it has seen");
+        assert_eq!(now.0["message"], message["message"]);
+        assert_eq!((&now.0["priority"], &now.0["origin"]["kind"]), (&json!("now"), &json!("human")));
+    }
+
+    #[test]
     fn usage_from_both_sources() {
         let get_usage = json!({"rate_limits": {
             "five_hour": {"utilization": 5, "utilization_precise": 4.7, "resets_at": "2026-12-05T12:10:00+00:00"},
@@ -801,6 +873,62 @@ mod tests {
     fn spawn_missing_program_fails() {
         let o = Options { cwd: std::env::temp_dir(), ..Default::default() };
         assert!(Session::spawn("nonexistent-claude", &o, |_| {}).is_err());
+    }
+
+    #[test]
+    fn side_answers_tell_notices_from_answers() {
+        assert_eq!(side_answer(&json!({"response": " yes\n", "synthetic": false})).unwrap(), "yes");
+        assert_eq!(side_answer(&json!({"response": "Overloaded", "synthetic": true})).unwrap_err().to_string(), "Overloaded");
+        assert_eq!(side_answer(&json!({"response": null})).unwrap_err().to_string(), "Claude gave no answer");
+    }
+
+    /// A queued message taken back and sent right away interrupts the reply; the other queued ones follow,
+    /// each reported by uuid when the CLI starts on it (`ui` moves them out of the queue on that).
+    #[test]
+    #[ignore = "needs a logged-in `claude` CLI (uses quota); run when the CLI version goes up"]
+    fn live_send_now_and_side_question() {
+        use futures::FutureExt;
+        let cwd = std::env::temp_dir().join("tubruk-claude-live-now");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let o = Options { cwd, model: Some("haiku".into()), effort: Some("low".into()), ..Default::default() };
+        let (tx, rx) = mpsc::channel();
+        let (session, init) = Session::spawn("claude", &o, move |e| {
+            let _ = tx.send(e);
+        })
+        .unwrap();
+        futures::executor::block_on(init).unwrap();
+        let next = || rx.recv_timeout(Duration::from_secs(60)).expect("no event within a minute");
+        // Works before the first message too.
+        assert!(futures::executor::block_on(session.side_question("What is 2 + 3? Digits only.", &[])).unwrap().contains('5'));
+        let first = session.send_message("The secret word is PAPAYA. Write a 900 word story about a lighthouse. No tools.", &[], &[]);
+        while !matches!(next(), Event::TextDelta { .. }) {}
+        // Answered next to the running turn, from its conversation.
+        // Two at the same time, one of them a follow-up.
+        let before = [("The code is 4711. Say OK.".to_string(), "OK".to_string())];
+        let answers = [session.side_question("What is the secret word? One word.", &[]).boxed(), session.side_question("What was the code? Digits only.", &before).boxed()];
+        let answers = futures::executor::block_on(futures::future::join_all(answers));
+        assert!(answers[0].as_ref().unwrap().contains("PAPAYA") && answers[1].as_ref().unwrap().contains("4711"), "{answers:?}");
+        // A slash command is reported the same way.
+        let command = session.send_message("/usage", &[], &[]);
+        let word = session.send_message("Reply with the single word MANGO.", &[], &[]);
+        let old = word.uuid().to_string();
+        assert!(futures::executor::block_on(session.cancel_message(&old)).unwrap(), "still queued");
+        assert!(!futures::executor::block_on(session.cancel_message(first.uuid())).unwrap(), "already started");
+        let word = session.send_now(word);
+        let (mut started, mut replies) = (Vec::new(), Vec::new());
+        while started.len() < 2 || replies.len() < 3 {
+            match next() {
+                Event::Other(v) if v["type"] == "command_lifecycle" && v["state"] == "started" => started.push(v["command_uuid"].as_str().unwrap().to_string()),
+                Event::TurnEnd { is_error, text, .. } => {
+                    assert!(!is_error, "an interrupted reply is not an error: {text}");
+                    replies.push(text);
+                }
+                Event::Exited { stderr } => panic!("CLI exited: {stderr}"),
+                _ => {}
+            }
+        }
+        assert_eq!(started, [word.uuid(), command.uuid()], "sent right away first; never the message taken back");
+        assert!(replies[1].contains("MANGO"), "{replies:?}");
     }
 
     #[test]

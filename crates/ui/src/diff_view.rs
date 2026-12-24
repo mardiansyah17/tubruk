@@ -68,9 +68,10 @@ struct Side {
 }
 
 impl Side {
-    fn new(text: &str, path: &Path, tab_size: usize) -> Self {
-        let editor = Editor::new(Buffer::from_text(text), Some(path.to_path_buf()));
-        let all = editor.highlights(0..editor.buffer().len_chars());
+    /// `colors: false` leaves `spans` empty (no parse): for a side that is drawn by an editor instead.
+    fn new(text: &str, path: &Path, tab_size: usize, colors: bool) -> Self {
+        let editor = Editor::new(Buffer::from_text(text), colors.then(|| path.to_path_buf()));
+        let all = if colors { editor.highlights(0..editor.buffer().len_chars()) } else { Vec::new() };
         let buffer = editor.buffer();
         let mut next = 0;
         let (mut lines, mut spans) = (Vec::new(), Vec::new());
@@ -118,8 +119,14 @@ struct FileDiff {
 
 impl FileDiff {
     fn new(path: PathBuf, before: &str, after: &str, note: Option<String>, tab_size: usize) -> Self {
+        Self::build(path, before, after, note, tab_size, None, true)
+    }
+
+    /// `old`: the old side of a previous diff with the same `before` (parsing and coloring a whole file per
+    /// keystroke in the new side is the expensive part). `new_colors`: see [`Side::new`].
+    fn build(path: PathBuf, before: &str, after: &str, note: Option<String>, tab_size: usize, old: Option<Side>, new_colors: bool) -> Self {
         let rows = git::side_by_side(before, after);
-        let (old, new) = (Side::new(before, &path, tab_size), Side::new(after, &path, tab_size));
+        let (old, new) = (old.unwrap_or_else(|| Side::new(before, &path, tab_size, true)), Side::new(after, &path, tab_size, new_colors));
         let (old_raw, new_raw): (Vec<&str>, Vec<&str>) = (before.lines().collect(), after.lines().collect());
         let raw = |lines: &[&str], i: usize| lines.get(i).copied().unwrap_or_default().to_string();
         let marks = rows
@@ -378,8 +385,11 @@ impl DiffView {
             return;
         }
         let path = self.path().to_path_buf();
+        // `self.before` is the text `files[0].old` was built from.
+        let old = self.files.pop().filter(|_| before == self.before).map(|f| f.old);
         self.before = before.to_string();
-        self.files = vec![FileDiff::new(path, before, after, None, self.tab_size)];
+        // With editors attached the new side is drawn by its editor: its own colors are never shown.
+        self.files = vec![FileDiff::build(path, before, after, None, self.tab_size, old, self.editors.is_none())];
         self.lines = (0..self.files[0].rows.len()).map(|i| Line::Row(0, i)).collect();
         self.relayout();
         self.cursor = self.cursor.filter(|&c| c < self.visible().len());
@@ -1016,7 +1026,7 @@ mod tests {
 
     #[test]
     fn marks_follow_tab_expansion() {
-        let side = Side::new("\tx = 1\nfoo\n", Path::new("a.txt"), 4);
+        let side = Side::new("\tx = 1\nfoo\n", Path::new("a.txt"), 4, true);
         assert_eq!(side.lines[0].text(), "    x = 1");
         // Byte 1 (`x`) in the original line → byte 4 after the tab becomes 4 spaces.
         assert_eq!(side.to_display(0, "\tx = 1", &[1..2]), vec![4..5]);
@@ -1066,6 +1076,20 @@ mod tests {
         assert_eq!(texts, [(1, vec!["b".to_string(), "c".to_string()])]);
         let tail = FileDiff::new(PathBuf::from("x.txt"), "a\nb\n", "a\n", None, 4);
         assert_eq!(inline_zones(&tail).iter().map(|(l, _)| *l).collect::<Vec<_>>(), [1], "delete at the end: above the last empty line");
+    }
+
+    #[test]
+    fn reused_old_side_and_uncolored_new_side_give_the_same_diff() {
+        let (before, after) = ("fn a() {}\n\tlet b = 1;\n", "fn a() {}\n\tlet c = 2;\nfn d() {}\n");
+        let path = PathBuf::from("x.rs");
+        let full = FileDiff::new(path.clone(), before, after, None, 4);
+        assert!(full.new.spans.iter().any(|s| !s.is_empty()));
+        let old = FileDiff::new(path.clone(), before, "", None, 4).old;
+        let fast = FileDiff::build(path, before, after, None, 4, Some(old), false);
+        assert_eq!((&fast.marks, fast.stats, &fast.old.spans), (&full.marks, full.stats, &full.old.spans));
+        let texts = |s: &Side| s.lines.iter().map(|l| l.text().to_string()).collect::<Vec<_>>();
+        assert_eq!((texts(&fast.old), texts(&fast.new)), (texts(&full.old), texts(&full.new)));
+        assert!(fast.new.spans.iter().all(Vec::is_empty) && fast.new.spans.len() == full.new.spans.len());
     }
 
     #[test]

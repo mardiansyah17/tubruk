@@ -82,6 +82,7 @@ icons! {
     Locate => "locate",
     Lock => "lock",
     Menu => "menu",
+    Message => "message",
     Minus => "minus",
     Music => "music",
     More => "more",

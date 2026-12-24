@@ -288,7 +288,7 @@ impl Workspace {
                             .child(icon(glyph, 14., this.color(color)))
                             .child(div().flex_none().child(name))
                             .child(div().min_w_0().truncate().text_color(muted).child(if detail.is_empty() { file.clone() } else { format!("{detail} · {file}") }))
-                            .tooltip(this.tooltip(SharedString::from(path.as_ref().map(|p| p.display().to_string()).unwrap_or_default())))
+                            .tooltip(this.tooltip(SharedString::from(path.as_ref().map(|p| p.display().to_string()).unwrap_or_default()).into()))
                             .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
                                 this.open_context_menu(Target::Hierarchy(i), event.position, cx)
                             }))

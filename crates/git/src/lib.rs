@@ -703,6 +703,12 @@ impl Repo {
         git(&self.root, &["show-ref", "--head"], None).unwrap_or_default()
     }
 
+    /// Whether the index holds any file inside `dir` (relative to the repo): changes in an ignored
+    /// folder only show up in the status if something in it is tracked anyway.
+    pub fn tracks_any(&self, dir: &Path) -> Result<bool, String> {
+        git(&self.root, &["ls-files", "--", &arg(dir)], None).map(|out| !out.trim().is_empty())
+    }
+
     /// Index blob ids for `paths` (those not in the index are not listed): a file's index
     /// contents only need re-reading if its id changed.
     pub fn index_ids(&self, paths: &[PathBuf]) -> Result<Vec<(PathBuf, String)>, String> {
@@ -1661,6 +1667,9 @@ mod tests {
         std::fs::write(dir.join("b.txt"), "x\n").unwrap();
         repo.stage(&[PathBuf::from("b.txt")]).unwrap();
         assert_ne!(repo.index_ids(&[PathBuf::from("b.txt")]).unwrap()[0].1, ids[0].1, "stage changes the id");
+
+        assert!(repo.tracks_any(Path::new(".")).unwrap());
+        assert!(!repo.tracks_any(Path::new("target")).unwrap());
 
         repo.create_tag("v1", "HEAD", "").unwrap();
         repo.create_tag("v2", "HEAD", "Release two").unwrap();

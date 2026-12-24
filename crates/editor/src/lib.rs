@@ -1864,6 +1864,9 @@ impl Editor {
     }
 }
 
+/// Number of edits in one step above which the syntax caches are dropped instead of shifted per edit.
+const BULK_EDITS: usize = 32;
+
 /// Apply `edits` (ranges in the old text) in order from the front while shifting the following
 /// offsets by `delta`. Selections of other editors over the same document are remapped
 /// through `map_offset`.
@@ -1884,6 +1887,11 @@ fn apply(doc: &mut Document, selections: &mut Vec<Selection>, id: usize, kind: E
         view.linked.clear();
     }
     let syntax = doc.syntax.get_mut();
+    // Each edit shifts every cached bracket token and injection of the document: with many edits
+    // (Replace All, formatting) collecting them again once is far cheaper.
+    if edits.len() > BULK_EDITS && let Some(syntax) = syntax.as_mut() {
+        syntax.forget_caches();
+    }
     let mut delta = 0isize;
     let mut prev_end = 0;
     // (range in the old text, replacement text length)
@@ -3177,6 +3185,15 @@ fn x() {}"), Some("a.rs".into()));
         assert_eq!(e.text(), "1a 22b\n3c");
         e.undo();
         assert_eq!(e.text(), "a1 b22\nc3");
+    }
+
+    #[test]
+    fn replace_all_with_many_matches_keeps_colors_and_brackets_right() {
+        let mut e = Editor::new(Buffer::from_text(&"f([a1]); // a1\n".repeat(BULK_EDITS + 8)), Some("a.rs".into()));
+        let all = |e: &Editor| (e.highlights(0..e.buffer().len_chars()), e.bracket_levels(0..e.buffer().len_chars()));
+        all(&e);
+        assert_eq!(e.replace_all(&Query::new("[a1", false, false, false).unwrap(), "{(b"), BULK_EDITS + 8);
+        assert_eq!(all(&e), all(&Editor::new(Buffer::from_text(&e.text()), Some("a.rs".into()))));
     }
 
     #[test]

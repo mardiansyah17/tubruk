@@ -150,7 +150,7 @@ impl Workspace {
             let id = view.entity_id();
             let (version, visible, lines) = {
                 let v = view.read(cx);
-                (v.editor.version(), v.visible_lines(), v.editor.buffer().len_lines())
+                (v.editor.version(), v.visible_lines(cx), v.editor.buffer().len_lines())
             };
             let state = self.lsp.lenses.entry(id).or_default();
             if state.version != Some(version) {

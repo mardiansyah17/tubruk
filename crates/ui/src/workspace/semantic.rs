@@ -158,7 +158,7 @@ impl Workspace {
             let id = view.entity_id();
             let (version, lines, visible) = {
                 let v = view.read(cx);
-                (v.editor.version(), v.editor.buffer().len_lines(), v.visible_lines())
+                (v.editor.version(), v.editor.buffer().len_lines(), v.visible_lines(cx))
             };
             let state = self.lsp.semantic.entry(id).or_default();
             if !enabled || !provider.is_object() {

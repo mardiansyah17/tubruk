@@ -16,8 +16,10 @@ pub struct Theme {
     /// `"dark"` or `"light"`; determines the built-in theme used as fallback for missing keys.
     #[serde(default, rename = "type")]
     kind: String,
-    #[serde(default)]
-    colors: HashMap<String, String>,
+    /// Parsed when the theme is loaded (`0xRRGGBBAA`): `color` is called for every element drawn.
+    /// Values that aren't colors are left out, so their keys fall back like missing ones.
+    #[serde(default, deserialize_with = "colors")]
+    colors: HashMap<String, u32>,
     #[serde(default, rename = "tokenColors", deserialize_with = "token_rules")]
     token_colors: Vec<TokenRule>,
     /// `"semanticHighlighting"`: the theme asks for semantic token colors. Used when
@@ -49,6 +51,11 @@ struct TokenSettings {
     foreground: Option<String>,
     #[serde(rename = "fontStyle")]
     font_style: Option<String>,
+}
+
+fn colors<'de, D: serde::Deserializer<'de>>(d: D) -> Result<HashMap<String, u32>, D::Error> {
+    let raw = HashMap::<String, String>::deserialize(d)?;
+    Ok(raw.into_iter().filter_map(|(key, hex)| Some((key, parse_hex(&hex)?))).collect())
 }
 
 /// `tokenColors` may be a path to a `.tmTheme` file; that's not supported yet and is ignored.
@@ -106,7 +113,8 @@ impl Theme {
 
     /// Built-in theme named `name` (case-insensitive).
     pub fn named(name: &str) -> Option<Theme> {
-        Self::builtin().into_iter().find(|t| t.name.eq_ignore_ascii_case(name))
+        // Parsed one by one until found: the theme in use is all a starting window needs.
+        BUILTIN.iter().map(|json| settings::parse_jsonc::<Theme>(json).expect("built-in theme is valid")).find(|t| t.name.eq_ignore_ascii_case(name))
     }
 
     pub fn is_light(&self) -> bool {
@@ -125,13 +133,16 @@ impl Theme {
 
     /// Overrides one color (`#rrggbb`/`#rrggbbaa`), e.g. a user-chosen palette for one component.
     pub fn set_color(&mut self, key: &str, hex: String) {
-        self.colors.insert(key.to_string(), hex);
+        match parse_hex(&hex) {
+            Some(color) => self.colors.insert(key.to_string(), color),
+            None => self.colors.remove(key),
+        };
     }
 
     /// Color for a VS Code key (e.g. `editor.background`), falling back to the built-in theme of the
     /// same kind (dark/light) if this theme doesn't define it.
     pub fn color(&self, key: &str) -> u32 {
-        let get = |t: &Theme| t.colors.get(key).and_then(|v| parse_hex(v));
+        let get = |t: &Theme| t.colors.get(key).copied();
         get(self)
             .or_else(|| self.with_base(get))
             .or_else(|| DEFAULT.with(get))
@@ -256,6 +267,17 @@ pub fn parse_hex(s: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colors_that_are_not_hex_fall_back_to_the_base_theme() {
+        let mut t: Theme = settings::parse_jsonc(r##"{"colors": {"editor.background": "red", "foreground": "#102030"}}"##).unwrap();
+        assert_eq!(t.color("foreground"), 0x102030ff);
+        assert_eq!(t.color("editor.background"), Theme::default_dark().color("editor.background"));
+        t.set_color("foreground", "#fff".into());
+        assert_eq!(t.color("foreground"), 0xffffffff);
+        t.set_color("foreground", "nope".into());
+        assert_eq!(t.color("foreground"), Theme::default_dark().color("foreground"));
+    }
 
     #[test]
     fn hex_formats() {

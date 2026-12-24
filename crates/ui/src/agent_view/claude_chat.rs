@@ -50,12 +50,42 @@ impl AgentView {
                     Ok(events) => events.into_iter().for_each(|e| this.on_event(e)),
                     Err(e) => this.entries.push(Entry::Error(format!("Could not load this session: {e}"))),
                 }
+                this.parse_pending();
                 // The process already running for a new chat is replaced by one that resumes this session.
                 this.session = None;
                 this.session_id = Some(info.id);
+                this.load_aside();
                 this.title = Some(info.title);
                 this.start(cx);
                 this.follow_end();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// "Send now" on queued message `uuid`: take it out of the CLI's queue, then send it again without
+    /// queueing. If the CLI has just started on it, there is nothing left to do.
+    pub(super) fn send_now(&mut self, uuid: String, cx: &mut Context<Self>) {
+        let Some(session) = self.session.as_ref().and_then(Session::claude) else { return };
+        let Some(queued) = self.queued.iter_mut().find(|q| !q.sending && q.uuid() == Some(&uuid)) else { return };
+        queued.sending = true;
+        let request = session.cancel_message(&uuid);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = request.await;
+            this.update(cx, |this, cx| {
+                let Some(session) = this.session.as_ref().and_then(Session::claude) else { return };
+                let Some(queued) = this.queued.iter_mut().find(|q| q.uuid() == Some(&uuid)) else { return };
+                match result {
+                    Ok(true) => queued.sent = queued.sent.take().map(|sent| session.send_now(sent)),
+                    Ok(false) => {}
+                    Err(e) => {
+                        queued.sending = false;
+                        this.entries.push(Entry::Notice(format!("Could not send this message now: {e}")));
+                    }
+                }
                 cx.notify();
             })
             .ok();
