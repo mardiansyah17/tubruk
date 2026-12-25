@@ -22,6 +22,8 @@ const OUTPUT_LINES: usize = 200;
 /// Only the end of an output file is read (bytes).
 const OUTPUT_TAIL: u64 = 64 * 1024;
 const NODE_WIDTH: f32 = 236.;
+/// A title and two lines below it.
+const NODE_HEIGHT: f32 = 68.;
 /// Length of a connector between the levels of the map.
 const LINK: f32 = 16.;
 
@@ -111,6 +113,15 @@ fn merge(tasks: &mut Vec<TaskUpdate>, update: TaskUpdate, now: i64) {
     }
 }
 
+/// Model and context fill of the agent started by tool call `tool`, from its own messages: known before it ends.
+/// A message is counted when it starts, so it can be slightly behind the CLI's own count (`task_progress`, which also
+/// tells when a compact made the context smaller): the number never goes back here.
+pub(super) fn set_context(tasks: &mut [TaskUpdate], tool: &str, model: String, tokens: u64) {
+    if let Some(t) = tasks.iter_mut().rev().find(|t| t.kind == Some(TaskKind::Agent) && t.is_working() && t.tool_use_id.as_deref() == Some(tool)) {
+        (t.model, t.tokens) = (Some(model), t.tokens.max(Some(tokens)));
+    }
+}
+
 /// `running` = everything in the background now: other background tasks have ended.
 pub(super) fn sync_running(tasks: &mut Vec<TaskUpdate>, running: Vec<TaskUpdate>, now: i64) {
     let ids: Vec<String> = running.iter().map(|t| t.id.clone()).collect();
@@ -136,6 +147,7 @@ fn step_task(step: &WorkflowStep, parent: &str) -> TaskUpdate {
         agent_type: Some(step.phase.clone()).filter(|p| !p.is_empty()),
         background: Some(true),
         state: step.state,
+        model: step.model.clone(),
         tokens: step.tokens,
         tool_uses: step.tool_uses,
         duration_ms: step.duration_ms,
@@ -177,12 +189,31 @@ fn duration(t: &TaskUpdate, now: i64) -> Option<i64> {
     .map(|ms| ms.max(0))
 }
 
-/// `2 tools · 33k tokens · 12s`.
-fn numbers(t: &TaskUpdate, now: Option<i64>) -> Vec<String> {
-    let tools = t.tool_uses.filter(|n| *n > 0).map(|n| format!("{n} tool{}", if n == 1 { "" } else { "s" }));
+/// `2 tools`.
+fn tool_count(t: &TaskUpdate) -> Option<String> {
+    t.tool_uses.filter(|n| *n > 0).map(|n| format!("{n} tool{}", if n == 1 { "" } else { "s" }))
+}
+
+/// `33k tokens · 12s`.
+fn cost(t: &TaskUpdate, now: Option<i64>) -> impl Iterator<Item = String> {
     let tokens = t.tokens.filter(|n| *n > 0).map(|n| format!("{} tokens", token_count(n)));
     let time = now.and_then(|now| duration(t, now)).map(|ms| elapsed_label(ms / 1000));
-    [tools, tokens, time].into_iter().flatten().collect()
+    [tokens, time].into_iter().flatten()
+}
+
+/// `2 tools · 33k tokens · 12s`.
+fn numbers(t: &TaskUpdate, now: Option<i64>) -> Vec<String> {
+    tool_count(t).into_iter().chain(cost(t, now)).collect()
+}
+
+/// Lines of a card on the agent map below its title. An agent's model and numbers get their own line: behind a long
+/// activity they would be cut off.
+fn card_lines(t: &TaskUpdate, word: String, model: Option<String>, now: i64) -> Vec<String> {
+    let line = |parts: Vec<String>| parts.join(" · ");
+    match t.kind {
+        Some(TaskKind::Agent | TaskKind::Workflow) => vec![line(model.into_iter().chain(cost(t, Some(now))).collect()), line([word].into_iter().chain(tool_count(t)).collect())],
+        _ => vec![line([word].into_iter().chain(numbers(t, Some(now)).into_iter().rev()).collect())],
+    }
 }
 
 fn state_word(t: &TaskUpdate) -> &'static str {
@@ -664,7 +695,7 @@ impl AgentView {
         let nodes = tree(&self.tasks, None, if fold { &earlier } else { &[] });
         let wide = self.width >= WIDE_MAP;
         let folded = fold.then(|| {
-            self.map_card("tasks-earlier".into(), None, format!("{} earlier agents", earlier.len()), "Finished before your last message · Click to show".into(), wide)
+            self.map_card("tasks-earlier".into(), None, format!("{} earlier agents", earlier.len()), vec!["Finished before your last message".into(), "Click to show".into()], NODE_HEIGHT, wide)
                 .cursor_pointer()
                 .hover(|s| s.border_color(self.color("focusBorder")))
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -681,7 +712,8 @@ impl AgentView {
             "tasks-main".into(),
             Some(if self.busy { Status::Running } else { Status::Text }),
             "Main agent".into(),
-            [model, context].into_iter().flatten().collect::<Vec<_>>().join(" · "),
+            vec![[model, context].into_iter().flatten().collect::<Vec<_>>().join(" · ")],
+            NODE_HEIGHT,
             wide,
         );
         let branches: Vec<AnyElement> = folded.into_iter().chain(nodes.iter().map(|n| self.map_branch(n, wide, cx))).collect();
@@ -732,7 +764,7 @@ impl AgentView {
     /// A card and its branches, joined by lines: to the right of it (`wide`), or indented below it.
     fn map_level(&self, card: AnyElement, branches: Vec<AnyElement>, wide: bool) -> Div {
         // Half the height of a card: where a line meets it in the indented layout.
-        const MIDDLE: f32 = 25.;
+        const MIDDLE: f32 = NODE_HEIGHT / 2.;
         let color = self.faint("descriptionForeground", 0.6);
         let line = || div().absolute().bg(color);
         let last = branches.len() - 1;
@@ -764,7 +796,7 @@ impl AgentView {
         }
     }
 
-    fn map_card(&self, id: SharedString, status: Option<Status>, title: String, note: String, wide: bool) -> Stateful<Div> {
+    fn map_card(&self, id: SharedString, status: Option<Status>, title: String, lines: Vec<String>, height: f32, wide: bool) -> Stateful<Div> {
         let muted = self.color("descriptionForeground");
         div()
             .id(id)
@@ -773,7 +805,7 @@ impl AgentView {
             .flex_col()
             .justify_center()
             .gap(px(1.))
-            .h(px(50.))
+            .h(px(height))
             .map(|d| if wide { d.w(px(NODE_WIDTH)) } else { d.w_full() })
             .px(px(11.))
             .rounded(px(9.))
@@ -788,19 +820,21 @@ impl AgentView {
                     .children(status.map(|s| div().flex_none().size(px(7.)).rounded_full().bg(self.status_color(s))))
                     .child(div().flex_1().min_w_0().truncate().text_size(self.fs(13.)).font_weight(FontWeight::MEDIUM).child(title)),
             )
-            .child(div().truncate().text_size(self.fs(11.5)).text_color(muted).child(if note.is_empty() { " ".into() } else { note }))
+            .children(lines.into_iter().filter(|l| !l.is_empty()).map(|l| div().truncate().text_size(self.fs(11.5)).text_color(muted).child(l)))
     }
 
     fn task_card(&self, t: &TaskUpdate, queued: bool, wide: bool, cx: &Context<Self>) -> AnyElement {
         let status = if queued { Status::Thinking } else { self.task_status(t) };
-        let mut note = vec![match status {
+        let word = match status {
             _ if queued => "Queued".to_string(),
             Status::Waiting => "Waiting for your permission".into(),
             Status::Running => t.activity.clone().unwrap_or_else(|| "Working".into()),
             _ => state_word(t).into(),
-        }];
-        note.extend(numbers(t, Some(now_ms())).into_iter().rev());
-        let card = self.map_card(format!("task-card-{}", t.id).into(), Some(status), self.task_title(t), note.join(" · "), wide);
+        };
+        let model = t.model.as_deref().and_then(|m| model_label(&self.models, None, Some(m)));
+        let lines = card_lines(t, word, model, now_ms());
+        let height = if lines.len() > 1 { NODE_HEIGHT } else { 50. };
+        let card = self.map_card(format!("task-card-{}", t.id).into(), Some(status), self.task_title(t), lines, height, wide);
         if queued || t.id.is_empty() {
             return card.opacity(0.7).into_any_element();
         }
@@ -1093,7 +1127,7 @@ mod tests {
 
     #[test]
     fn map_nests_agents_and_workflow_steps() {
-        let step = |id: &str, state| WorkflowStep { id: Some(id.into()), label: id.into(), phase: "Scan".into(), state, tokens: None, tool_uses: None, duration_ms: None };
+        let step = |id: &str, state| WorkflowStep { id: Some(id.into()), label: id.into(), phase: "Scan".into(), state, model: None, tokens: None, tool_uses: None, duration_ms: None };
         let tasks = [
             agent("a", None),
             agent("b", Some("a")),
@@ -1107,6 +1141,21 @@ mod tests {
         assert!(tree(&tasks, None, &[])[2].children[1].queued);
         assert_eq!(find(&tasks, "s1").unwrap().parent.as_deref(), Some("w"));
         assert_eq!(card_note(&tasks[3]), "Running · 1/2 agents");
+    }
+
+    #[test]
+    fn cards_name_the_model_and_tokens_of_an_agent() {
+        let mut tasks = vec![TaskUpdate { tool_use_id: Some("call".into()), tool_uses: Some(3), ..agent("a", None) }];
+        set_context(&mut tasks, "other", "x".into(), 1);
+        assert_eq!(tasks[0].model, None);
+        set_context(&mut tasks, "call", "claude-haiku-5-5".into(), 33_000);
+        set_context(&mut tasks, "call", "claude-haiku-5-5".into(), 32_000);
+        let lines = card_lines(&tasks[0], "Reading a.rs".into(), tasks[0].model.clone(), 13_000);
+        assert_eq!(lines, ["claude-haiku-5-5 · 33k tokens · 12s", "Reading a.rs · 3 tools"]);
+        merge(&mut tasks, TaskUpdate { id: "a".into(), tokens: Some(41_000), ..Default::default() }, 0);
+        assert!(card_lines(&tasks[0], "Working".into(), None, 13_000)[0].starts_with("41k tokens"), "every step brings a new count");
+        let shell = TaskUpdate { kind: Some(TaskKind::Shell), ..agent("b", None) };
+        assert_eq!(card_lines(&shell, "Working".into(), None, 13_000), ["Working · 12s"]);
     }
 
     #[test]

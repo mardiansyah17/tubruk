@@ -78,6 +78,8 @@ pub(super) struct SavedAgent {
     pub agent: String,
     pub id: Option<String>,
     pub title: Option<String>,
+    /// The tab is locked (always `false` for the side bar).
+    pub locked: bool,
 }
 
 /// Layout other than editor tabs. Missing fields (file from an older version) = defaults.
@@ -94,6 +96,8 @@ pub(super) struct Layout {
     /// Last left side bar view (`SidebarView::key`) and whether it is open.
     pub sidebar: Option<String>,
     pub sidebar_visible: bool,
+    /// Files whose editor tab is locked.
+    pub locked: Vec<PathBuf>,
 }
 
 /// One folder's session: editor tabs (display order), active tab path, open explorer folders
@@ -159,12 +163,13 @@ mod tests {
         let (a, b) = (PathBuf::from("a"), PathBuf::from("b"));
         let tab = |p: &str, c, t| (PathBuf::from(p), c, t);
         let layout = Layout {
-            agents: vec![SavedAgent { agent: "codex".into(), id: Some("t1".into()), title: Some("Fix".into()) }, SavedAgent { agent: "claude".into(), ..Default::default() }],
+            agents: vec![SavedAgent { agent: "codex".into(), id: Some("t1".into()), title: Some("Fix".into()), locked: true }, SavedAgent { agent: "claude".into(), ..Default::default() }],
             active_agent: Some(0),
-            docks: vec![SavedAgent { agent: "claude".into(), id: Some("s1".into()), title: None }],
+            docks: vec![SavedAgent { agent: "claude".into(), id: Some("s1".into()), ..Default::default() }],
             dock_shown: Some("claude".into()),
             sidebar: Some("sessions:claude".into()),
             sidebar_visible: true,
+            locked: vec![PathBuf::from("b/y.rs")],
         };
         save_session_in(&dir, &a, (vec![tab("a/x.rs", 5, 12.5)], Some(PathBuf::from("a/x.rs")), vec![], Layout::default())).unwrap();
         save_session_in(&dir, &b, (vec![tab("b/y.rs", 0, 0.)], None, vec![PathBuf::from("src")], layout.clone())).unwrap();

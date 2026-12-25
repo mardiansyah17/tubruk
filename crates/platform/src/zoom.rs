@@ -219,6 +219,8 @@ impl Platform for ZoomPlatform {
     }
     fn open_window(&self, handle: AnyWindowHandle, options: WindowParams) -> Result<Box<dyn PlatformWindow>> {
         let inner = self.0.open_window(handle, options)?;
+        #[cfg(windows)]
+        crate::cursor::attach(inner.get_raw_handle());
         Ok(Box::new(ZoomWindow::new(inner)))
     }
     fn window_appearance(&self) -> WindowAppearance {
@@ -351,7 +353,9 @@ impl Platform for ZoomPlatform {
         self.0.path_for_auxiliary_executable(name)
     }
     fn set_cursor_style(&self, style: CursorStyle) {
-        self.0.set_cursor_style(style)
+        self.0.set_cursor_style(style);
+        #[cfg(windows)]
+        crate::cursor::set(style, self.0.is_cursor_visible());
     }
     fn hide_cursor_until_mouse_moves(&self) {
         self.0.hide_cursor_until_mouse_moves()

@@ -33,7 +33,7 @@ use serde_json::{Value, json};
 pub mod cli;
 mod history;
 mod tasks;
-pub use history::{archive_session, delete_session, list_archived_sessions, list_sessions, load_session, load_subagent, parent_uuid, sessions_dir};
+pub use history::{archive_session, config_dir, delete_session, list_archived_sessions, list_sessions, load_session, load_subagent, parent_uuid, sessions_dir};
 
 /// Name of the editor's MCP server ("SDK MCP server": runs in the editor process, its messages go via
 /// the `mcp_message` control request). Its tools appear to Claude as `mcp__tubruk__<name>`.
@@ -263,7 +263,7 @@ pub fn parse(m: &Value) -> Vec<Event> {
                 .iter()
                 .filter_map(|k| usage[k].as_u64())
                 .sum();
-            let context = (parent.is_none() && !synthetic && tokens > 0).then(|| Event::Context { model: text(&m["message"]["model"]), tokens });
+            let context = (!synthetic && tokens > 0).then(|| Event::Context { parent: parent.clone(), model: text(&m["message"]["model"]), tokens });
             blocks(&m["message"]["content"])
                 .into_iter()
                 .filter_map(|b| match b["type"].as_str() {
@@ -753,8 +753,8 @@ mod tests {
         // Real shape from CLI 2.1.336 (trimmed).
         let usage = json!({"input_tokens": 2, "cache_creation_input_tokens": 20440, "cache_read_input_tokens": 15199, "output_tokens": 4});
         let assistant = |parent: Value| json!({"type": "assistant", "parent_tool_use_id": parent, "message": {"model": "claude-haiku-5-5", "content": [], "usage": usage}});
-        assert_eq!(parse(&assistant(Value::Null)), vec![Event::Context { model: "claude-haiku-5-5".into(), tokens: 35_645 }]);
-        assert_eq!(parse(&assistant(json!("toolu_task"))), vec![], "subagent has its own context");
+        assert_eq!(parse(&assistant(Value::Null)), vec![Event::Context { parent: None, model: "claude-haiku-5-5".into(), tokens: 35_645 }]);
+        assert_eq!(parse(&assistant(json!("toolu_task"))), vec![Event::Context { parent: Some("toolu_task".into()), model: "claude-haiku-5-5".into(), tokens: 35_645 }], "subagent has its own context");
         let result = json!({"type": "result", "result": "hi", "modelUsage": {"claude-haiku-5-5": {"contextWindow": 1_000_000}}});
         assert_eq!(parse(&result)[0], Event::ContextWindow { model: "claude-haiku-5-5".into(), size: 1_000_000 });
         assert!(matches!(parse(&result)[1], Event::TurnEnd { .. }));

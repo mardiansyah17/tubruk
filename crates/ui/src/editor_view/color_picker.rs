@@ -262,6 +262,12 @@ impl EditorView {
         self.picker_drag(position, cx);
     }
 
+    fn picker_release(&mut self, cx: &mut Context<Self>) {
+        if self.color_picker.as_mut().is_some_and(|p| p.drag.take().is_some()) {
+            cx.notify();
+        }
+    }
+
     fn picker_drag(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         let Some(p) = &mut self.color_picker else { return };
         let Some(part) = p.drag else { return };
@@ -330,6 +336,7 @@ impl EditorView {
         // Box: pure hue color, white → transparent to the right, transparent → black downward.
         let square = div()
             .relative()
+            .cursor_crosshair()
             .w(px(WIDTH))
             .h(px(SQUARE_H))
             .rounded(px(RADIUS))
@@ -346,6 +353,7 @@ impl EditorView {
         let hue_at = |i: usize| -> Hsla { Hsva { h: i as f32 / 6., s: 1., v: 1., a: 1. }.to_rgba().into() };
         let hue = div()
             .relative()
+            .cursor_ew_resize()
             .w(px(slider_w))
             .h(px(KNOB))
             .child(track().overflow_hidden().flex().children((0..6).map(|i| {
@@ -361,6 +369,7 @@ impl EditorView {
             .child(store(1));
         let alpha = div()
             .relative()
+            .cursor_ew_resize()
             .w(px(slider_w))
             .h(px(KNOB))
             .child(track().child(checker(slider_w, TRACK, TRACK / 2.)))
@@ -472,6 +481,10 @@ impl EditorView {
                 BoxShadow { color: black.opacity(0.18), offset: point(px(0.), px(2.)), blur_radius: px(6.), spread_radius: px(0.), inset: false },
             ])
             .cursor_default()
+            .when_some(p.drag, |d, part| {
+                let style = if matches!(part, Part::Square) { gpui::CursorStyle::Crosshair } else { gpui::CursorStyle::ResizeLeftRight };
+                d.child(crate::hold_cursor(style))
+            })
             .child(square)
             .child(controls)
             .child(footer)
@@ -479,10 +492,12 @@ impl EditorView {
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
                 if e.pressed_button == Some(MouseButton::Left) {
                     this.picker_drag(e.position, cx);
-                } else if let Some(p) = &mut this.color_picker {
-                    p.drag = None;
+                } else {
+                    this.picker_release(cx);
                 }
             }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.picker_release(cx)))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.picker_release(cx)))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 if this.color_picker.as_ref().is_some_and(|p| !p.menu_open.get()) {
                     this.close_color_picker(cx);

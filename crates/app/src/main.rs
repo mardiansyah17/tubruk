@@ -116,6 +116,7 @@ fn main() {
 
         // Native macOS menu (Cmd+Q/H/M) first, so the default and user keymaps can override it.
         ui::install_app_menu(cx);
+        ui::install_prompts(cx);
         // User keybindings are bound after the defaults so they win.
         let mut keys = ui::default_keybindings();
         match settings::load::<Vec<Keybinding>>(&config.join("keybindings.json")) {

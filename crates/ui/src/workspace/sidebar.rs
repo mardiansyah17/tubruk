@@ -75,7 +75,7 @@ struct ExplorerRow {
 
 /// Files/folders (absolute paths) being dragged in the explorer: that row, or all selected
 /// rows if the dragged one is among them.
-struct ExplorerDrag(Vec<PathBuf>);
+pub(crate) struct ExplorerDrag(pub(crate) Vec<PathBuf>);
 
 /// Image that follows the mouse while dragging explorer rows.
 struct ExplorerDragPreview {

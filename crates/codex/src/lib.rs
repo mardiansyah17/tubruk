@@ -902,7 +902,7 @@ impl Shared {
                     on_event(Event::ContextWindow { model: model.clone(), size });
                 }
                 if let Some(tokens) = usage["last"]["totalTokens"].as_u64() {
-                    on_event(Event::Context { model, tokens });
+                    on_event(Event::Context { parent: None, model, tokens });
                 }
             }
             "account/rateLimits/updated" => {

@@ -33,7 +33,7 @@ impl AgentView {
             effort: self.effort_choice.clone(),
             tools: editor_tools(),
         };
-        claude::Session::spawn("claude", &options, send).map(|(s, init)| (Session::Claude(s), init.boxed()))
+        claude::Session::spawn(self.agent.program(), &options, send).map(|(s, init)| (Session::Claude(s), init.boxed()))
     }
 
     /// Transcript is read from disk, then the CLI is restarted with `--resume`.

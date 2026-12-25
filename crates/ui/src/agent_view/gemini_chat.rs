@@ -27,7 +27,7 @@ pub(super) const MODES: &[Mode] = &[
 type Spawned = std::io::Result<(acp::Session, BoxFuture<'static, anyhow::Result<Value>>)>;
 
 fn spawn(options: &acp::Options, send: impl Fn(Event) + Send + Sync + 'static) -> Spawned {
-    acp::Session::spawn("agy", &["acp"], options, send)
+    acp::Session::spawn(super::Agent::Gemini.program(), &["acp"], options, send)
 }
 
 /// Connection without a conversation, for the session list in the side bar.
@@ -39,7 +39,7 @@ pub(crate) fn spawn_detached(cwd: &Path) -> Spawned {
 /// by itself: no prompt is sent and no conversation is saved. Call only when signed in.
 pub(crate) fn usage(cwd: &Path) -> oneshot::Receiver<Option<Usage>> {
     let (tx, rx) = oneshot::channel();
-    let mut command = platform::background_command("agy");
+    let mut command = platform::background_command(super::Agent::Gemini.program());
     command.args(["-p", "/usage", "--output-format", "json", "--print-timeout", "20s"]).current_dir(cwd).stdin(std::process::Stdio::null());
     std::thread::spawn(move || {
         let answer = command.output().ok().and_then(|out| serde_json::from_slice(&out.stdout).ok());

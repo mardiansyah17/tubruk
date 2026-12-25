@@ -2,6 +2,7 @@
 //! find bar, picker (quick open & command palette), Settings dialog, window frame, and the
 //! open/save/close flow.
 
+mod activity_bar;
 mod chrome;
 mod agent_tools;
 mod agent_sessions;
@@ -22,6 +23,9 @@ mod refactor;
 mod semantic;
 mod server_config;
 mod picker;
+pub(crate) mod folder_drop;
+mod prompt;
+pub use prompt::install_prompts;
 mod recent;
 mod scm;
 pub use scm::start_askpass;
@@ -32,6 +36,7 @@ mod sidebar;
 mod tabs;
 mod timeline;
 mod update;
+pub(crate) use update::parse_version;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -74,13 +79,13 @@ use find::FindBar;
 use language::{GoTo, Lsp};
 pub(crate) use chrome::{long_tooltip, tooltip};
 pub(crate) use picker::match_ranges;
-pub(crate) use sidebar::plural;
+pub(crate) use sidebar::{ExplorerDrag, plural};
 pub(crate) use semantic::semantic_scopes;
 use futures::StreamExt;
 use gpui::{
     AnimationExt, App, Axis, BoxShadow, Context, CursorStyle, Div, Entity, ExternalPaths, FocusHandle, Focusable, Hsla, MouseButton,
     MouseMoveEvent, PathPromptOptions, PromptLevel, SharedString, SpringAnimation, Stateful, Task, Window, actions,
-    canvas, div, point, prelude::*, px, rgba,
+    div, point, prelude::*, px, rgba,
 };
 use panel::{Panel, PanelTab, ProfileAction};
 use picker::Picker;
@@ -94,7 +99,7 @@ pub use extensions::Extensions;
 pub use recent::{folder_to_restore, recent_folders};
 
 use crate::EditorView;
-use crate::agent_view::{AccountChanged, Agent, AgentView, NewSession, OpenClaudeSettings, OpenDiff, OpenFile};
+use crate::agent_view::{AccountChanged, Agent, AgentView, CliUpdateEvent, NewSession, OpenClaudeSettings, OpenDiff, OpenFile, RunInTerminal};
 use crate::diff_view::{CloseDiff, DiffView};
 use crate::asset_view::AssetView;
 use crate::markdown_preview::MarkdownPreview;
@@ -110,6 +115,7 @@ actions!(
         Save,
         SaveAs,
         CloseActiveEditor,
+        ToggleTabLock,
         NextEditor,
         PreviousEditor,
         SplitRight,
@@ -642,10 +648,13 @@ pub struct Workspace {
     panel_menu_fade: anim::Fade<panel::PanelMenu>,
     /// The tab being pressed/dragged.
     tab_drag: Option<tabs::TabDrag>,
+    activity: activity_bar::ActivityBar,
     /// Animated offset of each tab (px), toward 0 or the gap for the dragged tab.
     tab_offsets: std::collections::HashMap<gpui::EntityId, f32>,
     tab_anim_at: Option<std::time::Instant>,
     closed_tabs: Vec<tabs::ClosedTab>,
+    /// Tabs locked by the user: closing one asks first.
+    locked_tabs: std::collections::HashSet<gpui::EntityId>,
     /// Editor just saved by the user: its tab icon pulses.
     saved_tab: Option<(gpui::EntityId, std::time::Instant)>,
     /// Counters that roll to their new value (badge, problems): (value, previous value, since).
@@ -661,6 +670,8 @@ pub struct Workspace {
     picker_tick: anim::Ticker,
     /// Tick of the occasional shine of the New session button in the agent sessions side bar ([`anim::shine`]).
     shine_tick: anim::Ticker,
+    /// A folder dragged over the window from outside.
+    folder_drop: Option<folder_drop::FolderDrop>,
     /// Target of animation ticks drawn by `Workspace` itself (picker edge, sliding side bars, tab
     /// glide, ...): waking this empty child redraws the window without setting `changed`, so pane
     /// contents stay cached during those frames.
@@ -779,6 +790,11 @@ impl Workspace {
         let this = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             let Some(this) = this.upgrade() else { return true };
+            // A dialog is modal: it has to be answered first (Alt+F4, closing from the taskbar).
+            if window.has_active_prompt() {
+                window.activate_window();
+                return false;
+            }
             let dirty = this.read(cx).dirty_documents(cx);
             if dirty.is_empty() {
                 return true;
@@ -913,16 +929,19 @@ impl Workspace {
             context_menu_fade: Default::default(),
             panel_menu_fade: Default::default(),
             tab_drag: None,
+            activity: Default::default(),
             tab_offsets: Default::default(),
             tab_anim_at: None,
             tab_bounds: Default::default(),
             strip_bounds: Default::default(),
             closed_tabs: Vec::new(),
+            locked_tabs: Default::default(),
             saved_tab: None,
             rolls: Default::default(),
             toast_heights: Default::default(),
             tab_glide: Default::default(),
             picker_tick: Default::default(),
+            folder_drop: None,
             shine_tick: Default::default(),
             frame: cx.new(|_| crate::agent_view::Pulse),
             lsp,
@@ -1241,6 +1260,15 @@ impl Workspace {
         .detach();
         cx.subscribe_in(&view, window, |this, _, _: &OpenClaudeSettings, window, cx| this.open_settings_search("claudeCode", window, cx)).detach();
         cx.subscribe_in(&view, window, |this, view, _: &AccountChanged, _, cx| this.account_changed(view.read(cx).agent(), cx)).detach();
+        cx.subscribe_in(&view, window, |this, _, e: &RunInTerminal, window, cx| this.run_in_terminal(None, e.0.clone(), window, cx)).detach();
+        cx.subscribe_in(&view, window, |this, view, e: &CliUpdateEvent, window, cx| {
+            let agent = view.read(cx).agent();
+            match e {
+                CliUpdateEvent::Start(installed) => this.update_cli(agent, installed.clone(), window, cx),
+                CliUpdateEvent::Cancel => this.end_cli_update(agent, None, cx),
+            }
+        })
+        .detach();
         cx.subscribe_in(&view, window, |this, view, _: &NewSession, window, cx| {
             let agent = view.read(cx).agent();
             this.open_agent(agent, window, cx);
@@ -1419,11 +1447,16 @@ impl Workspace {
                 if confirm.await {
                     cx.update(|window, cx| {
                         // Save the session before the new folder restores its session (could be the same folder).
-                        this.update(cx, |this, cx| this.save_session(cx)).ok();
+                        let dropped = this.update(cx, |this, cx| {
+                            this.save_session(cx);
+                            this.folder_drop.take()
+                        });
                         let (settings, theme, message, extensions) = load_config(Vec::new());
                         window.replace_root(cx, |window, cx| {
                             let mut workspace = Workspace::new(settings, theme, message, extensions, window, cx);
                             workspace.open_folder(root, window, cx);
+                            // The folder was dropped: its stage fades away over the new workspace.
+                            workspace.folder_drop = dropped.ok().flatten();
                             workspace
                         });
                     })
@@ -1501,9 +1534,17 @@ impl Workspace {
             })
             .collect();
         let active = self.active_view().and_then(|v| v.read(cx).editor.path());
+        let locked = self
+            .panes
+            .iter()
+            .flat_map(|p| &p.items)
+            .filter(|item| self.is_locked(item))
+            .filter_map(|item| item.editor()?.read(cx).editor.path())
+            .collect();
         let saved = |v: &Entity<AgentView>| {
+            let locked = self.locked_tabs.contains(&v.entity_id());
             let v = v.read(cx);
-            recent::SavedAgent { agent: v.agent().key().into(), id: v.session_id().map(Into::into), title: v.session_title().map(Into::into) }
+            recent::SavedAgent { agent: v.agent().key().into(), id: v.session_id().map(Into::into), title: v.session_title().map(Into::into), locked }
         };
         let agent_tabs: Vec<&Entity<AgentView>> = self
             .panes
@@ -1531,6 +1572,7 @@ impl Workspace {
             dock_shown: self.dock_visible.then(|| self.dock_agent.key().to_string()),
             sidebar: Some(self.sidebar_view.key()),
             sidebar_visible: self.sidebar_visible,
+            locked,
         };
         // ponytail: called when the workspace is dropped, so a write failure can't be shown.
         let _ = recent::save_session(&project.root, (tabs, active, self.explorer.expanded_dirs(), layout));
@@ -1544,7 +1586,11 @@ impl Workspace {
         }
         for (path, cursor, top) in tabs.into_iter().filter(|t| t.0.is_file()) {
             self.open_path(path.clone(), window, cx);
+            let locked = layout.locked.contains(&path);
             if let Some(view) = self.active_view().filter(|v| v.read(cx).editor.path() == Some(path)) {
+                if locked {
+                    self.locked_tabs.insert(view.entity_id());
+                }
                 view.update(cx, |v, cx| v.restore_view_state(cursor, top, cx));
             }
         }
@@ -1567,6 +1613,9 @@ impl Workspace {
         for saved in layout.agents {
             let Some(agent) = Agent::from_key(&saved.agent) else { continue };
             let view = self.open_agent(agent, window, cx);
+            if saved.locked {
+                self.locked_tabs.insert(view.entity_id());
+            }
             resume(&view, agent, saved, cx);
             tabs.push(view);
         }
@@ -1615,8 +1664,8 @@ impl Workspace {
     }
 
     /// Files/folders dragged into the window from outside. Files are opened as tabs. Folders: if this window
-    /// has no folder yet it's opened right here; if it does, the user is asked whether to use this
-    /// window (replacing the current folder) or a new window. Other folders from the same drop
+    /// has no folder yet it's opened right here; if it does, the target it was dropped on decides (this
+    /// window, replacing the current folder, or a new one, see `folder_drop`); dropped elsewhere the user is asked. Other folders from the same drop
     /// always go to new windows (one window only holds one folder).
     fn drop_paths(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
         let (mut folders, files): (Vec<PathBuf>, Vec<PathBuf>) = paths.iter().cloned().partition(|p| p.is_dir());
@@ -1626,6 +1675,7 @@ impl Workspace {
         if folders.is_empty() {
             return;
         }
+        let place = self.land_folder_drop();
         let first = folders.remove(0);
         let open_new = move |paths: Vec<PathBuf>, this: &mut Self, window: &Window, cx: &mut Context<Self>| {
             for path in paths {
@@ -1634,15 +1684,36 @@ impl Workspace {
                 }
             }
         };
-        if self.project.is_none() {
-            self.open_folder(first, window, cx);
-            return open_new(folders, self, window, cx);
-        }
         let name = first.file_name().map_or_else(|| first.display().to_string(), |n| n.to_string_lossy().into_owned());
         let detail = match folders.len() {
             0 => "Open it in this window (replacing the current folder) or in a new window?".to_string(),
             n => format!("Open it in this window (replacing the current folder) or in a new window? The other {n} folder(s) open in new windows."),
         };
+        let open = move |place: folder_drop::Place, this: &mut Self, window: &mut Window, cx: &mut Context<Self>| match place {
+            folder_drop::Place::ThisWindow => {
+                this.open_folder(first.clone(), window, cx);
+                open_new(folders.clone(), this, window, cx);
+            }
+            folder_drop::Place::NewWindow => open_new(std::iter::once(&first).chain(&folders).cloned().collect(), this, window, cx),
+        };
+        if place.is_some() && !cx.reduce_motion() {
+            cx.spawn_in(window, async move |this, cx| {
+                // A little longer than the dive: its clock starts with the next frame.
+                cx.background_executor().timer(folder_drop::DIVE + Duration::from_millis(40)).await;
+                this.update_in(cx, |this, window, cx| {
+                    open(place.expect("checked above"), this, window, cx);
+                    this.folder_drop_opened(cx);
+                })
+                .ok();
+            })
+            .detach();
+            return;
+        }
+        if let Some(place) = place.or(self.project.is_none().then_some(folder_drop::Place::ThisWindow)) {
+            open(place, self, window, cx);
+            return self.folder_drop_opened(cx);
+        }
+        // Dropped outside both targets (on the terminal, a side bar): ask.
         let answer = window.prompt(
             PromptLevel::Info,
             &format!("Open folder \"{name}\"?"),
@@ -1653,11 +1724,8 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let choice = answer.await;
             this.update_in(cx, |this, window, cx| match choice {
-                Ok(0) => {
-                    this.open_folder(first, window, cx);
-                    open_new(folders, this, window, cx);
-                }
-                Ok(1) => open_new(std::iter::once(first).chain(folders).collect(), this, window, cx),
+                Ok(0) => open(folder_drop::Place::ThisWindow, this, window, cx),
+                Ok(1) => open(folder_drop::Place::NewWindow, this, window, cx),
                 _ => {}
             })
             .ok();
@@ -2034,6 +2102,10 @@ impl Workspace {
             for view in views {
                 let answer = this.update_in(cx, |this, window, cx| {
                     this.reveal(&view, window, cx);
+                    // The dialog is drawn in the window, which may be minimized or behind another one.
+                    if !window.is_window_active() {
+                        window.activate_window();
+                    }
                     let message = format!("Save changes to {}?", view.read(cx).title());
                     window.prompt(
                         PromptLevel::Warning,
@@ -2221,7 +2293,55 @@ impl Workspace {
         self.project.as_ref().map(|p| p.root.as_path())
     }
 
+    fn is_locked(&self, item: &Item) -> bool {
+        self.locked_tabs.contains(&item.entity_id())
+    }
+
+    fn toggle_tab_lock(&mut self, item: &Item, cx: &mut Context<Self>) {
+        let id = item.entity_id();
+        if !self.locked_tabs.remove(&id) {
+            self.locked_tabs.insert(id);
+        }
+        cx.notify();
+    }
+
+    fn toggle_active_tab_lock(&mut self, _: &ToggleTabLock, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(item) = self.pane(self.active).active_item().cloned() {
+            self.toggle_tab_lock(&item, cx);
+        }
+    }
+
+    /// Ask before locked tabs among `items` are closed. Resolves to the tabs to close, `None` = cancelled.
+    fn confirm_locked(&mut self, items: Vec<Item>, window: &mut Window, cx: &mut Context<Self>) -> Task<Option<Vec<Item>>> {
+        let locked: Vec<&Item> = items.iter().filter(|i| self.is_locked(i)).collect();
+        let (message, detail) = match locked[..] {
+            [] => return Task::ready(Some(items)),
+            [item] => (format!("\"{}\" is locked", item.title(cx)), "Close it anyway?"),
+            _ => (format!("{} tabs are locked", locked.len()), "Close them anyway?"),
+        };
+        let buttons: &[&str] = if locked.len() == items.len() { &["Close", "Cancel"] } else { &["Close All", "Keep Locked Tabs", "Cancel"] };
+        let answer = window.prompt(PromptLevel::Warning, &message, Some(detail), buttons, cx);
+        cx.spawn(async move |this, cx| {
+            let answer = answer.await.ok()?;
+            this.read_with(cx, |this, _| closing_after_prompt(items, |i| this.is_locked(i), answer)).ok()?
+        })
+    }
+
     fn close_item(&mut self, pane: usize, item: Item, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_locked(&item) {
+            return self.close_unlocked(pane, item, window, cx);
+        }
+        let confirm = self.confirm_locked(vec![item.clone()], window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            if confirm.await.is_some() {
+                this.update_in(cx, |this, window, cx| this.close_unlocked(pane, item, window, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Close a tab that isn't locked, or whose lock was already asked about.
+    fn close_unlocked(&mut self, pane: usize, item: Item, window: &mut Window, cx: &mut Context<Self>) {
         let Some(view) = item.document(cx).filter(|_| matches!(item, Item::Editor(_) | Item::Diff(_))) else {
             return self.remove_item(pane, &item, window, cx);
         };
@@ -2239,14 +2359,19 @@ impl Workspace {
         .detach();
     }
 
-    /// Close several tabs of `pane` at once (Close Others/All/to the Right): changed documents
-    /// no longer shown in another tab are asked about first, once per document.
+    /// Close several tabs of `pane` at once (Close Others/All/to the Right): locked tabs are asked
+    /// about first, then changed documents no longer shown in another tab, once per document.
     fn close_items(&mut self, pane: usize, items: Vec<Item>, window: &mut Window, cx: &mut Context<Self>) {
-        let views: Vec<&Entity<EditorView>> = items.iter().filter_map(Item::editor).collect();
-        let editors: Vec<&Editor> = views.iter().map(|v| &v.read(cx).editor).collect();
-        let ask: Vec<Entity<EditorView>> = unsaved_after_close(&editors).into_iter().map(|i| views[i].clone()).collect();
-        let confirm = self.confirm_save(ask, window, cx);
+        let unlocked = self.confirm_locked(items, window, cx);
         cx.spawn_in(window, async move |this, cx| {
+            let Some(items) = unlocked.await else { return };
+            let confirm = this.update_in(cx, |this, window, cx| {
+                let views: Vec<&Entity<EditorView>> = items.iter().filter_map(Item::editor).collect();
+                let editors: Vec<&Editor> = views.iter().map(|v| &v.read(cx).editor).collect();
+                let ask: Vec<Entity<EditorView>> = unsaved_after_close(&editors).into_iter().map(|i| views[i].clone()).collect();
+                this.confirm_save(ask, window, cx)
+            });
+            let Ok(confirm) = confirm else { return };
             if confirm.await {
                 this.update_in(cx, |this, window, cx| {
                     items.iter().for_each(|item| this.remove_item(pane, item, window, cx));
@@ -2293,6 +2418,7 @@ impl Workspace {
         }
         let p = self.pane_mut(pane);
         let removed = p.items.remove(i);
+        self.locked_tabs.remove(&removed.entity_id());
         if let Item::Editor(view) = &removed {
             self.detach_preview_source(view, cx);
         }
@@ -2689,6 +2815,13 @@ impl Workspace {
             self.tab_drag_move(event.position, cx);
             return;
         }
+        if self.activity.pressed() {
+            match event.pressed_button {
+                Some(MouseButton::Left) => self.drag_activity(event.position, cx),
+                _ => _ = self.drop_activity(cx),
+            }
+            return;
+        }
         if !self.resizing_sidebar && !self.resizing_dock && self.split_drag.is_none() && !self.panel.resizing {
             return;
         }
@@ -2757,6 +2890,14 @@ impl Render for Workspace {
             true => self.shine_tick.schedule_to(anim::shine().1, self.frame.downgrade(), window, cx),
             false => self.shine_tick.stop(),
         }
+        // GPUI hides the mouse cursor on every key that types a character, again and again while Space is held to
+        // pan an image. Nothing is typed in an asset tab or the explorer tree. (One mode for all windows.)
+        if window.is_window_active() {
+            let asset = matches!(self.pane(self.active).active_item(), Some(Item::Asset(a)) if a.focus_handle(cx).is_focused(window));
+            let keep = asset || self.explorer_focus.is_focused(window);
+            cx.set_cursor_hide_mode(if keep { gpui::CursorHideMode::Never } else { gpui::CursorHideMode::default() });
+        }
+        self.step_folder_drop(window, cx);
         // Refilled by each `card` drawn in this frame.
         self.card_bounds.borrow_mut().clear();
         crate::pets::clear_solids(window);
@@ -2781,12 +2922,13 @@ impl Render for Workspace {
         }
         self.step_explorer(window, cx);
         self.step_tab_animation(window);
+        self.step_activity_bar(window, cx);
         let reduce = cx.reduce_motion();
         self.sidebar_open = self.sidebar_anim.drive(if self.sidebar_visible { 1. } else { 0. }, reduce, window, &self.frame);
         self.panel_open = self.panel_anim.drive(if self.panel.visible { 1. } else { 0. }, reduce, window, &self.frame);
         self.dock_open = self.dock_anim.drive(if self.dock_visible { 1. } else { 0. }, reduce, window, &self.frame);
         // While dragging, the cursor stays the same even if the mouse leaves its handle.
-        let drag_cursor = if self.tab_drag.as_ref().is_some_and(|d| d.moved) {
+        let drag_cursor = if self.tab_drag.as_ref().is_some_and(|d| d.moved) || self.activity.dragging() {
             Some(CursorStyle::ClosedHand)
         } else if self.resizing_sidebar || self.resizing_dock {
             Some(CursorStyle::ResizeLeftRight)
@@ -2874,15 +3016,31 @@ impl Render for Workspace {
                 cx.listener(|this, _, window, cx| {
                     this.end_drag(cx);
                     this.end_tab_drag(window, cx);
+                    this.drop_activity(cx);
                 }),
             )
-            // A drop on the Claude panel is caught by that panel first (as an attachment), the rest comes here.
+            // Composers, panes and the explorer catch their drops first, the rest comes here.
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| this.drop_paths(paths.paths(), window, cx)))
+            // Explorer rows would keep their pointing hand while carried around.
+            .on_drag_move(|_: &gpui::DragMoveEvent<ExplorerDrag>, window, cx| {
+                if cx.active_drag_cursor_style() != Some(CursorStyle::ClosedHand) {
+                    cx.set_active_drag_cursor_style(CursorStyle::ClosedHand, window);
+                }
+            })
+            // GPUI hovers nothing while the last input was a key, and a drag from outside doesn't count as mouse
+            // input: after typing, the drop would be ignored everywhere. A real mouse move ends that.
+            .on_drag_move(|e: &gpui::DragMoveEvent<ExternalPaths>, window, cx| {
+                if window.last_input_was_keyboard() {
+                    let event = e.event.clone();
+                    window.defer(cx, move |window, cx| _ = window.dispatch_event(gpui::PlatformInput::MouseMove(event), cx));
+                }
+            })
             .on_action(cx.listener(Self::new_file))
             .on_action(cx.listener(Self::open))
             .on_action(cx.listener(Self::save))
             .on_action(cx.listener(Self::save_as))
             .on_action(cx.listener(Self::close_active_editor))
+            .on_action(cx.listener(Self::toggle_active_tab_lock))
             .on_action(cx.listener(|this, _: &NextEditor, window, cx| this.cycle_editor(1, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousEditor, window, cx| this.cycle_editor(-1, window, cx)))
             .on_action(cx.listener(|this, _: &SplitRight, window, cx| this.split(Axis::Horizontal, window, cx)))
@@ -3110,9 +3268,7 @@ impl Render for Workspace {
             .child(gpui::deferred(self.render_toasts(window, cx)).with_priority(2))
             .when_some(self.render_tab_ghost(cx), |d, ghost| d.child(gpui::deferred(ghost).with_priority(3)))
             .children(self.render_context_menu(window, cx))
-            .when_some(drag_cursor, |d, style| {
-                d.child(canvas(|_, _, _| {}, move |_, _, window, _| window.set_window_cursor_style(style)).absolute().size_0())
-            })
+            .when_some(drag_cursor, |d, style| d.child(crate::hold_cursor(style)))
     }
 }
 
@@ -3121,6 +3277,17 @@ impl Render for Workspace {
 fn reloaded_settings(old: &Settings, mut new: Settings) -> Option<Settings> {
     new.extension_lsp_servers = old.extension_lsp_servers.clone();
     (new != *old).then_some(new)
+}
+
+/// The tabs to close once the locked-tabs prompt is answered with button `answer`: the first button closes
+/// everything, "Keep Locked Tabs" (only offered when some tabs aren't locked) the rest, `None` = cancelled.
+fn closing_after_prompt<T>(items: Vec<T>, locked: impl Fn(&T) -> bool, answer: usize) -> Option<Vec<T>> {
+    let mixed = items.iter().any(|i| !locked(i));
+    match answer {
+        0 => Some(items),
+        1 if mixed => Some(items.into_iter().filter(|i| !locked(i)).collect()),
+        _ => None,
+    }
 }
 
 /// Indices of editors in `closing` that must be asked about before all are closed: their document changed
@@ -3146,6 +3313,16 @@ fn window_title(file: Option<String>, project: Option<String>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locked_tabs_close_only_when_confirmed() {
+        let locked = |i: &i32| *i < 0;
+        assert_eq!(closing_after_prompt(vec![1, -2, 3], locked, 0), Some(vec![1, -2, 3]), "Close All");
+        assert_eq!(closing_after_prompt(vec![1, -2, 3], locked, 1), Some(vec![1, 3]), "Keep Locked Tabs");
+        assert_eq!(closing_after_prompt(vec![1, -2, 3], locked, 2), None, "Cancel");
+        assert_eq!(closing_after_prompt(vec![-2], locked, 0), Some(vec![-2]), "Close");
+        assert_eq!(closing_after_prompt(vec![-2], locked, 1), None, "only locked tabs: the second button is Cancel");
+    }
 
     #[test]
     fn animation_frames_skip_syncing_but_not_for_long() {

@@ -27,7 +27,7 @@ pub use icons::Assets;
 use editor_view::*;
 use gpui::{Action, App, KeyBinding, KeyBindingContextPredicate};
 use settings::Keybinding;
-pub use workspace::{Extensions, Workspace, folder_to_restore, open_window, start_askpass};
+pub use workspace::{Extensions, Workspace, folder_to_restore, install_prompts, open_window, start_askpass};
 /// The editor exe's askpass mode (see `git::askpass`): called first thing in `main`.
 pub use git::askpass::client_main as askpass_main;
 /// Lottie player: ThorVG in the `tubruk.exe --lottie-worker` worker process (`lottie::worker_main`).
@@ -88,6 +88,8 @@ const COMMANDS: &[(&str, ActionFn, Option<&str>)] = &[
     ("workbench.action.files.save", || Box::new(Save), None),
     ("workbench.action.files.saveAs", || Box::new(SaveAs), None),
     ("workbench.action.closeActiveEditor", || Box::new(CloseActiveEditor), None),
+    // Not a VS Code name (its pinned tabs also move to the front and skip Ctrl+W).
+    ("tubruk.toggleTabLock", || Box::new(ToggleTabLock), None),
     // ponytail: Ctrl+Tab switches straight to the next tab, without a most-recently-used (MRU) picker.
     ("workbench.action.nextEditorInGroup", || Box::new(NextEditor), None),
     ("workbench.action.previousEditorInGroup", || Box::new(PreviousEditor), None),
@@ -560,6 +562,7 @@ pub(crate) const PALETTE: &[(&str, &str)] = &[
     ("workbench.action.files.save", "File: Save"),
     ("workbench.action.files.saveAs", "File: Save As…"),
     ("workbench.action.closeActiveEditor", "View: Close Editor"),
+    ("tubruk.toggleTabLock", "View: Lock/Unlock Tab"),
     ("workbench.action.quickOpen", "Go to File…"),
     ("workbench.action.gotoSymbol", "Go to Symbol in Editor…"),
     ("workbench.action.showAllSymbols", "Go to Symbol in Workspace…"),
@@ -1076,6 +1079,12 @@ pub fn gpui_keybindings(bindings: &[Keybinding], cx: &App) -> (Vec<KeyBinding>, 
         }
     }
     (out, unknown)
+}
+
+/// Keeps the mouse cursor `style` over the whole window while drawn, for the duration of a drag. Takes no space.
+pub(crate) fn hold_cursor(style: gpui::CursorStyle) -> impl gpui::IntoElement {
+    use gpui::Styled;
+    gpui::canvas(|_, _, _| {}, move |_, _, window, _| window.set_window_cursor_style(style)).absolute().size_0()
 }
 
 #[cfg(test)]

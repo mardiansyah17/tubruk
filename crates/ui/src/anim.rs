@@ -29,6 +29,18 @@ pub(crate) fn looped(duration: Duration) -> Animation {
     Animation::new(duration).repeat_synced().with_steps(loop_steps(duration))
 }
 
+/// Continuous phase 0..1 of a motion repeating every `period`, for large movements that need every frame
+/// (the caller requests them, see [`next_frame`]); small decorations use [`looped`].
+pub(crate) fn phase(period: Duration) -> f32 {
+    static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+    phase_at(START.elapsed(), period)
+}
+
+fn phase_at(elapsed: Duration, period: Duration) -> f32 {
+    // Remainder before the float conversion, so it stays precise after days of uptime.
+    (elapsed.as_nanos() % period.as_nanos()) as f32 / period.as_nanos() as f32
+}
+
 fn loop_steps(duration: Duration) -> usize {
     (duration.as_millis() / LOOP_STEP.as_millis()).max(1) as usize
 }
@@ -198,6 +210,86 @@ impl Tween {
             next_frame(window, wake);
         }
         self.value_at(now)
+    }
+}
+
+/// Longest time one frame advances an animation: after a hitch it goes on from where it was, instead of
+/// jumping ahead by the time that was lost.
+const MAX_STEP: Duration = Duration::from_millis(34);
+
+/// Time since the last frame (`at`), for animations that advance step by step.
+pub(crate) fn frame_step(at: &mut Option<Instant>) -> Duration {
+    let now = Instant::now();
+    at.replace(now).map_or(Duration::ZERO, |at| now - at).min(MAX_STEP)
+}
+
+/// Slow start, slow end.
+pub(crate) fn ease_in_out(t: f32) -> f32 {
+    let t = t.clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+
+/// A value following its target like a spring that never overshoots. Unlike [`Tween`] it keeps its speed when the
+/// target changes midway, so going back and forth has no jerks.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Glide {
+    value: f32,
+    velocity: f32,
+    to: f32,
+    /// Per second; settled (within 1 %) after about 6.6 / `rate`.
+    rate: f32,
+    /// Last step; `None` at rest.
+    at: Option<Instant>,
+}
+
+impl Glide {
+    pub(crate) fn new(value: f32, settle: Duration) -> Self {
+        Self { value, velocity: 0., to: value, rate: 6.6 / settle.as_secs_f32(), at: None }
+    }
+
+    pub(crate) fn value(&self) -> f32 {
+        self.value
+    }
+
+    pub(crate) fn target(&self) -> f32 {
+        self.to
+    }
+
+    /// Be at `value` right away, at rest (something held by the mouse).
+    pub(crate) fn jump(&mut self, value: f32) {
+        (self.value, self.velocity, self.to, self.at) = (value, 0., value, None);
+    }
+
+    pub(crate) fn aim(&mut self, target: f32) {
+        self.to = target;
+    }
+
+    /// Advance by `dt`, for values that move together in steps of their own ([`Glide::drive`] otherwise).
+    pub(crate) fn step(&mut self, dt: Duration) {
+        // Exact solution of the critically damped spring, so the result doesn't depend on the frame rate.
+        let (dt, x) = (dt.as_secs_f32(), self.value - self.to);
+        let (c, decay) = (self.velocity + self.rate * x, (-self.rate * dt).exp());
+        self.value = self.to + (x + c * dt) * decay;
+        self.velocity = (self.velocity - self.rate * c * dt) * decay;
+        if (self.value - self.to).abs() < 0.002 && self.velocity.abs() < 0.05 {
+            (self.value, self.velocity, self.at) = (self.to, 0., None);
+        }
+    }
+
+    /// Aim at `target` and advance to this frame (once per render); while still moving, the next frame is requested by
+    /// notifying `wake` (see `next_frame`). `reduce_motion` jumps straight to the target.
+    pub(crate) fn drive<T: 'static>(&mut self, target: f32, reduce_motion: bool, window: &Window, wake: &gpui::Entity<T>) -> f32 {
+        self.to = target;
+        if reduce_motion {
+            (self.value, self.velocity, self.at) = (target, 0., None);
+        } else if self.value != target || self.velocity != 0. {
+            let dt = frame_step(&mut self.at);
+            self.step(dt);
+            if self.at.is_some() {
+                next_frame(window, wake);
+            }
+        }
+        self.value
     }
 }
 
@@ -447,13 +539,38 @@ pub(crate) fn shine_glint(t: f32) -> gpui::Div {
     div().absolute().top_0().left_0().size_full().rounded_full().bg(linear_gradient(135., linear_color_stop(shine_alpha(t, 0.5), 0.), linear_color_stop(clear, 0.75)))
 }
 
-fn ease_in_out(t: f32) -> f32 {
-    t * t * (3. - 2. * t)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glide_keeps_its_speed_and_never_overshoots() {
+        let frame = Duration::from_millis(8);
+        let mut g = Glide::new(0., Duration::from_millis(400));
+        (g.to, g.at) = (1., Some(Instant::now()));
+        let mut steps = Vec::new();
+        for _ in 0..10 {
+            let before = g.value;
+            g.step(frame);
+            steps.push(g.value - before);
+        }
+        assert!(steps[0] < steps[3], "starts slowly");
+        // Turned around midway: it still moves forward for a moment, slowing down.
+        let before = g.value;
+        g.to = 0.;
+        g.step(Duration::from_millis(1));
+        assert!(g.value > before);
+        // The same path at any frame rate.
+        let mut coarse = g;
+        (0..4).for_each(|_| g.step(frame));
+        coarse.step(frame * 4);
+        assert!((g.value - coarse.value).abs() < 1e-4);
+        for _ in 0..200 {
+            g.step(frame);
+            assert!(g.value >= 0.);
+        }
+        assert_eq!((g.value, g.at), (0., None), "at rest");
+    }
 
     #[test]
     fn cadence_targets_50_updates_across_60_display_frames() {
@@ -479,6 +596,15 @@ mod tests {
         assert_eq!(shine_at(ms(SHINE_SWEEP)), (None, ms(SHINE_EVERY - SHINE_SWEEP)), "done: sleep until the next sweep");
         assert_eq!(shine_at(ms(SHINE_EVERY + 100)).1, Duration::ZERO, "repeats every period");
         assert_eq!(shine_alpha(0., 1.).a, 0.);
+    }
+
+    #[test]
+    fn phase_moves_every_frame_even_after_days() {
+        let (period, frame) = (Duration::from_millis(1400), Duration::from_micros(16_667));
+        let days = period * 500_000;
+        assert_eq!(phase_at(days, period), 0.);
+        let step = phase_at(days + frame * 2, period) - phase_at(days + frame, period);
+        assert!((step - 0.0119).abs() < 1e-4, "one 60 Hz frame of progress ({step})");
     }
 
     #[test]

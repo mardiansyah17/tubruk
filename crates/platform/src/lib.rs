@@ -9,6 +9,8 @@ pub mod app_lifecycle;
 pub mod audio;
 #[cfg(feature = "crash")]
 pub mod crash;
+#[cfg(all(windows, feature = "zoom"))]
+mod cursor;
 #[cfg(feature = "image")]
 pub mod image;
 #[cfg(feature = "media")]
@@ -257,8 +259,12 @@ pub fn background_command(program: &str) -> std::process::Command {
         command.creation_flags(CREATE_NO_WINDOW);
         command
     }
+    // A program on PATH is left to the OS; only one found nowhere but in `install_dirs` needs its full path.
     #[cfg(not(windows))]
-    std::process::Command::new(program)
+    {
+        let installed = find_program(program).filter(|p| install_dirs().iter().any(|d| p.parent() == Some(d)));
+        std::process::Command::new(installed.unwrap_or_else(|| program.into()))
+    }
 }
 
 /// Give `child` `grace` time to exit on its own (e.g. after `shutdown`/`exit`), then
@@ -281,14 +287,56 @@ pub fn reap(mut child: std::process::Child, grace: std::time::Duration) -> std::
 /// a name looked up in PATH. On Windows names without an extension are only matched with PATHEXT
 /// extensions (files without an extension can't be run there), and a program missing from this process's PATH is
 /// looked up in the PATH saved in the registry: one installed after the editor (or the terminal it was started from)
-/// was opened is only there.
+/// was opened is only there. Last come the folders in [`install_dirs`].
 pub fn find_program(program: &str) -> Option<PathBuf> {
     let p = Path::new(program);
     if p.components().count() > 1 {
         return p.is_file().then(|| p.to_path_buf());
     }
     let in_path = |path: std::ffi::OsString| find_program_in(&std::env::split_paths(&path).collect::<Vec<_>>(), program);
-    std::env::var_os("PATH").and_then(in_path).or_else(|| saved_paths().into_iter().find_map(in_path))
+    std::env::var_os("PATH").and_then(in_path).or_else(|| saved_paths().into_iter().find_map(in_path)).or_else(|| find_program_in(&install_dirs(), program))
+}
+
+/// Folders the official installers of the agent CLIs put their program in, and on macOS Homebrew's. They don't all add it
+/// to PATH, and on macOS a PATH changed in a shell profile only reaches the editor after a restart.
+fn install_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::home_dir().map(|h| h.join(".local").join("bin")).into_iter().collect();
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|_| cfg!(windows)).map(PathBuf::from) {
+        dirs.push(local.join("Programs").join("OpenAI").join("Codex").join("bin"));
+        dirs.push(local.join("agy").join("bin"));
+    }
+    if MACOS {
+        // Apple Silicon, Intel.
+        dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
+    }
+    dirs
+}
+
+/// Shell line that downloads and runs the install script published at `url` + `.ps1` (Windows) or `.sh`. On Windows it
+/// works in every terminal profile (PowerShell, Command Prompt, Git Bash).
+pub fn install_script_line(url: &str) -> String {
+    script_line(url, cfg!(windows))
+}
+
+fn script_line(url: &str, windows: bool) -> String {
+    match windows {
+        true => format!("powershell.exe -ExecutionPolicy ByPass -c \"irm {url}.ps1 | iex\""),
+        false => format!("curl -fsSL {url}.sh | bash"),
+    }
+}
+
+/// Shell line that runs the program at `path` in any terminal profile. The full path because a terminal may not have the
+/// program on its PATH yet, and because PowerShell would pick npm's `.ps1` shim, which its default policy blocks.
+// ponytail: `$` in the path is still expanded by the shell around it on Windows.
+pub fn program_line(path: &Path, args: &str) -> String {
+    quoted_line(&path.to_string_lossy(), args, cfg!(windows))
+}
+
+fn quoted_line(path: &str, args: &str, windows: bool) -> String {
+    match windows {
+        true => format!("powershell.exe -c \"& '{}' {args}\"", path.replace('\'', "''")),
+        false => format!("'{}' {args}", path.replace('\'', r"'\''")),
+    }
 }
 
 /// The user and machine PATH as saved in the registry, with `%VARIABLES%` expanded.
@@ -689,6 +737,14 @@ mod tests {
     }
 
     #[test]
+    fn install_script_runs_in_the_shell_of_each_os() {
+        assert_eq!(script_line("https://x.dev/install", true), r#"powershell.exe -ExecutionPolicy ByPass -c "irm https://x.dev/install.ps1 | iex""#);
+        assert_eq!(script_line("https://x.dev/install", false), "curl -fsSL https://x.dev/install.sh | bash");
+        assert_eq!(quoted_line(r"C:\Users\O'Neil B\codex.cmd", "update", true), r#"powershell.exe -c "& 'C:\Users\O''Neil B\codex.cmd' update""#);
+        assert_eq!(quoted_line("/Users/o'neil/.local/bin/claude", "update", false), r"'/Users/o'\''neil/.local/bin/claude' update");
+    }
+
+    #[test]
     fn dirs_are_resolved() {
         assert!(config_base().is_some());
         assert!(!default_shell().is_empty());
@@ -696,6 +752,7 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         assert_eq!(find_program(&exe.to_string_lossy()), Some(exe.clone()), "full path");
         assert_eq!(find_program("nonexistent-program"), None);
+        assert!(install_dirs().iter().any(|d| d.ends_with(".local/bin")), "Claude Code is not put on PATH by its installer");
         assert!(!shell_profiles().is_empty(), "at least the default shell is detected");
         let t = title_bar_style();
         assert!(t.custom || !t.draws_window_controls, "window buttons are only drawn in a custom titlebar");

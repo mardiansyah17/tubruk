@@ -36,7 +36,7 @@ impl AgentView {
             tools: editor_tools(),
             detached: false,
         };
-        codex::Session::spawn("codex", &options, send).map(|(s, init)| (Session::Codex(s), init))
+        codex::Session::spawn(self.agent.program(), &options, send).map(|(s, init)| (Session::Codex(s), init))
     }
 
     /// Codex and Gemini: the conversation comes from the process that resumes it (`thread/resume`, `session/load`).

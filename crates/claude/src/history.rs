@@ -13,13 +13,17 @@ use serde_json::Value;
 
 use crate::parse;
 
+/// The CLI's config folder: `CLAUDE_CONFIG_DIR`, or `~/.claude`.
+pub fn config_dir() -> Option<PathBuf> {
+    std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).or_else(|| std::env::home_dir().map(|h| h.join(".claude")))
+}
+
 /// Transcript folder for project `cwd`: every character other than an ASCII letter/digit becomes `-`.
 // ponytail: the CLI shortens folder names for very long paths (>200 characters) with a hash;
 // such projects have no history here.
 pub fn sessions_dir(cwd: &Path) -> Option<PathBuf> {
-    let config = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).or_else(|| std::env::home_dir().map(|h| h.join(".claude")))?;
     let name: String = cwd.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
-    Some(config.join("projects").join(name))
+    Some(config_dir()?.join("projects").join(name))
 }
 
 /// Subfolder of archived sessions. The CLI only reads transcripts directly in the project folder, so

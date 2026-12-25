@@ -215,6 +215,13 @@ pub struct Settings {
     pub status_bar_visible: bool,
     #[serde(rename = "workbench.activityBar.location")]
     pub activity_bar_location: String,
+    /// Activity bar icons (`explorer`, `search`, `scm`, `debug`, `extensions`, `sessions:claude`, ...) from top to
+    /// bottom; ones not listed come last. Written when an icon is dragged.
+    #[serde(rename = "tubruk.activityBar.order")]
+    pub activity_bar_order: Vec<String>,
+    /// Activity bar icons hidden from its right-click menu.
+    #[serde(rename = "tubruk.activityBar.hidden")]
+    pub activity_bar_hidden: Vec<String>,
     /// `"left"` or `"right"`; the right side bar (Claude Code) moves to the opposite side.
     #[serde(rename = "workbench.sideBar.location")]
     pub sidebar_location: String,
@@ -726,6 +733,8 @@ impl Default for Settings {
             icon_theme: Some(s("material-icon-theme")),
             status_bar_visible: true,
             activity_bar_location: s("default"),
+            activity_bar_order: Vec::new(),
+            activity_bar_hidden: Vec::new(),
             sidebar_location: s("left"),
             sidebar_font_size: 13.,
             sidebar_icon_size: 15.,
@@ -1084,6 +1093,8 @@ pub fn schema() -> Vec<SettingSpec> {
             ("default", "Show the Activity Bar on the side of the Primary Side Bar."),
             ("hidden", "Hide the Activity Bar."),
         ])),
+        spec("Workbench/Appearance", "tubruk.activityBar.order", "Order of the Activity Bar icons: `explorer`, `search`, `scm`, `debug`, `extensions`, `sessions:claude`, `sessions:codex`, `sessions:gemini`. Drag the icons to change it.", Json),
+        spec("Workbench/Appearance", "tubruk.activityBar.hidden", "Activity Bar icons that are hidden. Right-click the Activity Bar to hide or show icons.", Json),
         spec("Workbench/Appearance", "workbench.sideBar.location", "Controls the location of the Primary Side Bar and Activity Bar. They can either show on the left or right of the workbench. The Secondary Side Bar will show on the opposite side.", Enum(&[
             ("left", ""),
             ("right", ""),

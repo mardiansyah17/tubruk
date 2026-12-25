@@ -23,8 +23,8 @@ Tubruk primarily targets **Windows**. A macOS port is in progress (see [ROADMAP.
 - **Debugging:** Debug Adapter Protocol client reading `.vscode/launch.json`.
 - **AI agents:** built-in chat tabs for [Claude Code](https://docs.anthropic.com/en/docs/claude-code),
   [Codex](https://github.com/openai/codex), and Gemini through Google's
-  [Antigravity CLI](https://antigravity.google/docs/getting-started?tab=cli) (each CLI is installed
-  separately by the user).
+  [Antigravity CLI](https://antigravity.google/docs/getting-started?tab=cli) (a missing CLI can be
+  installed, and an outdated one updated, from the chat tab).
 - **Extensions:** `extension.json` manifests with themes, language servers, and sandboxed WASM
   commands (see [extensions/examples/hello-ext](extensions/examples/hello-ext)).
 - **Media:** image, video, audio, and Lottie animation viewers.
@@ -33,10 +33,17 @@ Tubruk primarily targets **Windows**. A macOS port is in progress (see [ROADMAP.
 
 ### Windows
 
-Download `tubruk-setup.exe` from [Releases](https://github.com/mardiansyah17/tubruk/releases).
-It installs per user (no administrator rights) and updates itself from new releases.
+Run this in PowerShell:
 
-The installer is not code-signed yet, so Windows SmartScreen may warn on first run
+```powershell
+irm https://raw.githubusercontent.com/mardiansyah17/tubruk/main/install.ps1 | iex
+```
+
+[install.ps1](install.ps1) downloads the latest release and opens its installer. It installs per user
+(no administrator rights) and updates itself from new releases.
+
+Or download `tubruk-setup.exe` from [Releases](https://github.com/mardiansyah17/tubruk/releases). The
+installer is not code-signed yet, so Windows SmartScreen may warn about a copy downloaded with a browser
 (**More info → Run anyway**).
 
 ### macOS (Apple Silicon)

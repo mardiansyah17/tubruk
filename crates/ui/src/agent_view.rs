@@ -25,6 +25,7 @@ use settings::Settings;
 use theme::Theme;
 
 use crate::EditorView;
+use crate::workspace::{ExplorerDrag, folder_drop};
 use crate::anim;
 use crate::editor_view::{CollapseCursors, Copy, MoveDown, MoveUp, Newline, Paste, SelectAll, Tab};
 use crate::icons::{self, Icon, icon};
@@ -37,14 +38,17 @@ mod claude_manage;
 mod codex_chat;
 mod gemini_chat;
 mod aside;
+mod cli_update;
 mod dialog;
 mod edit_diff;
 mod mascot;
+mod setup;
 mod tasks;
 use edit_diff::EditDiff;
 use std::ops::Range;
 use std::rc::Rc;
 pub(crate) use agent::Agent;
+pub(crate) use cli_update::{CliUpdateEvent, installed_version, on_thread};
 pub(crate) use gemini_chat::{spawn_detached as spawn_detached_gemini, usage as gemini_usage};
 use agent::Session;
 use claude_manage::Page;
@@ -165,7 +169,7 @@ fn luminance(c: Rgba) -> f32 {
     0.2126 * ch(c.r) + 0.7152 * ch(c.g) + 0.0722 * ch(c.b)
 }
 /// WCAG contrast ratio of two colors.
-fn contrast(a: Rgba, b: Rgba) -> f32 {
+pub(crate) fn contrast(a: Rgba, b: Rgba) -> f32 {
     let (a, b) = (luminance(a) + 0.05, luminance(b) + 0.05);
     a.max(b) / a.min(b)
 }
@@ -662,6 +666,25 @@ fn tool_glyph(name: &str) -> Icon {
 }
 /// Maximum height of the input box (lines); the rest scrolls.
 const MAX_INPUT_LINES: usize = 8;
+/// Height above the composer where dragged files already count as dropped on it (px).
+const DROP_REACH: f32 = 72.;
+/// The same while the composer is shown as a drop target from the start of the drag ([`DragOver::external`]): just
+/// around that card.
+pub(crate) const DROP_REACH_SHOWN: f32 = 36.;
+/// How far the drop target card rises out of the composer (px).
+const DROP_RISE: f32 = 24.;
+
+/// Files are being dragged somewhere over the window while this chat is on screen.
+#[derive(Clone, Copy, PartialEq)]
+struct DragOver {
+    /// Close enough to the composer to join the conversation.
+    near: bool,
+    /// From outside Tubruk. Then the composer shows that it is a target right away; files moved around in the
+    /// explorer mostly stay there, so for those only once they are near.
+    external: bool,
+    /// Top edge of the composer in the window.
+    top: gpui::Pixels,
+}
 /// File suggestion in the @-mention popup and session in the history list.
 const MAX_MENTIONS: usize = 8;
 const MAX_HISTORY: usize = 12;
@@ -937,7 +960,11 @@ pub(crate) struct NewSession;
 /// config" in the VS Code extension).
 pub(crate) struct OpenClaudeSettings;
 
-/// The agent account changed (Codex login/logout): the sessions side bar rereads the account and its quota.
+/// Ask the workspace to run this shell line in a new terminal.
+pub(crate) struct RunInTerminal(pub(crate) String);
+
+/// The agent account changed (Codex login/logout, or its CLI was just installed): the sessions side bar rereads the
+/// account and its quota.
 pub(crate) struct AccountChanged;
 
 impl EventEmitter<OpenDiff> for AgentView {}
@@ -946,6 +973,8 @@ impl EventEmitter<OpenFile> for AgentView {}
 impl EventEmitter<NewSession> for AgentView {}
 impl EventEmitter<OpenClaudeSettings> for AgentView {}
 impl EventEmitter<AccountChanged> for AgentView {}
+impl EventEmitter<RunInTerminal> for AgentView {}
+impl EventEmitter<CliUpdateEvent> for AgentView {}
 
 pub(crate) struct AgentView {
     /// Claude Code or Codex; fixed for the tab's lifetime.
@@ -1018,6 +1047,11 @@ pub(crate) struct AgentView {
     line_height: f32,
     cwd: PathBuf,
     session: Option<Session>,
+    /// The CLI is not installed: the chat offers to install it and waits for it.
+    setup: Option<setup::Setup>,
+    /// A newer version of the CLI is available or being installed.
+    cli_update: Option<cli_update::CliUpdate>,
+    _update_watch: Option<Task<()>>,
     session_id: Option<String>,
     /// Conversation rewind: the next process resumes the session only up to this entry.
     resume_at: Option<String>,
@@ -1088,6 +1122,10 @@ pub(crate) struct AgentView {
     border_phase: f32,
     border_speed: f32,
     border_tick: Option<Instant>,
+    /// Where dragged files are; forgotten when the drag ends.
+    drag_over: Option<DragOver>,
+    /// The composer's drop target card: visible, and lit because the files are near, and since when it is shown.
+    drop_hint: (anim::Glide, anim::Glide, std::time::Instant),
     typed: (String, Option<Instant>),
     /// Mascot on the top edge of the composer (`tubruk.claudeCode.mascot` / `tubruk.codex.mascot` / `tubruk.gemini.mascot`).
     mascot: std::rc::Rc<RefCell<mascot::Mascot>>,
@@ -1229,6 +1267,9 @@ impl AgentView {
             line_height: (settings.font_size * 1.5).round(),
             cwd,
             session: None,
+            setup: None,
+            cli_update: None,
+            _update_watch: None,
             session_id: None,
             resume_at: None,
             rewinding: None,
@@ -1267,6 +1308,8 @@ impl AgentView {
             border_phase: 0.,
             border_speed: 0.,
             border_tick: None,
+            drag_over: None,
+            drop_hint: (anim::Glide::new(0., folder_drop::FADE), anim::Glide::new(0., folder_drop::HEAT), std::time::Instant::now()),
             typed: (String::new(), None),
             ambient: anim::Ticker::default(),
             shine: anim::Ticker::default(),
@@ -1451,8 +1494,11 @@ impl AgentView {
         let name = self.agent.name();
         let (session, init) = match spawned {
             Ok(s) => s,
-            Err(e) => return self.entries.push(Entry::Error(format!("Could not start {name} ({e}). {}", self.agent.install_hint()))),
+            Err(_) if !self.agent.is_installed() => return self.begin_setup(cx),
+            Err(e) => return self.entries.push(Entry::Error(format!("Could not start {name}: {e}"))),
         };
+        self.setup = None;
+        self.watch_updates(cx);
         let usage = session.usage();
         self.session = Some(session);
         self._tasks.push(cx.spawn(async move |this, cx| {
@@ -1654,7 +1700,8 @@ impl AgentView {
                 self.usage.five_hour = usage.five_hour.or(self.usage.five_hour);
                 self.usage.seven_day = usage.seven_day.or(self.usage.seven_day);
             }
-            Event::Context { model, tokens } => self.context = Some((model, tokens)),
+            Event::Context { parent: None, model, tokens } => self.context = Some((model, tokens)),
+            Event::Context { parent: Some(tool), model, tokens } => tasks::set_context(&mut self.tasks, &tool, model, tokens),
             // Without this `/compact` finishes without a trace: the CLI sends no answer text.
             Event::Compacted { pre, post } => {
                 let sizes = match (pre, post) {
@@ -1917,6 +1964,10 @@ impl AgentView {
 
     fn run_action(&mut self, action: Action, cx: &mut Context<Self>) {
         self.menu = None;
+        // Answered by the CLI; the chat already shows how to install it.
+        if self.setup.is_some() && matches!(action, Action::Permissions | Action::Hooks | Action::Plugins | Action::Login | Action::Logout) {
+            return cx.notify();
+        }
         match action {
             Action::Attach => self.attach_files(cx),
             Action::Mention => self.insert_at_cursor("@", cx),
@@ -2068,7 +2119,7 @@ impl AgentView {
         true
     }
 
-    /// Files dragged in from outside and dropped onto the panel: images become attachments (like
+    /// Files dropped on the composer (from outside or the explorer): images become attachments (like
     /// pasted), other files and folders become file cards.
     fn drop_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
         let mut mentions = Vec::new();
@@ -2154,8 +2205,12 @@ impl AgentView {
         if text.is_empty() && self.images.is_empty() && self.attached.is_empty() {
             return;
         }
-        if self.session.is_none() {
+        if self.session.is_none() && !self.held_by_update() {
             self.start(cx);
+        }
+        // The message stays in the composer until there is an agent to send it to.
+        if self.setup.is_some() || self.held_by_update() {
+            return cx.notify();
         }
         if let Some(subtype) = dialog::command_request(&text).filter(|s| self.agent.supports_dialog(s)) {
             return self.open_dialog(subtype, cx);
@@ -2185,8 +2240,14 @@ impl AgentView {
     /// Send a message from outside the composer (e.g. "Fix with Claude" in Quick Fix); the draft in the input and
     /// its attachments are not touched.
     pub(crate) fn submit(&mut self, text: String, cx: &mut Context<Self>) {
-        if self.session.is_none() {
+        if self.session.is_none() && !self.held_by_update() {
             self.start(cx);
+        }
+        if self.setup.is_some() || self.held_by_update() {
+            if self.input.read(cx).text().trim().is_empty() {
+                self.input.update(cx, |v, cx| v.set_text(&text, cx));
+            }
+            return cx.notify();
         }
         self.send_prompt(text, Vec::new(), Vec::new(), cx);
     }
@@ -4408,7 +4469,10 @@ impl AgentView {
             .pt(px(28.))
             .pb_2()
             .child(enter("welcome-hero", 0., hero))
-            .child(enter("welcome-suggest", 0.15, div().w_full().flex().flex_col().child(section("Get started")).child(suggestions)))
+            .child(match self.render_setup(cx) {
+                Some(setup) => enter("welcome-setup", 0.15, setup),
+                None => enter("welcome-suggest", 0.15, div().w_full().flex().flex_col().child(section("Get started")).child(suggestions)),
+            })
             .children(usage.map(|u| enter("welcome-usage", 0.3, u)))
             .children(recent.map(|r| enter("welcome-recent", 0.42, r)))
     }
@@ -4835,51 +4899,92 @@ impl AgentView {
         }
     }
 
-    /// Hint while a file is dragged over the window: an accented dashed frame over the chat.
-    /// Does not capture the mouse, so the drop still reaches the panel's `on_drop`.
-    fn render_drop_hint(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
-        let p = self.palette();
-        // The only drag in this application is files from outside (`ExternalPaths`).
-        if !cx.has_active_drag() || self.page.is_some() || self.dialog.is_some() {
+    /// Where dragged files join the conversation: the composer and the space around it. Not mounted under a
+    /// dialog; everything outside it is left to the pane, which opens the files.
+    fn render_drop_zone(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        if self.page.is_some() || self.dialog.is_some() || self.task_panel.is_some() || self.preview.is_some() {
             return None;
         }
-        let accent = rgba(p.accent);
-        let muted = self.color("descriptionForeground");
+        // Sides and bottom: the composer's own margins, so the zone stays inside the chat.
+        let reach = if self.drag_over.is_some_and(|d| d.external) { DROP_REACH_SHOWN } else { DROP_REACH };
+        let zone = div().absolute().top(px(-reach)).left(px(-16.)).right(px(-16.)).bottom(px(-12.));
+        let over = move |bounds: gpui::Bounds<gpui::Pixels>, mouse, external| DragOver { near: bounds.contains(&mouse), external, top: bounds.top() + px(reach) };
         Some(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .p_3()
-                .child(
-                    div()
-                        .size_full()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap_2()
-                        .rounded(px(14.))
-                        .border_2()
-                        .border_dashed()
-                        .border_color(Rgba { a: 0.7, ..accent })
-                        .bg(Rgba { a: 0.92, ..self.color("editor.background") })
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .size(px(48.))
-                                .rounded_full()
-                                .bg(Rgba { a: 0.14, ..accent })
-                                .child(icon(Icon::Paperclip, 22., accent)),
-                        )
-                        .child(div().text_size(self.fs(15.)).font_weight(FontWeight::SEMIBOLD).text_color(self.color("foreground")).child("Drop to add to the conversation"))
-                        .child(div().text_size(self.fs(12.5)).text_color(muted).child("Images are attached, other files and folders are mentioned with @")),
-                )
-                .with_animation("drop-hint-in", Animation::new(anim::ENTER).with_easing(anim::ease_out_cubic), |d, t| d.opacity(t)),
+            zone.on_drag_move(cx.listener(move |this, e: &gpui::DragMoveEvent<ExternalPaths>, _, cx| this.dragged_over(over(e.bounds, e.event.position, true), cx)))
+                .on_drag_move(cx.listener(move |this, e: &gpui::DragMoveEvent<ExplorerDrag>, _, cx| this.dragged_over(over(e.bounds, e.event.position, false), cx)))
+                .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| this.drop_in_composer(paths.paths(), window, cx)))
+                .on_drop(cx.listener(|this, drag: &ExplorerDrag, window, cx| this.drop_in_composer(&drag.0, window, cx))),
         )
+    }
+
+    /// While files from outside are dragged over the window: whether a drop would join the conversation now, and the
+    /// top edge of the composer.
+    pub(crate) fn drop_target(&self, cx: &App) -> Option<(bool, gpui::Pixels)> {
+        self.drag_over.filter(|d| d.external && cx.has_active_drag()).map(|d| (d.near, d.top))
+    }
+
+    fn dragged_over(&mut self, over: DragOver, cx: &mut Context<Self>) {
+        if self.drag_over != Some(over) {
+            self.drag_over = Some(over);
+            self.refresh(cx);
+        }
+    }
+
+    fn drop_in_composer(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        self.drag_over = None;
+        self.drop_paths(paths, cx);
+        window.focus(&self.input.focus_handle(cx), cx);
+    }
+
+    /// The composer as a drop target while files are dragged: a card over it, dashed until the files are near.
+    /// Painted above the stage the workspace shows for a dragged folder (`workspace/folder_drop.rs`), so it stays
+    /// visible as one of the targets. Does not capture the mouse, so the drop still reaches the zone.
+    fn render_drop_hint(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        let (shown, lit) = (self.drop_hint.0.value(), self.drop_hint.1.value());
+        if shown == 0. {
+            return None;
+        }
+        let time = if cx.reduce_motion() { 0. } else { self.drop_hint.2.elapsed().as_secs_f32() };
+        let accent = rgba(self.palette().accent);
+        let muted = self.color("descriptionForeground");
+        let title = |text: &'static str, opacity: f32| div().truncate().text_size(self.fs(14.)).font_weight(FontWeight::SEMIBOLD).opacity(opacity.max(0.)).child(text);
+        let text = div()
+            .min_w_0()
+            .child(
+                // One after the other, so the two texts are never readable on top of each other.
+                div()
+                    .relative()
+                    .text_color(anim::mix(muted, self.color("foreground"), 0.45 + 0.55 * lit))
+                    .child(title("Release to add to the conversation", 2. * lit - 1.))
+                    .child(div().absolute().inset_0().child(title("Add to the conversation", 1. - 2. * lit))),
+            )
+            .child(div().truncate().text_size(self.fs(12.)).text_color(muted).child("Images are attached, other files and folders are mentioned"));
+        let badge = div().flex().flex_none().items_center().justify_center().size(px(36.)).rounded_full().bg(Rgba { a: 0.16, ..accent }).child(
+            // Swings like something hanging on a hook, wider when lit.
+            icon(Icon::Paperclip, 18., accent).with_transformation(gpui::Transformation::rotate(gpui::radians((0.12 + 0.12 * lit) * (time * 3.2).sin()))),
+        );
+        let edge = |alpha: f32| div().absolute().inset_0().rounded(px(14.)).border_2().border_color(Rgba { a: alpha, ..accent });
+        let card = div()
+            .absolute()
+            .left(px(-1.))
+            .right(px(-1.))
+            .bottom(px(-1.))
+            // It rises a little out of the composer.
+            .top(px(-1. - DROP_RISE * shown))
+            .opacity(shown)
+            .rounded(px(14.))
+            .bg(anim::mix(Rgba { a: 1., ..self.color("input.background") }, Rgba { a: 1., ..accent }, 0.04 + 0.12 * lit))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .px_4()
+            .child(edge((0.42 - 0.16 * (time * 2.4).cos()) * (1. - lit)).border_dashed())
+            .child(edge(0.5 * lit))
+            .when(lit > 0.01, |s| s.child(div().absolute().inset_0().rounded(px(14.)).opacity(lit).child(ember_border(accent, 14., self.drop_hint.2, cx.reduce_motion()))))
+            .child(badge)
+            .child(text);
+        Some(div().absolute().inset_0().child(gpui::deferred(div().absolute().inset_0().child(card)).with_priority(1)))
     }
 
     /// Card in the middle of the tab over a dark backdrop (command dialog and management page): title, close
@@ -5348,7 +5453,8 @@ impl AgentView {
                         .top(px(-mascot::HIT_HEIGHT))
                         .w(px(mascot::HIT_WIDTH))
                         .h(px(mascot::HIT_HEIGHT))
-                        .cursor_pointer()
+                        .cursor(gpui::CursorStyle::OpenHand)
+                        .when(self.mascot.borrow().held(), |d| d.child(crate::hold_cursor(gpui::CursorStyle::ClosedHand)))
                         .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, _, cx| {
                             // Picked up; released without moving = petted (`Mascot::release`).
                             this.mascot.borrow_mut().grab(f32::from(e.position.x));
@@ -5400,6 +5506,8 @@ impl AgentView {
                         .child(history)
                         .child(send),
                 )
+                .children(self.render_drop_hint(cx))
+                .children(self.render_drop_zone(cx))
                 // An accented focus ring that lights up and dims with a spring; while the ember glows
                 // this border and ring fade out so the edge doesn't look doubled.
                 .with_spring("composer-focus", SpringAnimation::new(anim::SPRING).to(focused), move |d, phase| {
@@ -6014,9 +6122,26 @@ impl Render for AgentView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
         let placeholder = self.offered_suggestion(cx).map_or_else(|| default_placeholder(self.agent), |s| format!("{s}   (Tab to use)"));
+        let placeholder = if self.setup.is_some() { format!("Install {} to send messages…", self.agent.cli()) } else { placeholder };
         self.input.update(cx, |v, cx| v.set_placeholder(placeholder, cx));
         if let Some(handle) = self.focus_next.take() {
             window.focus(&handle, cx);
+        }
+        if !cx.has_active_drag() {
+            self.drag_over = None;
+        }
+        let over = self.drag_over.filter(|d| d.near || d.external);
+        if self.drop_hint.0.value() == 0. {
+            self.drop_hint.2 = std::time::Instant::now();
+        }
+        // It keeps moving while files are held over the window.
+        if over.is_some() && !cx.reduce_motion() {
+            anim::next_frame(window, &self.pulse);
+        }
+        self.drop_hint.0.drive(if over.is_some() { 1. } else { 0. }, cx.reduce_motion(), window, &self.pulse);
+        // Leaving after a drop, it stays lit.
+        if over.is_some() || self.drop_hint.0.value() == 0. {
+            self.drop_hint.1.drive(if over.is_some_and(|d| d.near) { 1. } else { 0. }, cx.reduce_motion(), window, &self.pulse);
         }
         // A just-closed popup (wherever it was closed) is kept for the leave animation;
         // reopening it cancels that, ones that finished leaving are dropped.
@@ -6156,10 +6281,6 @@ impl Render for AgentView {
                     cx.stop_propagation();
                 }
             }))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                this.drop_paths(paths.paths(), cx);
-                window.focus(&this.input.focus_handle(cx), cx);
-            }))
             .on_action(cx.listener(|this, _: &Tab, _, cx| {
                 if let Some(m) = &this.mention {
                     this.accept_mention(m.selected, cx);
@@ -6177,8 +6298,8 @@ impl Render for AgentView {
                 cx.notify();
             }))
             .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, _, cx| this.drag_aside(e, cx)))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &gpui::MouseUpEvent, _, _| this.drop_aside()))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _: &gpui::MouseUpEvent, _, _| this.drop_aside()))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| this.drop_aside(cx)))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| this.drop_aside(cx)))
             .child(self.measure_aside())
             // Decoration tick target (`Pulse`); takes no space.
             .child(div().absolute().child(self.pulse.clone()))
@@ -6192,10 +6313,10 @@ impl Render for AgentView {
                     // Conversation content: its own cached view (see `Transcript`).
                     .child(self.transcript.clone().cached(gpui::StyleRefinement::default().flex_1().min_h_0()))
                     .children(sheet)
+                    .children(self.render_cli_notice(cx))
                     .child(self.render_composer(window, cx)),
             )
             .children(column)
-            .children(self.render_drop_hint(cx))
             .children(self.dialog.as_ref().map(|d| self.render_dialog(d, None, cx)))
             .children(self.page.as_ref().map(|p| self.render_page(p, None, cx)))
             .children(self.task_panel.as_ref().map(|p| self.render_tasks(p, None, cx)))

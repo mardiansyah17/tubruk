@@ -334,7 +334,7 @@ impl AgentView {
     pub(super) fn drag_aside(&mut self, e: &gpui::MouseMoveEvent, cx: &mut Context<Self>) {
         let Some((from, size)) = self.aside.drag else { return };
         if e.pressed_button != Some(MouseButton::Left) {
-            return self.drop_aside();
+            return self.drop_aside(cx);
         }
         let column = self.aside.is_column();
         let at = f32::from(if column { e.position.x } else { e.position.y });
@@ -342,12 +342,13 @@ impl AgentView {
         self.refresh(cx);
     }
 
-    pub(super) fn drop_aside(&mut self) {
+    pub(super) fn drop_aside(&mut self, cx: &mut Context<Self>) {
         if self.aside.drag.take().is_some() {
             // What is shown, not how far the mouse went.
             let (i, key) = if self.aside.is_column() { (0, "aside_width") } else { (1, "aside_height") };
             self.aside.size[i] = self.aside.extent();
             self.remember(key, &self.aside.size[i].round().to_string());
+            self.refresh(cx);
         }
     }
 
@@ -384,6 +385,9 @@ impl AgentView {
             .left_0()
             .map(|d| if column { d.h_full().w(px(5.)).cursor_col_resize() } else { d.w_full().h(px(5.)).cursor_row_resize() })
             .hover(|s| s.bg(self.faint("sash.hoverBorder", 0.6)))
+            .when(self.aside.drag.is_some(), |d| {
+                d.child(crate::hold_cursor(if column { gpui::CursorStyle::ResizeColumn } else { gpui::CursorStyle::ResizeRow }))
+            })
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                 this.aside.drag = Some((f32::from(if column { e.position.x } else { e.position.y }), this.aside.extent()));
                 cx.stop_propagation();

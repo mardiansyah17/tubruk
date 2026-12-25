@@ -1,11 +1,12 @@
-//! Binary asset tab: images are shown directly (fit to the tab or zoomed, Ctrl+scroll to
-//! zoom; decoded by [`PictureLoader`]), video and audio play inside the tab via [`platform::video::Player`] (video frames
+//! Binary asset tab: images fill the tab and can be zoomed and panned (`viewer.rs`; decoded by [`PictureLoader`]), video and audio play inside the tab via [`platform::video::Player`] (video frames
 //! drawn as `RenderImage`, audio played by the OS), Lottie animations (`.lottie`, or `.json`
 //! whose contents are Lottie) are rendered by the `lottie` crate (ThorVG in a worker process) on the background executor
 //! and played in a loop. SVG files open as text; their preview tab ([`AssetView::svg_preview`]) draws the editor's
-//! contents on the same stage as images. Other files that aren't text get a card saying so.
+//! contents in the same viewer as images. Other files that aren't text get a card saying so.
 
-use std::cell::Cell;
+mod viewer;
+
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -14,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Asset, Bounds, BoxShadow, ElementId, Rgba, Transformation, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla, ImageAssetLoader, KeyDownEvent, ParsedSvg, MouseButton,
-    BackgroundExecutor, MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, Point, Render, RenderImage, Resource, ScrollEvent, ScrollHandle, SharedString, Size, Stateful, StyledImage, Subscription, SvgRenderer, SvgSize, Task,
+    BackgroundExecutor, MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, Point, Render, RenderImage, Resource, SharedString, Size, Stateful, StyledImage, Subscription, SvgRenderer, SvgSize, Task,
     Window, canvas, div, img, point, prelude::*, px, rgba,
 };
 use platform::audio::{Source, Tap};
@@ -133,6 +134,8 @@ struct Picture {
     size: (f32, f32),
     /// The file's bytes when it is an animation; played by [`AnimatedImage`].
     animation: Option<Arc<[u8]>>,
+    /// Some pixels are see-through, so the backdrop matters.
+    alpha: bool,
 }
 
 /// Frames of a GIF, animated WebP or APNG, decoded one by one; `None` = a still image.
@@ -261,14 +264,15 @@ fn fit_texture(image: Arc<RenderImage>, max: u32) -> Option<Picture> {
         return None;
     }
     let size = (w as f32, h as f32);
+    let alpha = image.as_bytes(0)?.as_chunks::<4>().0.iter().any(|p| p[3] != 255);
     if w <= max && h <= max {
-        return Some(Picture { image, size, animation: None });
+        return Some(Picture { image, size, animation: None, alpha });
     }
     let scale = max as f32 / w.max(h) as f32;
     let side = |n: u32| ((n as f32 * scale).round() as u32).clamp(1, max);
     let full = image::RgbaImage::from_raw(w, h, image.as_bytes(0)?.to_vec())?;
     let small = image::imageops::thumbnail(&full, side(w), side(h));
-    Some(Picture { image: Arc::new(RenderImage::new(vec![image::Frame::new(small)])), size, animation: None })
+    Some(Picture { image: Arc::new(RenderImage::new(vec![image::Frame::new(small)])), size, animation: None, alpha })
 }
 
 /// The tab's Lottie animation: played in a loop, frames rendered at the size of the tab area.
@@ -410,8 +414,15 @@ pub(crate) struct AssetView {
     kind: Kind,
     /// File size in bytes (read when opened).
     bytes: Option<u64>,
-    /// Image scale; `None` = fit to the tab (not enlarged beyond the original size).
-    zoom: Option<f32>,
+    /// Which part of an image is shown, and how large.
+    camera: Rc<RefCell<viewer::Camera>>,
+    /// Where the mouse is over the image (window position).
+    mouse: Option<Point<Pixels>>,
+    /// Space is held: the mouse shows it can pan.
+    space: bool,
+    /// Bounds of the map in the corner, and whether it is being dragged.
+    map_bounds: Rc<Cell<(Bounds<Pixels>, bool)>>,
+    zoom_bar: Rc<Cell<Bounds<Pixels>>>,
     /// Image size in pixels, once loaded. Kept here because event handlers may not touch the asset
     /// cache: `Window::use_asset` panics outside rendering.
     native: Option<(f32, f32)>,
@@ -420,9 +431,7 @@ pub(crate) struct AssetView {
     animation: Option<AnimatedImage>,
     /// When this tab was last rendered.
     pub(crate) drawn: Instant,
-    /// Scroll position of a zoomed image.
-    scroll: ScrollHandle,
-    /// Image area size at the last frame, for computing the "fit" scale.
+    /// Stage size at the last frame, for fitting video and Lottie.
     area: Rc<Cell<Size<gpui::Pixels>>>,
     playback: Option<Playback>,
     lottie: Option<LottiePlayer>,
@@ -524,7 +533,7 @@ impl AssetView {
                 }),
             }
         });
-        Self { path, kind, bytes, zoom: None, native: None, shown: None, animation: None, drawn: Instant::now(), scroll: ScrollHandle::new(), area: Rc::default(), playback, lottie, svg: None, backdrop: Backdrop::Checker, theme: theme.clone(), focus: cx.focus_handle() }
+        Self { path, kind, bytes, camera: Rc::default(), mouse: None, space: false, map_bounds: Rc::default(), zoom_bar: Rc::default(), native: None, shown: None, animation: None, drawn: Instant::now(), area: Rc::default(), playback, lottie, svg: None, backdrop: Backdrop::Checker, theme: theme.clone(), focus: cx.focus_handle() }
     }
 
     /// Preview of the SVG in `source`, following its unsaved contents.
@@ -572,7 +581,7 @@ impl AssetView {
         let dpr = window.scale_factor();
         let Some(svg) = &self.svg else { return };
         let version = svg.source.read(cx).editor.version();
-        let current = svg.drawn.is_some_and(|(v, scale)| v == version && (svg.error.is_some() || self.native.is_some_and(|d| svg_scale(d, self.scale(d) * dpr) == scale)));
+        let current = svg.drawn.is_some_and(|(v, scale)| v == version && (svg.error.is_some() || self.native.is_some_and(|d| svg_scale(d, self.camera.borrow().target(d) * dpr) == scale)));
         if current || svg.task.is_some() {
             return;
         }
@@ -583,12 +592,16 @@ impl AssetView {
             }
             let Ok(Some((version, job))) = this.update_in(cx, |this, window, cx| {
                 let svg = this.svg.as_ref()?;
-                let (zoom, area, dpr) = (this.zoom, this.area.get(), window.scale_factor());
+                let dpr = window.scale_factor();
+                let shown = {
+                    let camera = this.camera.borrow();
+                    viewer::shown_at(camera.zoom, camera.area)
+                };
                 let view = svg.source.read(cx);
                 let version = view.editor.version();
                 let parsed = svg.parsed.clone().filter(|p| p.0 == version);
                 let text = if parsed.is_none() { view.text() } else { String::new() };
-                let scale = move |dims| zoom.unwrap_or_else(|| fit_scale(dims, (area.width.into(), area.height.into()))) * dpr;
+                let scale = move |dims| shown(dims) * dpr;
                 Some((version, draw_svg(cx.svg_renderer(), parsed.map(|(_, parsed, dims)| (parsed, dims)), text, scale)))
             }) else {
                 return;
@@ -813,14 +826,6 @@ impl AssetView {
 
     fn color(&self, key: &str) -> Hsla {
         rgba(self.theme.color(key)).into()
-    }
-
-    /// The scale currently shown: manual zoom, or the "fit" scale from the area size.
-    fn scale(&self, dims: (f32, f32)) -> f32 {
-        self.zoom.unwrap_or_else(|| {
-            let area = self.area.get();
-            fit_scale(dims, (area.width.into(), area.height.into()))
-        })
     }
 
     /// Thin outlined text button in the header (secondary action).
@@ -1105,119 +1110,6 @@ impl AssetView {
         self.button("asset-open", "Open in Default App", |this, cx| cx.open_with_system(&this.path), cx).into_any_element()
     }
 
-    fn render_image(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let reduce = cx.reduce_motion();
-        self.update_svg(window, cx);
-        let error = self.svg.as_ref().and_then(|s| s.error.clone());
-        let picture = if self.svg.is_some() {
-            match (&self.shown, self.native, &error) {
-                (Some(image), Some(size), _) => Some(Picture { image: image.clone(), size, animation: None }),
-                (_, _, Some(error)) => return self.failure(error, None),
-                _ => None,
-            }
-        } else {
-            match window.use_asset::<PictureLoader>(&self.path.as_path().into(), cx) {
-                Some(Err(error)) => return self.failure(&error, Some(self.open_button(cx))),
-                Some(Ok(picture)) => Some(picture),
-                None => None,
-            }
-        };
-        let dims = picture.as_ref().map(|p| p.size);
-        self.native = dims;
-        self.shown = picture.as_ref().map(|p| p.image.clone());
-        match picture.as_ref().and_then(|p| p.animation.clone()).filter(|_| !reduce) {
-            Some(bytes) => {
-                self.animation.get_or_insert_with(|| AnimatedImage::new(bytes));
-                self.schedule_frame(window, cx);
-            }
-            None => self.animation = None,
-        }
-        let scale = dims.map(|d| self.scale(d));
-        let area = self.area.clone();
-        // At least as large as the area (the image sits in the center), and as large as the image: one that
-        // sticks out of a centering box on the left can't be scrolled to.
-        let (area_w, area_h): (f32, f32) = (area.get().width.into(), area.get().height.into());
-        let (canvas_w, canvas_h) = dims.zip(scale).map_or((area_w, area_h), |((w, h), s)| (area_w.max(w * s), area_h.max(h * s)));
-        let content = match (picture, scale) {
-            (Some(Picture { image, size: (w, h), .. }), Some(s)) => {
-                let image = self.animation.as_ref().and_then(|a| a.frame.clone()).unwrap_or(image);
-                let picture = img(image).size_full().object_fit(ObjectFit::Fill).into_any_element();
-                enter(self.stage_box(w * s, h * s, Some(self.backdrop), picture), "asset-stage-in", 14., 480, reduce)
-            }
-            _ => div().into_any_element(),
-        };
-        let mut facts = Vec::new();
-        if let Some((w, h)) = dims {
-            facts.push(format!("{w} × {h}"));
-        }
-        // The size on disk says nothing about unsaved contents.
-        facts.extend(self.bytes.filter(|_| self.svg.is_none()).map(format_size));
-        let (accent, active) = (self.color("tubruk.media.accent"), self.color("tubruk.media.accent").opacity(0.16));
-        let mode = |this: &Self, id: &'static str, label: &'static str, on: bool, zoom: Option<f32>| {
-            this.button(id, label, move |this, _| this.zoom = zoom, cx).border_color(gpui::transparent_black()).when(on, |d| d.bg(active).text_color(accent))
-        };
-        let fit = mode(self, "asset-fit", "Fit", self.zoom.is_none(), None);
-        let actual = mode(self, "asset-actual", "1:1", self.zoom == Some(1.), Some(1.));
-        let dock = self.dock(
-            false,
-            vec![
-                self.icon_button("asset-zoom-out", Icon::Minus, &format!("Zoom Out ({}Scroll)", crate::secondary_prefix())).on_click(cx.listener(|this, _, _, cx| this.zoom_by(1. / 1.25, None, cx))).into_any_element(),
-                self.readout(scale.map_or_else(String::new, |s| format!("{:.0}%", s * 100.)), 44., false).into_any_element(),
-                self.icon_button("asset-zoom-in", Icon::Plus, &format!("Zoom In ({}Scroll)", crate::secondary_prefix())).on_click(cx.listener(|this, _, _, cx| this.zoom_by(1.25, None, cx))).into_any_element(),
-                self.divider(),
-                fit.into_any_element(),
-                actual.into_any_element(),
-            ],
-            reduce,
-        );
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(enter(self.header(if self.svg.is_some() { "SVG" } else { "Image" }, facts, vec![self.backdrop_picker(cx)]), "asset-header-in", 0., 360, reduce))
-            // The last good picture stays while the text is broken halfway through an edit.
-            .children(error.map(|error| {
-                let color = self.color("editorWarning.foreground");
-                div().flex_none().flex().items_center().gap(px(6.)).px(px(16.)).pb(px(6.)).text_size(px(12.)).text_color(color).child(icon(Icon::Warning, 14., color)).child(div().min_w_0().truncate().child(error))
-            }))
-            .child(
-                div().flex_1().min_h_0().px(px(28.)).pt(px(8.)).pb(px(12.)).child(
-                    div()
-                        .id("asset-image")
-                        .relative()
-                        .size_full()
-                        .overflow_scroll()
-                        .track_scroll(&self.scroll)
-                        .on_scroll(cx.listener(move |this, e: &ScrollEvent, _, cx| {
-                            if !e.modifiers.secondary(cx) {
-                                return;
-                            }
-                            let dy: f32 = e.delta.pixel_delta(px(20.)).y.into();
-                            let factor = if dy > 0. { 1.1 } else if dy < 0. { 1. / 1.1 } else { return };
-                            this.zoom_by(factor, Some(e.position), cx);
-                            cx.stop_propagation();
-                        }))
-                        .child(canvas(move |bounds, _, _| area.set(bounds.size), |_, _, _, _| {}).absolute().size_full())
-                        .child(div().when_else(self.zoom.is_none(), |d| d.size_full(), |d| d.w(px(canvas_w)).h(px(canvas_h))).flex().items_center().justify_center().child(content)),
-                ),
-            )
-            .child(dock)
-    }
-
-    /// Multiply the scale currently shown (fit or manual) by `factor`, keeping the image point under
-    /// `anchor` (window coordinates; `None` = center of the area) in place.
-    fn zoom_by(&mut self, factor: f32, anchor: Option<Point<Pixels>>, cx: &mut Context<Self>) {
-        let Some(dims) = self.native else { return };
-        let old = self.scale(dims);
-        let new = (old * factor).clamp(0.05, 32.);
-        self.zoom = Some(new);
-        let (view, offset) = (self.scroll.bounds(), self.scroll.offset());
-        let at = anchor.unwrap_or_else(|| view.center()) - view.origin;
-        let axis = |at: Pixels, offset: Pixels, area: Pixels, side: f32| px(zoom_offset(at.into(), offset.into(), area.into(), side * old, side * new));
-        self.scroll.set_offset(point(axis(at.x, offset.x, view.size.width, dims.0), axis(at.y, offset.y, view.size.height, dims.1)));
-        cx.notify();
-    }
-
     fn render_media(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(pb) = &self.playback else { return div() };
         let status = pb.status.clone();
@@ -1500,14 +1392,6 @@ pub(crate) fn fit_scale(dims: (f32, f32), area: (f32, f32)) -> f32 {
     (area.0 / dims.0).min(area.1 / dims.1).min(1.)
 }
 
-/// Scroll offset (≤ 0) along one axis after an image goes from `old` to `new` pixels long in an `area`, so the
-/// point at `at` stays put. An image shorter than the area is centered.
-fn zoom_offset(at: f32, offset: f32, area: f32, old: f32, new: f32) -> f32 {
-    let margin = |len: f32| (area - len).max(0.) / 2.;
-    let fraction = ((at - offset - margin(old)) / old).clamp(0., 1.);
-    (at - fraction * new - margin(new)).clamp((area - new).min(0.), 0.)
-}
-
 fn format_size(bytes: u64) -> String {
     match bytes {
         b if b < 1024 => format!("{b} B"),
@@ -1545,7 +1429,17 @@ impl Render for AssetView {
             .track_focus(&self.focus)
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| window.focus(&this.focus, cx)))
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
-                if this.playback.is_none() && this.lottie.is_none() || e.keystroke.modifiers.modified() {
+                let m = e.keystroke.modifiers;
+                if m.control || m.alt || m.platform || m.function {
+                    return;
+                }
+                if matches!(this.kind, Kind::Image | Kind::Svg) {
+                    if this.image_key(e, cx) {
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+                if this.playback.is_none() && this.lottie.is_none() || m.shift {
                     return;
                 }
                 match e.keystroke.key.as_str() {
@@ -1557,6 +1451,11 @@ impl Render for AssetView {
                     _ => return,
                 }
                 cx.stop_propagation();
+            }))
+            .on_key_up(cx.listener(|this, e: &gpui::KeyUpEvent, _, cx| {
+                if e.keystroke.key == "space" && std::mem::take(&mut this.space) {
+                    cx.notify();
+                }
             }))
             .size_full()
             .bg(self.color("editor.background"))
@@ -1689,18 +1588,6 @@ mod tests {
         assert_eq!(fit_scale((100., 50.), (800., 600.)), 1.);
         assert_eq!(fit_scale((2000., 1000.), (1000., 1000.)), 0.5);
         assert_eq!(fit_scale((1000., 4000.), (1000., 1000.)), 0.25);
-    }
-
-    #[test]
-    fn zoom_keeps_the_point_under_the_cursor() {
-        // Fits in the area, then larger: the middle stays in the middle.
-        assert_eq!(zoom_offset(50., 0., 100., 80., 200.), -50.);
-        // Already scrolled: image pixel 60 of 200 is under the cursor, so 120 of 400 is afterwards.
-        assert_eq!(zoom_offset(10., -50., 100., 200., 400.).round(), -110.);
-        // Left and right edges stay reachable, and an image that fits isn't scrolled.
-        assert_eq!(zoom_offset(0., 0., 100., 200., 400.), 0.);
-        assert_eq!(zoom_offset(100., -100., 100., 200., 400.), -300.);
-        assert_eq!(zoom_offset(100., -100., 100., 200., 50.), 0.);
     }
 
     #[test]

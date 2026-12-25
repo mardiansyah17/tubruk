@@ -119,11 +119,52 @@ impl Agent {
         }
     }
 
-    pub(crate) fn install_hint(self) -> &'static str {
+    /// The CLI's program, looked up with `platform::find_program`.
+    pub(crate) fn program(self) -> &'static str {
         match self {
-            Agent::Claude => "Install it from https://claude.com/claude-code and make sure `claude` is on PATH.",
-            Agent::Codex => "Install the Codex CLI (npm install -g @openai/codex) and make sure `codex` is on PATH.",
-            Agent::Gemini => "Install the Antigravity CLI from https://antigravity.google/docs/getting-started?tab=cli and make sure `agy` is on PATH.",
+            Agent::Claude => "claude",
+            Agent::Codex => "codex",
+            Agent::Gemini => "agy",
+        }
+    }
+
+    /// The CLI is on this computer. Reads folders on PATH: not for every frame.
+    pub(crate) fn is_installed(self) -> bool {
+        platform::find_program(self.program()).is_some()
+    }
+
+    /// Product name of the CLI the user installs.
+    pub(crate) fn cli(self) -> &'static str {
+        match self {
+            Agent::Claude => "Claude Code",
+            Agent::Codex => "Codex CLI",
+            Agent::Gemini => "Antigravity CLI",
+        }
+    }
+
+    /// Account the user signs in with once the CLI is installed.
+    pub(super) fn account_kind(self) -> &'static str {
+        match self {
+            Agent::Claude => "Claude",
+            Agent::Codex => "ChatGPT",
+            Agent::Gemini => "Google",
+        }
+    }
+
+    /// Shell line that runs the vendor's own installer.
+    pub(super) fn install_line(self) -> String {
+        platform::install_script_line(match self {
+            Agent::Claude => "https://claude.ai/install",
+            Agent::Codex => "https://chatgpt.com/codex/install",
+            Agent::Gemini => "https://antigravity.google/cli/install",
+        })
+    }
+
+    pub(super) fn install_guide(self) -> &'static str {
+        match self {
+            Agent::Claude => "https://code.claude.com/docs/en/setup",
+            Agent::Codex => "https://github.com/openai/codex#readme",
+            Agent::Gemini => "https://antigravity.google/docs/getting-started?tab=cli",
         }
     }
 

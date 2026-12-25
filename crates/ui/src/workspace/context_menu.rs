@@ -55,7 +55,8 @@ pub(super) enum Target {
     ClaudeSession(crate::agent_view::Agent, String),
     /// Call/type hierarchy tree node (row index).
     Hierarchy(usize),
-    ActivityBar,
+    /// Activity bar, and the icon that was clicked.
+    ActivityBar(Option<super::SidebarView>),
     StatusBar,
 }
 
@@ -202,13 +203,7 @@ impl Workspace {
             Target::ClaudeSession(agent, id) => self.session_menu(*agent, id),
             Target::Hierarchy(i) => self.hierarchy_menu(*i),
             Target::Breadcrumbs(pane, path) => self.breadcrumb_menu(*pane, path.as_deref()),
-            Target::ActivityBar => {
-                let (label, side) = if self.settings.sidebar_right() { ("Move Primary Side Bar Left", "left") } else { ("Move Primary Side Bar Right", "right") };
-                vec![
-                    item(label, None, move |this, _, cx| this.save_setting("workbench.sideBar.location", side, cx)),
-                    item("Hide Activity Bar", None, |this, _, cx| this.save_setting("workbench.activityBar.location", "hidden", cx)),
-                ]
-            }
+            Target::ActivityBar(on) => self.activity_menu(*on),
             Target::StatusBar => {
                 vec![item("Hide Status Bar", None, |this, _, cx| this.update_setting("workbench.statusBar.visible", false.into(), cx))]
             }

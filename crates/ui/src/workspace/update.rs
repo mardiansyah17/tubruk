@@ -18,7 +18,7 @@ const REPO: &str = "mardiansyah17/tubruk";
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// `(major, minor, patch)` from a version like `v1.2.3` or `1.2.3`.
-fn parse_version(s: &str) -> Option<(u64, u64, u64)> {
+pub(crate) fn parse_version(s: &str) -> Option<(u64, u64, u64)> {
     let mut parts = s.trim().trim_start_matches('v').split('.').map(|p| p.parse().ok());
     let version = (parts.next()??, parts.next()??, parts.next()??);
     parts.next().is_none().then_some(version)

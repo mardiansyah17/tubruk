@@ -14,7 +14,7 @@ use gpui::{
 
 use super::chrome::{MenuEntry, item};
 use super::context_menu::Target;
-use super::{CloseActiveEditor, Item, OpenClaude, OpenCodex, OpenGemini, Pane, ShowMarkdownPreview, ShowMarkdownPreviewToSide, ShowMarkdownSource, SplitDown, SplitRight, Workspace};
+use super::{CloseActiveEditor, Item, OpenClaude, OpenCodex, OpenGemini, Pane, ShowMarkdownPreview, ShowMarkdownPreviewToSide, ShowMarkdownSource, SplitDown, SplitRight, ToggleTabLock, Workspace};
 use crate::anim;
 use crate::icons::{Icon, icon};
 
@@ -325,6 +325,9 @@ impl Workspace {
             item("Close Saved", None, close_where(|_, _, v, cx| !v.is_dirty(cx))),
             item("Close All", None, close_where(|_, _, _, _| true)),
         ]);
+        let lock = view.clone();
+        let label = if self.is_locked(view) { "Unlock Tab" } else { "Lock Tab" };
+        entries.extend([None, item(label, key(&ToggleTabLock), move |this, _, cx| this.toggle_tab_lock(&lock, cx))]);
         if let Some(path) = view.editor().and_then(|v| v.read(cx).editor.path()) {
             entries.push(None);
             entries.extend(self.path_items(&path));
@@ -560,7 +563,8 @@ impl Workspace {
                             _ => glyph.element(15.),
                         })
                         .child(div().max_w(px(200.)).truncate().child(view.title(cx)))
-                        .children(hints[i].clone().map(|h| div().flex_none().max_w(px(160.)).truncate().text_size(px(11.5)).text_color(hint_fg).child(h))),
+                        .children(hints[i].clone().map(|h| div().flex_none().max_w(px(160.)).truncate().text_size(px(11.5)).text_color(hint_fg).child(h)))
+                        .when(self.is_locked(view), |d| d.child(icon(Icon::Lock, 12., hint_fg))),
                 )
                 .child(close)
                 .when(drag.is_none(), |d| d.tooltip(self.tooltip(tooltip.into())))

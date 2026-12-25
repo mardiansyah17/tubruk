@@ -7,13 +7,13 @@ use std::path::{Component, Path};
 use std::time::Duration;
 
 use gpui::{
-    Action, Animation, AnimationExt, AnyElement, AnyView, App, Axis, ClipboardItem, Context, Div, ElementId, Entity, FontWeight, Hsla,
+    Action, Animation, AnimationExt, AnyElement, AnyView, App, Axis, ClipboardItem, Context, Div, ElementId, Entity, ExternalPaths, FontWeight, Hsla,
     MouseButton, MouseDownEvent, Rgba, SharedString, SpringAnimation, Stateful, Transformation, Window, WindowControlArea, canvas,
     deferred, div, prelude::*, px, radians, relative, rgba, size, white,
 };
 
 use super::{
-    CommandPalette, GoToSymbol, Item, Layout, NewFile, Open, OpenFolder, OpenSettingsUi, Pane, QuickOpen, ShowExplorer, SidebarView, SplitDrag, SplitRight, ToggleSidebar, Workspace,
+    CommandPalette, ExplorerDrag, GoToSymbol, Item, Layout, NewFile, Open, OpenFolder, OpenSettingsUi, Pane, QuickOpen, SidebarView, SplitDrag, SplitRight, ToggleSidebar, Workspace,
 };
 use super::context_menu::Target;
 use super::language::{Progress, crumbs};
@@ -42,11 +42,11 @@ pub(super) const STATUS_BAR_HEIGHT: f32 = 24.;
 /// Gap between cards (px); also the drag area for resizing.
 pub(super) const GAP: f32 = 6.;
 /// Card corner radius; must not exceed `GAP` (see `card`).
-const CARD_RADIUS: f32 = 6.;
+pub(super) const CARD_RADIUS: f32 = 6.;
 
 /// Activity bar badge text like VS Code: whole numbers up to 999, then thousands abbreviated
 /// ("1K", "1K+", "12K+") so the badge stays at most three or four characters.
-fn badge_label(count: usize) -> String {
+pub(super) fn badge_label(count: usize) -> String {
     match count {
         0..=999 => count.to_string(),
         _ if count.is_multiple_of(1000) => format!("{}K", count / 1000),
@@ -179,6 +179,9 @@ impl Tooltip {
 pub(super) type MenuRun = Box<dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>;
 /// Dropdown menu item: label, shortcut, action; `None` = a separator.
 pub(super) type MenuEntry = Option<(SharedString, Option<String>, MenuRun)>;
+
+/// In place of a shortcut: a check mark, for menu items that switch something on and off.
+pub(super) const CHECKED: &str = "\u{2713}";
 
 /// Menu item with a label, shortcut (may be empty), and action.
 pub(super) fn item(
@@ -424,8 +427,12 @@ impl Workspace {
                         .relative()
                         .flex_1()
                         .min_h_0()
+                        // Told about moves anywhere in the window, not only over this element.
+                        .on_drag_move(cx.listener(|this, e: &gpui::DragMoveEvent<ExternalPaths>, _, cx| this.folder_drag_move(e, cx)))
                         .child(self.render_layout(&self.layout, Vec::new(), window, cx))
-                        .children(self.render_debug_toolbar(window, cx)),
+                        .children(self.render_debug_toolbar(window, cx))
+                        // Above the active tab and the sashes, which are deferred too; the composer hint has priority 1.
+                        .children(self.render_folder_drop(cx).map(gpui::deferred)),
                 )
             })
             .children(panel);
@@ -727,7 +734,10 @@ impl Workspace {
                     .hover(move |s| s.bg(selected).text_color(selected_fg))
                     .active(move |s| s.opacity(0.8))
                     .child(label)
-                    .when_some(key, |d, k| d.child(div().text_size(px(12.)).text_color(muted).child(k)))
+                    .when_some(key, |d, k| match k == CHECKED {
+                        true => d.child(icon(Icon::Check, 14., self.color("focusBorder"))),
+                        false => d.child(div().text_size(px(12.)).text_color(muted).child(k)),
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.menu = None;
                         this.panel.menu = None;
@@ -895,218 +905,6 @@ impl Workspace {
             )
     }
 
-    // ---------- activity bar ----------
-
-    pub(super) fn render_activity_bar(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
-        let item = |id: &'static str,
-                    glyph: Icon,
-                    tip: Tip,
-                    active: bool,
-                    on_click: fn(&mut Self, &mut Window, &mut Context<Self>)| {
-            let bright: Hsla = self.color("activityBar.foreground").into();
-            let fg = self.color(if active { "activityBar.foreground" } else { "activityBar.inactiveForeground" });
-            let hover = self.color("toolbar.hoverBackground");
-            let pressed = self.color("toolbar.activeBackground");
-            // A row as wide as the bar (holding the accent line and badge), its content a 36x36 rounded tile.
-            div()
-                .id(id)
-                .group(id)
-                .cursor_pointer()
-                .relative()
-                .flex()
-                .items_center()
-                .justify_center()
-                .w_full()
-                .h(px(48.))
-                .when(active, |d| {
-                    // The accent line grows from the middle when the item becomes active.
-                    d.child(
-                        div()
-                            .absolute()
-                            .w(px(2.))
-                            // Accent line on the edge facing the side bar.
-                            .map(|d| match self.settings.sidebar_right() {
-                                true => d.right_0().rounded_l(px(2.)),
-                                false => d.left_0().rounded_r(px(2.)),
-                            })
-                            .bg(self.color("activityBar.activeBorder"))
-                            .with_animation(
-                                "act-indicator",
-                                Animation::new(Duration::from_millis(240)).with_easing(anim::ease_out_back),
-                                |d, t| {
-                                    let inset = 24. - 12. * t;
-                                    d.top(px(inset)).bottom(px(inset))
-                                },
-                            ),
-                    )
-                })
-                .child(
-                    div()
-                        .id("tile")
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(40.))
-                        .rounded_md()
-                        .map(|d| match active {
-                            true => d.bg(self.color("activityBar.activeBackground")),
-                            false => d.group_hover(id, move |s| s.bg(hover)),
-                        })
-                        .group_active(id, move |s| s.bg(pressed))
-                        .child({
-                            let glyph = icon(glyph, 24., fg).group_hover(id, move |s| s.text_color(bright));
-                            // The icon of a newly active item "pops" slightly, following its accent line.
-                            match active {
-                                true => glyph
-                                    .with_animation(
-                                        "act-pop",
-                                        Animation::new(Duration::from_millis(280)).with_easing(anim::ease_out_back),
-                                        |svg, t| {
-                                            let s = 0.82 + 0.18 * t;
-                                            svg.with_transformation(Transformation::scale(size(s, s)))
-                                        },
-                                    )
-                                    .into_any_element(),
-                                false => glyph.into_any_element(),
-                            }
-                        }),
-                )
-                .tooltip(self.tooltip(tip))
-                .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
-        };
-        let on = |view| self.sidebar_visible && self.sidebar_view == view;
-
-        div()
-            .w(px(ACTIVITY_BAR_WIDTH))
-            .flex_none()
-            .h_full()
-            .flex()
-            .flex_col()
-            .justify_between()
-            .bg(self.color("activityBar.background"))
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|this, e: &MouseDownEvent, _, cx| this.open_context_menu(Target::ActivityBar, e.position, cx)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .pt_1()
-                    .child(item(
-                        "act-explorer",
-                        Icon::Files,
-                        self.hint("Explorer", &ShowExplorer),
-                        on(SidebarView::Explorer),
-                        |this, window, cx| this.activity_click(SidebarView::Explorer, window, cx),
-                    ))
-                    .child(item(
-                        "act-search",
-                        Icon::Search,
-                        self.hint("Search", &super::FindInFiles),
-                        on(SidebarView::Search),
-                        |this, window, cx| this.activity_click(SidebarView::Search, window, cx),
-                    ))
-                    .child(
-                        item(
-                            "act-scm",
-                            Icon::Git,
-                            self.hint("Source Control", &super::ShowScm),
-                            on(SidebarView::Git),
-                            |this, window, cx| this.activity_click(SidebarView::Git, window, cx),
-                        )
-                        .when(self.git.change_count() > 0, |d| {
-                            let count = self.git.change_count();
-                            // Badge in the bottom-right corner of the tile. Anchored from the right so long
-                            // numbers ("999") widen to the left, not clipped by the bar edge.
-                            d.child(
-                                div()
-                                    .absolute()
-                                    .top(px(22.))
-                                    .right(px(6.))
-                                    .min_w(px(20.))
-                                    .h(px(20.))
-                                    .px(px(3.))
-                                    .border_2()
-                                    .border_color(self.color("activityBar.background"))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_full()
-                                    .bg(self.color("activityBarBadge.background"))
-                                    .text_color(self.color("activityBarBadge.foreground"))
-                                    .text_size(px(9.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(self.rolling("scm-badge", count, 15., badge_label, window, cx)),
-                            )
-                        }),
-                    )
-                    .child(item(
-                        "act-debug",
-                        Icon::Debug,
-                        self.hint("Run and Debug", &super::ShowDebug),
-                        on(SidebarView::Debug),
-                        |this, window, cx| this.activity_click(SidebarView::Debug, window, cx),
-                    ))
-                    .child(item(
-                        "act-extensions",
-                        Icon::Extensions,
-                        self.hint("Extensions", &super::ShowExtensions),
-                        on(SidebarView::Extensions),
-                        |this, window, cx| this.activity_click(SidebarView::Extensions, window, cx),
-                    ))
-                    .child(item(
-                        "act-claude",
-                        Icon::ClaudeLogo,
-                        self.hint("Claude Code: Sessions", &super::ShowClaudeSessions),
-                        on(SidebarView::Sessions(Agent::Claude)),
-                        |this, window, cx| this.activity_click(SidebarView::Sessions(Agent::Claude), window, cx),
-                    ))
-                    .child(item(
-                        "act-codex",
-                        Icon::Codex,
-                        self.hint("Codex: Sessions", &super::ShowCodexSessions),
-                        on(SidebarView::Sessions(Agent::Codex)),
-                        |this, window, cx| this.activity_click(SidebarView::Sessions(Agent::Codex), window, cx),
-                    ))
-                    .child(item(
-                        "act-gemini",
-                        Icon::Gemini,
-                        self.hint("Gemini: Sessions", &super::ShowGeminiSessions),
-                        on(SidebarView::Sessions(Agent::Gemini)),
-                        |this, window, cx| this.activity_click(SidebarView::Sessions(Agent::Gemini), window, cx),
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .pb_1()
-                    .child(item(
-                        "act-settings",
-                        Icon::Settings,
-                        self.hint("Settings", &OpenSettingsUi),
-                        false,
-                        |this, window, cx| this.open_settings_ui(window, cx),
-                    )),
-            )
-    }
-
-    /// Click on an activity bar icon: open that view, or close the sidebar if that view is already shown.
-    fn activity_click(&mut self, view: SidebarView, window: &mut Window, cx: &mut Context<Self>) {
-        if self.sidebar_visible && self.sidebar_view == view {
-            return self.toggle_sidebar(&ToggleSidebar, window, cx);
-        }
-        match view {
-            SidebarView::Search => self.find_in_files(false, window, cx),
-            SidebarView::Git => self.show_scm(window, cx),
-            SidebarView::Explorer | SidebarView::Hierarchy => self.show_sidebar(view, cx),
-            SidebarView::Debug => self.show_debug(cx),
-            SidebarView::Extensions => self.show_extensions(cx),
-            SidebarView::Sessions(agent) => self.show_sessions(agent, cx),
-        }
-    }
-
     // ---------- pane ----------
 
     /// Draw the layout node at path `path`: each pane becomes a card, separated by draggable gaps.
@@ -1192,6 +990,17 @@ impl Workspace {
                     this.active = id;
                     cx.notify();
                 }
+            }))
+            // Dropped files open in the pane they are dropped on.
+            .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+                this.active = id;
+                this.drop_paths(paths.paths(), window, cx);
+            }))
+            // From the explorer only files: its folders are already part of the project.
+            .on_drop(cx.listener(move |this, drag: &ExplorerDrag, window, cx| {
+                this.active = id;
+                let files: Vec<_> = drag.0.iter().filter(|p| p.is_file()).cloned().collect();
+                this.drop_paths(&files, window, cx);
             }));
         let Some(item) = pane.active_item() else {
             return shell.child(self.render_welcome(window));
@@ -1428,7 +1237,7 @@ impl Workspace {
         let accent = self.color("errorForeground");
         let progress = match (&self.lsp.progress, self.lsp.progress_minimized) {
             (Some(p), false) => Some(
-                self.render_progress_toast(p, cx)
+                self.render_progress_toast(p, window, cx)
                     .with_animation(
                         "progress-toast-in",
                         Animation::new(Duration::from_millis(220)).with_easing(anim::ease_out_cubic),
@@ -1439,11 +1248,11 @@ impl Workspace {
             // Just minimized: slides down into the status bar while fading.
             (Some(p), true) => {
                 let t = self.lsp.progress_minimizing.as_ref().and_then(|c| c.progress(cx.reduce_motion(), window));
-                t.map(|t| self.render_progress_toast(p, cx).relative().top(px(28. * (1. - t))).opacity(t).into_any_element())
+                t.map(|t| self.render_progress_toast(p, window, cx).relative().top(px(28. * (1. - t))).opacity(t).into_any_element())
             }
             // Just finished: fades while moving down, the reverse of appearing.
             (None, _) => self.lsp.progress_fade.exiting(cx.reduce_motion(), window).map(|(p, t)| {
-                self.render_progress_toast(p, cx).relative().top(px(10. * (1. - t))).opacity(t).into_any_element()
+                self.render_progress_toast(p, window, cx).relative().top(px(10. * (1. - t))).opacity(t).into_any_element()
             }),
         };
         let reduce = cx.reduce_motion();
@@ -1545,7 +1354,7 @@ impl Workspace {
 
     /// Counter `key` rolling to `value` when it changes: up when it grows, down when it shrinks.
     /// `line` = how far the numbers travel (about a line height).
-    fn rolling(&self, key: &'static str, value: usize, line: f32, label: fn(usize) -> String, window: &Window, cx: &Context<Self>) -> Div {
+    pub(super) fn rolling(&self, key: &'static str, value: usize, line: f32, label: fn(usize) -> String, window: &Window, cx: &Context<Self>) -> Div {
         const ROLL: Duration = Duration::from_millis(260);
         let now = std::time::Instant::now();
         let (old, t) = {
@@ -1570,9 +1379,8 @@ impl Workspace {
 
     /// Progress bar `height` tall: width follows the percentage (sliding to the new value), or
     /// without a percentage a bar segment sweeps back and forth.
-    fn progress_bar(&self, id: &'static str, p: &Progress, height: f32, cx: &Context<Self>) -> Div {
+    fn progress_bar(&self, id: &'static str, p: &Progress, height: f32, window: &Window, cx: &Context<Self>) -> Div {
         let fill = self.color("progressBar.background");
-        let reduce = cx.reduce_motion();
         let bar = match p.percentage {
             Some(pct) => div()
                 .h_full()
@@ -1582,17 +1390,16 @@ impl Workspace {
                     d.w(relative(v.clamp(0., 1.)))
                 })
                 .into_any_element(),
-            None => div()
-                .absolute()
-                .top_0()
-                .h_full()
-                .w(relative(0.3))
-                .rounded_full()
-                .bg(fill)
-                .with_animation(SharedString::from(format!("{id}-sweep")), anim::looped(Duration::from_millis(1400)), move |d, t| {
-                    d.left(relative(if reduce { 0.35 } else { 1.3 * t - 0.3 }))
-                })
-                .into_any_element(),
+            // Every frame, not `anim::looped`: its 20 fps steps are ~19 px jumps across the toast.
+            None => {
+                let left = if cx.reduce_motion() {
+                    0.35
+                } else {
+                    self.animate(window);
+                    1.3 * anim::phase(Duration::from_millis(1400)) - 0.3
+                };
+                div().absolute().top_0().h_full().w(relative(0.3)).left(relative(left)).rounded_full().bg(fill).into_any_element()
+            }
         };
         div().relative().h(px(height)).overflow_hidden().rounded_full().bg(self.color("toolbar.activeBackground")).child(bar)
     }
@@ -1600,7 +1407,7 @@ impl Workspace {
     /// Progress toast (server install, indexing): title, percentage, last detail, and progress
     /// bar. The Output button opens its history; the minimize button shrinks it into a
     /// status bar item (`render_progress_item`) that expands it again when clicked.
-    fn render_progress_toast(&self, p: &Progress, cx: &Context<Self>) -> Stateful<Div> {
+    fn render_progress_toast(&self, p: &Progress, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
         let muted = self.color("descriptionForeground");
         div()
             .id("progress-toast")
@@ -1639,7 +1446,7 @@ impl Workspace {
                     })),
             )
             .when(!p.message.is_empty(), |d| d.child(div().pr_2().truncate().text_size(px(12.)).text_color(muted).child(p.message.clone())))
-            .child(self.progress_bar("progress-toast", p, 4., cx).mr_2())
+            .child(self.progress_bar("progress-toast", p, 4., window, cx).mr_2())
     }
 
     pub(super) fn render_status_bar(&self, view: Option<&EditorView>, window: &Window, cx: &Context<Self>) -> impl IntoElement {
@@ -1788,7 +1595,7 @@ impl Workspace {
                     .hover(move |s| s.bg(hover))
                     .active(|s| s.opacity(0.7))
                     .child(format!("{}{pct}", p.title))
-                    .child(self.progress_bar("sb-progress", p, 3., cx).w(px(48.)))
+                    .child(self.progress_bar("sb-progress", p, 3., window, cx).w(px(48.)))
                     .tooltip(self.tooltip("Show progress".into()))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.lsp.progress_minimized = false;

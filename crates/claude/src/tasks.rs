@@ -49,6 +49,7 @@ fn workflow_steps(progress: &Value) -> Option<Vec<WorkflowStep>> {
                     _ if a["startedAt"].is_null() => None,
                     _ => Some(TaskState::Working),
                 },
+                model: text(&a["model"]),
                 tokens: a["tokens"].as_u64(),
                 tool_uses: a["toolCalls"].as_u64(),
                 duration_ms: a["durationMs"].as_u64(),

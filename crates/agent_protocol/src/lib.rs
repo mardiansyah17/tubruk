@@ -54,9 +54,9 @@ pub enum Event {
     /// Permission request cancelled by the agent (e.g. after an interrupt); close its dialog.
     PermissionCancelled { request_id: String },
     RateLimit(Usage),
-    /// Main conversation context window fill after the last response (input + cache +
-    /// output tokens) and the model that answered. Shrinks again after compact.
-    Context { model: String, tokens: u64 },
+    /// Context window fill after the last response (input + cache + output tokens) and the model that answered, of the
+    /// main conversation, or of the subagent started by tool call `parent`. Shrinks again after compact.
+    Context { parent: Option<String>, model: String, tokens: u64 },
     /// Conversation compacted; `pre`/`post` = context fill before and after (tokens), if known.
     Compacted { pre: Option<u64>, post: Option<u64> },
     /// Model context window size, for the [`Event::Context`] percentage.
@@ -134,6 +134,7 @@ pub struct WorkflowStep {
     pub phase: String,
     /// `None` = queued.
     pub state: Option<TaskState>,
+    pub model: Option<String>,
     pub tokens: Option<u64>,
     pub tool_uses: Option<u64>,
     pub duration_ms: Option<u64>,

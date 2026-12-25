@@ -197,6 +197,11 @@ impl Mascot {
     }
 
     /// Mouse moved while lifted: the mascot follows, staying on the composer's top edge.
+    /// Picked up by the mouse.
+    pub(super) fn held(&self) -> bool {
+        self.drag.is_some()
+    }
+
     fn drag_to(&mut self, mouse_x: f32) {
         let Some((offset, start, moved)) = self.drag else { return };
         let x = ((mouse_x - self.origin_x - offset - MARGIN) / self.track.max(1.)).clamp(0., 1.);

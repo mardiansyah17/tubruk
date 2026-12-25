@@ -1005,7 +1005,7 @@ impl Shared {
                     self.emit(Event::ContextWindow { model: model.clone(), size });
                 }
                 if let Some(tokens) = u["used"].as_u64() {
-                    self.emit(Event::Context { model, tokens });
+                    self.emit(Event::Context { parent: None, model, tokens });
                 }
             }
             "notice" => {

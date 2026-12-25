@@ -27,6 +27,9 @@ const MAX_SESSIONS: usize = 200;
 const USAGE_TTL: Duration = Duration::from_secs(60);
 /// Quota is reread automatically as long as the Sessions view has been opened.
 const USAGE_REFRESH: Duration = Duration::from_secs(300);
+/// How often and how long an update of the CLI in the terminal is looked for.
+const CLI_UPDATE_POLL: Duration = Duration::from_secs(5);
+const CLI_UPDATE_LIMIT: Duration = Duration::from_secs(30 * 60);
 const USAGE_URL: &str = "https://claude.ai/settings/usage";
 
 pub(super) struct AgentSessions {
@@ -34,6 +37,8 @@ pub(super) struct AgentSessions {
     limits: Vec<Limit>,
     /// The CLI failed to run or answered with an error.
     error: Option<String>,
+    /// The CLI is not installed (checked on every refresh): the account card offers to set it up.
+    missing: bool,
     loading: bool,
     loaded_at: Option<Instant>,
     history: Vec<SessionInfo>,
@@ -68,6 +73,8 @@ pub(super) struct AgentSessions {
     codex: Option<(PathBuf, codex::Session)>,
     /// Gemini: session-less `agy acp` connection (list) and its working folder.
     gemini: Option<(PathBuf, acp::Session)>,
+    /// Waits for the CLI to be updated in the terminal.
+    _cli_update: Option<Task<()>>,
 }
 
 impl AgentSessions {
@@ -76,6 +83,7 @@ impl AgentSessions {
             account: None,
             limits: Vec::new(),
             error: None,
+            missing: false,
             loading: false,
             loaded_at: None,
             history: Vec::new(),
@@ -96,6 +104,7 @@ impl AgentSessions {
             tab_track: Default::default(),
             codex: None,
             gemini: None,
+            _cli_update: None,
         }
     }
 }
@@ -363,7 +372,7 @@ impl Workspace {
         let s = &mut self.codex_sessions;
         if s.codex.as_ref().is_none_or(|(at, _)| *at != cwd) {
             let options = codex::Options { cwd: cwd.clone(), detached: true, ..Default::default() };
-            let (client, init) = codex::Session::spawn("codex", &options, |_| {}).map_err(|e| format!("Could not start Codex ({e})."))?;
+            let (client, init) = codex::Session::spawn(Agent::Codex.program(), &options, |_| {}).map_err(|e| format!("Could not start Codex ({e})."))?;
             // No need to await `initialize`: subsequent requests are held until it is ready.
             drop(init);
             s.codex = Some((cwd, client));
@@ -376,7 +385,7 @@ impl Workspace {
         let cwd = self.claude_cwd();
         let s = &mut self.gemini_sessions;
         if s.gemini.as_ref().is_none_or(|(at, _)| *at != cwd) {
-            let (client, init) = crate::agent_view::spawn_detached_gemini(&cwd).map_err(|e| format!("Could not start Gemini ({e}). {}", Agent::Gemini.install_hint()))?;
+            let (client, init) = crate::agent_view::spawn_detached_gemini(&cwd).map_err(|e| format!("Could not start Gemini ({e})."))?;
             drop(init);
             s.gemini = Some((cwd, client));
         }
@@ -389,6 +398,43 @@ impl Workspace {
         let s = self.sessions_mut(agent);
         (s.codex, s.gemini) = (None, None);
         self.refresh_sessions(agent, true, cx);
+    }
+
+    /// Update the CLI of `agent`, now at version `installed`, in a terminal. Its idle processes stop first, and come back
+    /// once the CLI reports another version.
+    // ponytail: chats in other windows keep their process; with an npm install on Windows that can make the update fail.
+    pub(super) fn update_cli(&mut self, agent: Agent, installed: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(program) = platform::find_program(agent.program()) else {
+            return self.show_message(format!("{} was not found", agent.cli()), cx);
+        };
+        let s = self.sessions_mut(agent);
+        (s.codex, s.gemini) = (None, None);
+        for (view, _) in self.agent_places(agent, cx) {
+            view.update(cx, |v, cx| v.begin_cli_update(cx));
+        }
+        self.run_in_terminal(None, platform::program_line(&program, "update"), window, cx);
+        self.sessions_mut(agent)._cli_update = Some(cx.spawn(async move |this, cx| {
+            let started = Instant::now();
+            let mut updated = None;
+            while updated.is_none() && started.elapsed() < CLI_UPDATE_LIMIT {
+                cx.background_executor().timer(CLI_UPDATE_POLL).await;
+                let version = crate::agent_view::on_thread(move || crate::agent_view::installed_version(agent)).await;
+                updated = version.ok().flatten().filter(|v| *v != installed);
+            }
+            this.update(cx, |this, cx| this.end_cli_update(agent, updated, cx)).ok();
+        }));
+    }
+
+    /// The CLI of `agent` was updated to `version`, or is no longer waited for.
+    pub(super) fn end_cli_update(&mut self, agent: Agent, version: Option<String>, cx: &mut Context<Self>) {
+        for (view, _) in self.agent_places(agent, cx) {
+            view.update(cx, |v, cx| v.end_cli_update(version.is_some(), cx));
+        }
+        if let Some(version) = version {
+            self.show_success(format!("{} was updated to {version}.", agent.cli()), cx);
+        }
+        self.account_changed(agent, cx);
+        self.sessions_mut(agent)._cli_update = None;
     }
 
     /// History and archive of `agent` sessions in this project.
@@ -424,7 +470,7 @@ impl Workspace {
             Agent::Claude => {
                 let options = claude::Options { cwd: self.claude_cwd(), ..Default::default() };
                 async move {
-                    let (session, init) = claude::Session::spawn("claude", &options, |_| {}).map_err(|e| format!("Could not start Claude Code ({e})."))?;
+                    let (session, init) = claude::Session::spawn(Agent::Claude.program(), &options, |_| {}).map_err(|e| format!("Could not start Claude Code ({e})."))?;
                     let limits = session.limits();
                     let init = init.await;
                     let limits = limits.await;
@@ -479,7 +525,11 @@ impl Workspace {
             })
             .ok();
         }));
-        let s = self.sessions(agent);
+        let s = self.sessions_mut(agent);
+        s.missing = !agent.is_installed();
+        if s.missing {
+            return cx.notify();
+        }
         if s.loading || (!force && s.loaded_at.is_some_and(|t| t.elapsed() < USAGE_TTL)) {
             return;
         }
@@ -771,6 +821,40 @@ impl Workspace {
             .into_any_element()
     }
 
+    /// Contents of the account card while the CLI is not installed. The chat has the install steps and waits for the CLI.
+    fn render_missing(&self, agent: Agent, cx: &Context<Self>) -> gpui::Div {
+        let hover = self.color("toolbar.hoverBackground");
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div().flex().items_center().gap(px(10.)).child(agent.color_logo(18.)).child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(12.))
+                        .text_color(self.color("foreground"))
+                        .child(format!("{} isn't installed on this computer.", agent.cli())),
+                ),
+            )
+            .child(
+                div()
+                    .id("sessions-setup")
+                    .flex()
+                    .justify_center()
+                    .py(px(5.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .bg(self.color("toolbar.activeBackground"))
+                    .hover(move |s| s.bg(hover))
+                    .text_size(px(12.))
+                    .text_color(self.color("foreground"))
+                    .child(format!("Set up {}", agent.name()))
+                    .on_click(cx.listener(move |this, _, window, cx| this.new_session(agent, window, cx))),
+            )
+    }
+
     /// Account card: agent logo + email, and the subscription quota. Collapsed = percentage per limit in the header.
     fn render_account(&self, agent: Agent, cx: &Context<Self>) -> gpui::Div {
         let s = self.sessions(agent);
@@ -786,6 +870,9 @@ impl Workspace {
             .border_1()
             .border_color(self.hairline())
             .bg(gpui::Rgba { a: 0.03, ..fg });
+        if s.missing {
+            return card.child(self.render_missing(agent, cx));
+        }
         if s.error.is_none() && s.loaded_at.is_none() {
             return card.child(self.account_skeleton(agent, s.usage_open, cx));
         }
@@ -1323,6 +1410,7 @@ impl Workspace {
             .border_color(self.hairline())
             .bg(self.hairline())
             .cursor_pointer()
+            .when(s.tab_press.is_some_and(|p| p.1.is_some()), |d| d.child(crate::hold_cursor(gpui::CursorStyle::ClosedHand)))
             .text_size(px(12.))
             .child(
                 div()

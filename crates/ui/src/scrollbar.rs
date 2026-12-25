@@ -55,7 +55,10 @@ pub(crate) fn vertical(list: ListState, drag: Drag, padding: f32, colors: Colors
                 (false, false) => colors.thumb,
             };
             window.paint_quad(fill(thumb, color));
-            window.set_cursor_style(CursorStyle::Arrow, &hitbox);
+            match drag.0.get() {
+                Some(_) => window.set_window_cursor_style(CursorStyle::Arrow),
+                None => window.set_cursor_style(CursorStyle::Arrow, &hitbox),
+            }
             let view = window.current_view();
             // New scroll = initial scroll + mouse delta, times the content-per-track-px ratio.
             let per_px = max / (h - height).max(1.);

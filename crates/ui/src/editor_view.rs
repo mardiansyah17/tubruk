@@ -5864,6 +5864,10 @@ impl Element for EditorElement {
                 let marker = diagnostic_marker_at(&p.diagnostic_markers, p.scrollbar, window.mouse_position());
                 window.set_cursor_style(if marker.is_some() && dragged.is_none() { CursorStyle::PointingHand } else { CursorStyle::Arrow }, hitbox);
             }
+            // Kept while the mouse strays off the bar during a drag.
+            if dragged.is_some() {
+                window.set_window_cursor_style(CursorStyle::Arrow);
+            }
             if let Some(hitbox) = &p.hscrollbar_hitbox {
                 window.set_cursor_style(CursorStyle::Arrow, hitbox);
             }

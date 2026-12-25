@@ -31,8 +31,18 @@
 - Split pane right (Ctrl+\) and down (Ctrl+K Ctrl+\), can be nested; move focus with
   Ctrl+1/2/3 and Ctrl+K Ctrl+←/→.
 - Per-tab save confirmation when closing a tab and when closing the window.
+- Confirmation dialogs are drawn in the window in the theme's colors (`workspace/prompt.rs`), not by the OS: Tab/arrows,
+  Enter, Esc; modal, one per window.
+- Lock Tab (tab right-click menu, `tubruk.toggleTabLock`): closing a locked tab asks first; Close Others/All/Saved/
+  to the Right offer to keep the locked ones. Locks are stored in the folder's session.
 - One document can be shown in several panes: text and undo are shared, selections per view.
 - Split borders can be dragged (sizes stored as weights, scaling when the window is resized).
+- Files dropped on a pane open there as tabs (from outside or the explorer), a folder from outside turns the editor area
+  into a drop stage (`workspace/folder_drop.rs`): a folder that opens and shows the files inside it, with the targets Open
+  Here / New Window when a project is open (dropped outside them: asked). Over an agent tab they end above the composer,
+  which shows itself as the third target from the start of the drag. The stage never stands still while the folder is
+  held; the folder is opened once its landing has played. Files and folders dropped
+  there are added to the conversation instead.
 - Not yet: dragging tabs between panes, MRU picker for Ctrl+Tab.
 
 ## Stage 2 — File explorer & search (done)
