@@ -728,6 +728,7 @@ dependencies = [
  "anyhow",
  "futures",
  "platform",
+ "regex",
  "serde_json",
  "uuid",
 ]

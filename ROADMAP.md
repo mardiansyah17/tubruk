@@ -51,6 +51,8 @@
   Ctrl+Shift+E) that respects .gitignore.
 - File watcher (`project::watch`, `notify` crate): the explorer follows changes, open files that
   are unmodified are reloaded automatically.
+- Paste in the explorer also takes what another app copied: files, or an image (screenshot, picture from the browser),
+  saved as `image.png` in the selected folder (undo with Ctrl+Z). Not yet: files copied here pasted in the OS file manager.
 - Quick open (Ctrl+P) with fuzzy matching; command palette (Ctrl+Shift+P / F1).
 - Find & replace in a file (Ctrl+F / Ctrl+H, F3, Aa / whole word / regex options) and across the
   project (Ctrl+Shift+F / Ctrl+Shift+H).

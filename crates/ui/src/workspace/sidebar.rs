@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use editor::{Editor, Query};
 use gpui::{
-    AnimationExt, AnyElement, App, ClickEvent, Context, Entity, ExternalPaths, Focusable, FontWeight, IntoElement, MouseButton, MouseDownEvent, PromptLevel,
+    AnimationExt, AnyElement, App, ClickEvent, ClipboardEntry, ClipboardItem, Context, Entity, ExternalPaths, Focusable, FontWeight, Image, ImageFormat, IntoElement, MouseButton, MouseDownEvent, PromptLevel,
     ScrollStrategy, SharedString, SpringAnimation, Task, Transformation, UniformListScrollHandle, Window, div, prelude::*, px, radians,
     uniform_list,
 };
@@ -147,6 +147,39 @@ fn copy_destination(src: &Path, dir: &Path) -> Option<PathBuf> {
         }))
         .map(|n| dir.join(n))
         .find(|p| !p.exists())
+}
+
+/// What another app left on the clipboard that can be pasted as files.
+#[derive(Debug, PartialEq)]
+enum Outside {
+    Files(Vec<PathBuf>),
+    Image(Image),
+}
+
+/// Files win over an image: apps that offer both mean the same picture, and the file has a name.
+fn outside(entries: &[ClipboardEntry]) -> Option<Outside> {
+    let files = entries.iter().find_map(|e| match e {
+        ClipboardEntry::ExternalPaths(p) => Some(p.paths().iter().filter(|p| p.exists()).cloned().collect::<Vec<_>>()).filter(|p| !p.is_empty()),
+        _ => None,
+    });
+    files.map(Outside::Files).or_else(|| {
+        entries.iter().find_map(|e| match e {
+            ClipboardEntry::Image(image) => Some(Outside::Image(image.clone())),
+            _ => None,
+        })
+    })
+}
+
+/// Extension and contents of the file for a pasted image. Windows hands screenshots over as huge BMPs: those become PNG.
+fn image_file(format: ImageFormat, bytes: Vec<u8>) -> (&'static str, Vec<u8>) {
+    let mut png = Vec::new();
+    if format == ImageFormat::Bmp
+        && let Ok(picture) = image::load_from_memory_with_format(&bytes, image::ImageFormat::Bmp)
+        && picture.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).is_ok()
+    {
+        return ("png", png);
+    }
+    (format.extension(), bytes)
 }
 
 /// Copy a file, or a folder with its contents.
@@ -1114,9 +1147,7 @@ impl Workspace {
             entries.push(item("Cut", Some(format!("{}X", crate::secondary_prefix())), |this, _, cx| this.explorer_copy(true, cx)));
             entries.push(item("Copy", Some(format!("{}C", crate::secondary_prefix())), |this, _, cx| this.explorer_copy(false, cx)));
         }
-        if self.explorer.clipboard.is_some() {
-            entries.push(item("Paste", Some(format!("{}V", crate::secondary_prefix())), move |this, window, cx| this.paste_paths(d4.clone(), window, cx)));
-        }
+        entries.push(item("Paste", Some(format!("{}V", crate::secondary_prefix())), move |this, window, cx| this.paste_paths(d4.clone(), window, cx)));
         entries.push(None);
         entries.extend(self.path_items(&target));
         match path {
@@ -1496,24 +1527,65 @@ impl Workspace {
         self.explorer.targets().into_iter().map(|p| root.join(p)).collect()
     }
 
-    /// Ctrl+C / Ctrl+X: remember the selected rows for Paste.
-    // ponytail: the explorer's internal clipboard, not the OS clipboard; files copied in Windows
-    // Explorer can't be pasted here (and vice versa). Upgrade: the CF_HDROP format in `platform`.
+    /// Ctrl+C / Ctrl+X: remember the selected rows for Paste. Their paths also go to the OS clipboard as text, which
+    /// is how `paste_paths` knows that files or an image found there were copied later.
+    // ponytail: only text, GPUI can't write files to the clipboard; files copied here can't be pasted in Windows
+    // Explorer. Upgrade: the CF_HDROP format in `platform`.
     fn explorer_copy(&mut self, cut: bool, cx: &mut Context<Self>) {
         let paths = self.explorer_targets();
+        if !paths.is_empty() {
+            let text: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+            cx.write_to_clipboard(ClipboardItem::new_string(text.join("\n")));
+        }
         self.explorer.clipboard = (!paths.is_empty()).then_some((paths, cut));
         cx.notify();
     }
 
-    /// Ctrl+V: copy (or move, after Cut) the explorer clipboard contents into folder `dir`.
+    /// Ctrl+V: copy (or move, after Cut) the explorer clipboard contents into folder `dir`, or what another app
+    /// copied since: files, or an image (a screenshot, a picture from the browser), which becomes a file.
     /// Names already taken get a ` copy` suffix; the result is selected.
     fn paste_paths(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((srcs, cut)) = self.explorer.clipboard.clone() else { return };
+        if let Some(outside) = cx.read_from_clipboard().and_then(|item| outside(item.entries())) {
+            self.explorer.clipboard = None;
+            return match outside {
+                Outside::Files(srcs) => self.copy_paths(srcs, dir, false, cx),
+                Outside::Image(image) => self.paste_image(image, dir, cx),
+            };
+        }
+        let Some((srcs, cut)) = self.explorer.clipboard.clone() else {
+            return self.toast("There are no files or images on the clipboard".into(), false, cx);
+        };
         if cut {
             self.explorer.clipboard = None;
             return self.move_paths(srcs, dir, false, window, cx);
         }
         self.copy_paths(srcs, dir, false, cx);
+    }
+
+    /// Save `image` as `image.png` (or its own format) in `dir`: written to the stash off the UI thread, then
+    /// copied like any other file.
+    fn paste_image(&mut self, image: Image, dir: PathBuf, cx: &mut Context<Self>) {
+        let held = self.explorer.history.stash_path();
+        let folder = held.clone();
+        let write = cx.background_executor().spawn(async move {
+            let (ext, bytes) = image_file(image.format, image.bytes);
+            let path = folder.join(format!("image.{ext}"));
+            std::fs::create_dir_all(&folder)?;
+            std::fs::write(&path, bytes)?;
+            std::io::Result::Ok(path)
+        });
+        cx.spawn(async move |this, cx| {
+            let written = write.await;
+            this.update(cx, |this, cx| match written {
+                // Another folder may have been opened in the meantime.
+                Ok(path) if this.project.as_ref().is_some_and(|p| dir.starts_with(&p.root)) => this.copy_paths(vec![path], dir, false, cx),
+                Ok(_) => {}
+                Err(e) => this.show_message(format!("Failed to paste the image: {e}"), cx),
+            })
+            .ok();
+            let _ = std::fs::remove_dir_all(&held);
+        })
+        .detach();
     }
 
     /// Files/folders from outside Tubruk dropped onto `dir`: existing names are asked about first
@@ -1789,6 +1861,31 @@ fn new_path(dir: &Path, name: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::{FileMatches, Path, copy_all, copy_destination, dismiss, drop_destination, new_path, plural, rename_selection, search_rows, search_status};
+
+    #[test]
+    fn pasted_images_become_files() {
+        use super::{ClipboardEntry, Image, ImageFormat, Outside, image_file, outside};
+        let bmp = {
+            let mut bytes = Vec::new();
+            image::RgbImage::from_pixel(3, 2, image::Rgb([1, 2, 3])).write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Bmp).unwrap();
+            bytes
+        };
+        let (ext, png) = image_file(ImageFormat::Bmp, bmp.clone());
+        let back = image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap().into_rgb8();
+        assert_eq!((ext, back.dimensions(), back.get_pixel(2, 1).0), ("png", (3, 2), [1, 2, 3]));
+        assert_eq!(image_file(ImageFormat::Jpeg, vec![7]), ("jpg", vec![7]), "other formats are kept as they are");
+        assert_eq!(image_file(ImageFormat::Bmp, vec![7]), ("bmp", vec![7]), "unreadable: nothing is lost");
+
+        let image = Image::from_bytes(ImageFormat::Bmp, bmp);
+        let text = ClipboardEntry::String(gpui::ClipboardString::new("a.png".into()));
+        let files = |p: &Path| ClipboardEntry::ExternalPaths(gpui::ExternalPaths([p.to_path_buf()].into_iter().collect()));
+        let here = std::env::temp_dir();
+        let picture = ClipboardEntry::Image(image.clone());
+        assert_eq!(outside(std::slice::from_ref(&text)), None, "text is left to the explorer's own clipboard");
+        assert_eq!(outside(&[text, picture.clone()]), Some(Outside::Image(image.clone())));
+        assert_eq!(outside(&[picture.clone(), files(&here)]), Some(Outside::Files(vec![here.clone()])));
+        assert_eq!(outside(&[picture, files(&here.join("tubruk-gone.png"))]), Some(Outside::Image(image)), "the file is gone");
+    }
 
     #[test]
     fn folder_contents_unroll_and_push_the_rows_below() {

@@ -44,6 +44,21 @@ pub const MODE_AUTO: &str = "auto";
 pub const MODE_FULL_ACCESS: &str = "full-access";
 pub const MODE_PLAN: &str = "plan";
 
+/// Entries per page of a list, the most Codex gives.
+const PAGE: usize = 100;
+
+/// Which threads [`Session::list_threads`] gives, and how.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ThreadList {
+    pub archived: bool,
+    /// Also of these folders, the same one in other worktrees.
+    pub folders: Vec<PathBuf>,
+    /// Of every folder, not only of this project.
+    pub everywhere: bool,
+    /// By the time they were created, not used last.
+    pub by_creation: bool,
+}
+
 fn approval_policy(mode: &str) -> &'static str {
     match mode {
         MODE_FULL_ACCESS => "never",
@@ -59,12 +74,31 @@ fn sandbox_mode(mode: &str) -> &'static str {
     }
 }
 
-/// `SandboxPolicy` for the override in `turn/start` (its shape is an object, unlike `thread/start`).
+/// Built-in permission profile of a mode. A thread started with one gets the same permissions back when it is resumed, here
+/// or in the CLI; with a plain `sandbox` it falls back to the defaults of its folder.
+fn permission_profile(mode: &str) -> String {
+    match sandbox_mode(mode) {
+        "workspace-write" => ":workspace".into(),
+        other => format!(":{other}"),
+    }
+}
+
+/// `SandboxPolicy` for the override in `turn/start` of a Codex without permission profiles.
 fn sandbox_policy(mode: &str) -> Value {
     match sandbox_mode(mode) {
         "read-only" => json!({"type": "readOnly", "networkAccess": false}),
         "danger-full-access" => json!({"type": "dangerFullAccess"}),
         _ => json!({"type": "workspaceWrite", "writableRoots": [], "networkAccess": false, "excludeTmpdirEnvVar": false, "excludeSlashTmp": false}),
+    }
+}
+
+/// The `MODE_*` closest to the settings of a thread in a `thread/resume` answer.
+fn mode_of(thread: &Value) -> &'static str {
+    match thread["sandbox"]["type"].as_str() {
+        _ if thread["collaborationMode"]["mode"] == "plan" => MODE_PLAN,
+        Some("readOnly") => MODE_READ_ONLY,
+        Some("dangerFullAccess") => MODE_FULL_ACCESS,
+        _ => MODE_AUTO,
     }
 }
 
@@ -77,7 +111,7 @@ pub struct Options {
     pub model: Option<String>,
     /// Reasoning level (`low` .. `max`); `None` = model default.
     pub effort: Option<String>,
-    /// One of `MODE_*`; empty = [`MODE_AUTO`].
+    /// One of `MODE_*`; empty = [`MODE_AUTO`], or with `resume` the one of that thread.
     pub mode: String,
     /// Service tier `priority` ("Fast") for the next turn.
     pub fast: bool,
@@ -138,6 +172,8 @@ struct State {
     mode: String,
     fast: bool,
     applied: Applied,
+    /// This Codex knows permission profiles ([`permission_profile`]).
+    profiles: bool,
     /// User input that can't be sent yet (thread not ready or a turn is starting).
     inputs: Vec<Value>,
     requests: HashMap<String, Request>,
@@ -278,9 +314,14 @@ impl Session {
     /// session without restarting `codex app-server` (a new process started right as the old
     /// one closes can fail to open the Codex state database). The old thread's turn is stopped and
     /// its events are no longer forwarded.
-    pub fn open_thread(&self, resume: Option<String>) -> BoxFuture<'static, Result<()>> {
+    ///
+    /// `mode`, `model` and `effort` = the user's choice; empty = the resumed thread goes on with its own. A new thread needs
+    /// a mode, the others are the defaults of Codex.
+    pub fn open_thread(&self, resume: Option<String>, mode: &str, model: Option<String>, effort: Option<String>) -> BoxFuture<'static, Result<()>> {
         let (old, turn) = {
             let mut st = self.shared.state.lock().unwrap();
+            (st.model, st.effort) = (model.unwrap_or_default(), effort);
+            st.mode = mode.to_string();
             let old = (st.thread.take(), st.turn.take());
             if let Some(thread) = &old.0 {
                 st.ignored.insert(thread.clone());
@@ -461,15 +502,69 @@ impl Session {
     }
 
     /// Threads of this project (same working folder), newest first.
-    pub fn list_sessions(&self, limit: usize) -> BoxFuture<'static, Result<Vec<SessionInfo>>> {
-        self.list_threads(limit, false)
+    pub fn list_sessions(&self) -> BoxFuture<'static, Result<Vec<SessionInfo>>> {
+        self.list_threads(ThreadList::default())
     }
 
-    /// Threads of this project that are archived (`archived`) or not, newest first.
-    pub fn list_threads(&self, limit: usize, archived: bool) -> BoxFuture<'static, Result<Vec<SessionInfo>>> {
-        let params = json!({"limit": limit, "sortKey": "updated_at", "cwd": cwd_variants(&self.shared.cwd), "archived": archived});
-        let response = self.shared.request("thread/list", params);
-        async move { Ok(response.await?["data"].as_array().into_iter().flatten().filter_map(session_info).collect()) }.boxed()
+    /// The threads in `list`, newest first.
+    pub fn list_threads(&self, list: ThreadList) -> BoxFuture<'static, Result<Vec<SessionInfo>>> {
+        let shared = self.shared.clone();
+        let (archived, by_creation) = (list.archived, list.by_creation);
+        // Without `useStateDbOnly` Codex rereads its saved threads (tens of MB) on every call, to repair its index.
+        let page = move |indexed: bool, cursor: Value| {
+            let sort = if list.by_creation { "created_at" } else { "updated_at" };
+            // Like `codex resume`: threads of another ChatGPT account can't go on with this one.
+            let mut params = json!({"limit": PAGE, "currentAccountOnly": true, "sortKey": sort, "archived": list.archived, "useStateDbOnly": indexed, "cursor": cursor});
+            if !list.everywhere {
+                params["cwd"] = list.folders.iter().chain([&shared.cwd]).flat_map(|f| cwd_variants(f)).collect();
+            }
+            shared.request("thread/list", params)
+        };
+        // The first request is made now, like every other request.
+        let first = page(true, Value::Null);
+        async move {
+            let (mut indexed, mut response) = (true, first.await?);
+            // No history at all: the index may not have been built yet. An empty archive is normal.
+            if response["data"].as_array().is_none_or(Vec::is_empty) && !archived {
+                (indexed, response) = (false, page(false, Value::Null).await?);
+            }
+            let mut threads = Vec::new();
+            loop {
+                let unread = response["readStates"].take();
+                threads.extend(response["data"].as_array().into_iter().flatten().filter_map(|t| {
+                    let info = session_info(t, by_creation)?;
+                    Some(SessionInfo { unread: !unread[&info.id]["firstUnread"].is_null(), ..info })
+                }));
+                match response["nextCursor"].take() {
+                    Value::Null => return Ok(threads),
+                    cursor => response = page(indexed, cursor).await?,
+                }
+            }
+        }
+        .boxed()
+    }
+
+    /// Name `thread`, like `/rename`.
+    pub fn rename(&self, thread: &str, name: &str) -> BoxFuture<'static, Result<Value>> {
+        self.shared.request("thread/name/set", json!({"threadId": thread, "name": name}))
+    }
+
+    /// Mark `thread` as read, for the marks in `codex resume` and the VS Code extension. Older versions of Codex have none.
+    pub fn mark_read(&self, thread: &str) {
+        let (shared, id) = (self.shared.clone(), thread.to_string());
+        let read = move |result: Result<Value>, _: &dyn Fn(Event)| {
+            let state = result.map(|mut v| v["readState"].take()).unwrap_or_default();
+            if !state["firstUnread"].is_null() {
+                let params = json!({"threadId": id, "expectedRevision": state["revision"], "operation": {"type": "read"}});
+                shared.call("thread/readState/update", params, Box::new(|_, _| {}));
+            }
+        };
+        self.shared.call("thread/read", json!({"threadId": thread, "includeTurns": false}), Box::new(read));
+    }
+
+    /// Send the contents of `thread` as events without resuming it.
+    pub fn preview(&self, thread: &str) {
+        self.shared.load_history(thread, Value::Null);
     }
 
     /// Start ChatGPT login; finishes with the URL to open in the browser. The new account arrives
@@ -530,7 +625,7 @@ fn write_loop(mut stdin: ChildStdin, rx: mpsc::Receiver<Option<Value>>) {
 
 impl Shared {
     fn new(tx: mpsc::Sender<Option<Value>>, options: &Options) -> Arc<Self> {
-        let mode = if options.mode.is_empty() { MODE_AUTO.to_string() } else { options.mode.clone() };
+        let mode = if options.mode.is_empty() && options.resume.is_none() { MODE_AUTO.to_string() } else { options.mode.clone() };
         let state = State { model: options.model.clone().unwrap_or_default(), effort: options.effort.clone(), mode, fast: options.fast, ..Default::default() };
         Arc::new(Self { tx, next_id: AtomicU64::new(1), calls: Mutex::default(), state: Mutex::new(state), cwd: options.cwd.clone(), tools: options.tools.clone() })
     }
@@ -576,7 +671,12 @@ impl Shared {
         st.opens += 1;
         let seq = st.opens;
         let mode = st.mode.clone();
-        let mut params = json!({"cwd": self.cwd, "approvalPolicy": approval_policy(&mode), "sandbox": sandbox_mode(&mode)});
+        let mut params = json!({"cwd": self.cwd});
+        // Left out, a resumed thread goes on with its own, like in the CLI.
+        if !mode.is_empty() {
+            params["approvalPolicy"] = approval_policy(&mode).into();
+            params["permissions"] = permission_profile(&mode).into();
+        }
         if !st.model.is_empty() {
             params["model"] = json!(st.model);
         }
@@ -604,7 +704,7 @@ impl Shared {
                     Err(e) => return drop(done.send(Err(e))),
                 };
                 let id = v["thread"]["id"].as_str().unwrap_or_default().to_string();
-                let model = {
+                let (model, mode) = {
                     let mut st = this.state.lock().unwrap();
                     if st.opens != seq {
                         // There is already a newer open-thread request: this thread is abandoned.
@@ -618,29 +718,44 @@ impl Shared {
                         st.model = model.to_string();
                     }
                     let effort = v["reasoningEffort"].as_str().map(str::to_string);
-                    st.applied = Applied { mode: mode.clone(), model: st.model.clone(), effort: effort.clone() };
+                    st.profiles = v["activePermissionProfile"].is_object();
+                    let own = mode_of(&v);
+                    let mode = match mode.is_empty() {
+                        true => own.to_string(),
+                        false if st.profiles && sandbox_mode(own) == sandbox_mode(&mode) => mode,
+                        // An older Codex ignored the profile: the next turn sets the mode.
+                        false => String::new(),
+                    };
+                    // Empty unless the user has already chosen another one.
+                    if st.mode.is_empty() {
+                        st.mode = mode.clone();
+                    }
+                    st.applied = Applied { mode, model: st.model.clone(), effort: effort.clone() };
                     st.effort = st.effort.take().or(effort);
-                    st.model.clone()
+                    (st.model.clone(), st.mode.clone())
                 };
                 on_event(Event::Init { session_id: id.clone(), model, permission_mode: mode });
                 let _ = done.send(Ok(()));
                 match resume {
-                    Some(_) => this.load_history(&id),
+                    Some(_) => this.load_history(&id, Value::Null),
                     None => this.flush_inputs(),
                 }
             }),
         );
     }
 
-    /// Content of the resumed thread as events, then send the waiting input.
-    fn load_history(self: &Arc<Self>, thread: &str) {
-        // ponytail: only the first 200 turns; continue with `nextCursor` if threads that long become common.
-        let params = json!({"threadId": thread, "itemsView": "full", "sortDirection": "asc", "limit": 200});
-        let this = self.clone();
+    /// Content of the resumed thread from page `cursor` on as events, then send the waiting input.
+    fn load_history(self: &Arc<Self>, thread: &str, cursor: Value) {
+        let params = json!({"threadId": thread, "itemsView": "full", "sortDirection": "asc", "limit": PAGE, "cursor": cursor});
+        let (this, id) = (self.clone(), thread.to_string());
         self.call(
             "thread/turns/list",
             params,
             Box::new(move |result, on_event| {
+                // Another thread was opened in the meantime.
+                if this.state.lock().unwrap().ignored.contains(&id) {
+                    return;
+                }
                 match result {
                     Ok(v) => {
                         for turn in v["data"].as_array().into_iter().flatten() {
@@ -649,6 +764,9 @@ impl Shared {
                                 this.item_started(item, turn_id, false, on_event);
                                 this.item_completed(item, false, on_event);
                             }
+                        }
+                        if !v["nextCursor"].is_null() {
+                            return this.load_history(&id, v["nextCursor"].clone());
                         }
                     }
                     Err(e) => on_event(Event::TurnEnd { is_error: true, text: format!("Could not load this conversation: {e}"), session_id: String::new(), cost_usd: 0. }),
@@ -694,7 +812,10 @@ impl Shared {
         let mut params = json!({"threadId": thread, "input": input});
         if st.applied.mode != st.mode {
             params["approvalPolicy"] = approval_policy(&st.mode).into();
-            params["sandboxPolicy"] = sandbox_policy(&st.mode);
+            match st.profiles {
+                true => params["permissions"] = permission_profile(&st.mode).into(),
+                false => params["sandboxPolicy"] = sandbox_policy(&st.mode),
+            }
         }
         if !st.model.is_empty() && st.applied.model != st.model {
             params["model"] = json!(st.model);
@@ -885,6 +1006,8 @@ impl Shared {
                     file.changes = p["changes"].as_array().cloned().unwrap_or_default();
                 }
             }
+            // The end of a turn, or another program looked at it.
+            "thread/readState/changed" if !p["readState"]["firstUnread"].is_null() && self.state.lock().unwrap().thread.as_deref() == p["threadId"].as_str() => on_event(Event::Other(json!({"type": "unread"}))),
             "turn/plan/updated" => {
                 let mut st = self.state.lock().unwrap();
                 st.plan_updates += 1;
@@ -1396,14 +1519,19 @@ fn init_value(account: &Value, models: &Value) -> Value {
     json!({"account": account, "models": models, "commands": []})
 }
 
-/// One thread from `thread/list` as a history entry.
-fn session_info(thread: &Value) -> Option<SessionInfo> {
+/// One thread from `thread/list` as a history entry, with the time it was created or (not `by_creation`) used last.
+fn session_info(thread: &Value, by_creation: bool) -> Option<SessionInfo> {
     let id = thread["id"].as_str()?.to_string();
     // The preview concatenates all input text, including editor context blocks (`<ide_...>`).
     let preview = without_ide_blocks(&user_text(&json!([{"type": "text", "text": thread["preview"]}])));
-    let title = thread["name"].as_str().filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| preview.lines().next().unwrap_or_default().to_string());
-    let modified = UNIX_EPOCH + Duration::from_secs(thread["updatedAt"].as_u64().unwrap_or(0));
-    Some(SessionInfo { id, title: if title.is_empty() { "Untitled".into() } else { title }, modified: modified.min(SystemTime::now()) })
+    let title = thread["name"].as_str().filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| preview.split_whitespace().take(50).collect::<Vec<_>>().join(" ").chars().take(200).collect());
+    let modified = UNIX_EPOCH + Duration::from_secs(thread[if by_creation { "createdAt" } else { "updatedAt" }].as_u64().unwrap_or(0));
+    Some(SessionInfo {
+        cwd: thread["cwd"].as_str().map(PathBuf::from),
+        branch: thread["gitInfo"]["branch"].as_str().map(str::to_string),
+        first_message: Some(preview.to_lowercase().into()),
+        ..SessionInfo::new(id, if title.is_empty() { "Untitled".into() } else { title }, modified.min(SystemTime::now()))
+    })
 }
 
 #[cfg(test)]
@@ -1455,6 +1583,93 @@ mod tests {
     }
 
     #[test]
+    fn threads_are_listed_from_the_index() {
+        // The answers to the list requests in turn; returns how many threads came back and `useStateDbOnly` of every request.
+        let list = |archived: bool, answers: &[Value]| {
+            let (shared, rx) = shared("default");
+            let result = session(shared.clone()).list_threads(ThreadList { archived, ..Default::default() });
+            let mut indexed = Vec::new();
+            let mut answers = answers.iter();
+            let mut result = std::pin::pin!(result);
+            loop {
+                for request in sent(&rx) {
+                    indexed.push(request["params"]["useStateDbOnly"].clone());
+                    let answer = answers.next().expect("one more request");
+                    let result = if answer.is_array() { json!({"data": answer}) } else { answer.clone() };
+                    feed(&shared, &[json!({"id": request["id"], "result": result})]);
+                }
+                if let Some(threads) = (&mut result).now_or_never() {
+                    return (threads.unwrap().len(), indexed);
+                }
+            }
+        };
+        let thread = json!([{"id": "t", "preview": "hi"}]);
+        assert_eq!(list(false, std::slice::from_ref(&thread)), (1, vec![json!(true)]));
+        assert_eq!(list(false, &[json!([]), thread]), (1, vec![json!(true), json!(false)]), "index not built yet");
+        assert_eq!(list(true, &[json!([])]), (0, vec![json!(true)]), "an empty archive is not searched for");
+        let pages = [json!({"data": [{"id": "a"}], "nextCursor": "2"}), json!({"data": [{"id": "b"}, {"id": "c"}], "nextCursor": null})];
+        assert_eq!(list(false, &pages), (3, vec![json!(true), json!(true)]), "every page");
+
+        let params = |list: ThreadList| {
+            let (shared, rx) = shared("default");
+            drop(session(shared).list_threads(list));
+            sent(&rx).remove(0)["params"].take()
+        };
+        let worktree = params(ThreadList { folders: vec!["/wt".into()], ..Default::default() });
+        assert_eq!((&worktree["currentAccountOnly"], &worktree["cwd"]), (&json!(true), &json!(["/wt", "D:/proj", "d:/proj"])));
+        assert_eq!(params(ThreadList { everywhere: true, ..Default::default() })["cwd"], Value::Null);
+    }
+
+    #[test]
+    fn resumed_threads_keep_their_own_permissions() {
+        // Resume with `mode`, the user picks `then` meanwhile. Returns the resume request, the mode shown and the next turn.
+        let resume = |mode: &str, then: Option<&str>, answer: Value| {
+            let (shared, rx) = shared(MODE_AUTO);
+            let s = session(shared.clone());
+            let _ = s.open_thread(Some("old".into()), mode, None, None);
+            let request = sent(&rx).pop().unwrap();
+            if let Some(mode) = then {
+                let _ = s.set_mode(mode);
+            }
+            let events = feed(&shared, &[json!({"id": request["id"], "result": answer})]);
+            let shown = events.iter().find_map(|e| if let Event::Init { permission_mode, .. } = e { Some(permission_mode.clone()) } else { None }).unwrap();
+            s.send_message("hi", &[], &[]);
+            let turn = sent(&rx).into_iter().find(|m| m["method"] == "turn/start").unwrap();
+            (request["params"].clone(), shown, turn["params"].clone())
+        };
+        let answer = |sandbox: &str| json!({"thread": {"id": "old"}, "model": "m", "sandbox": {"type": sandbox}, "activePermissionProfile": {"id": ":x"}});
+        let (request, shown, turn) = resume("", None, answer("dangerFullAccess"));
+        assert_eq!((&request["permissions"], &request["approvalPolicy"], shown.as_str()), (&Value::Null, &Value::Null, MODE_FULL_ACCESS));
+        assert_eq!((&turn["permissions"], &turn["approvalPolicy"]), (&Value::Null, &Value::Null), "nothing changed");
+        assert_eq!(resume("", None, answer("readOnly")).1, MODE_READ_ONLY);
+        let (_, shown, turn) = resume("", Some(MODE_READ_ONLY), answer("dangerFullAccess"));
+        assert_eq!((shown.as_str(), &turn["permissions"]), (MODE_READ_ONLY, &json!(":read-only")), "the user's choice wins");
+        let (request, shown, turn) = resume(MODE_AUTO, None, answer("workspaceWrite"));
+        assert_eq!((&request["permissions"], shown.as_str(), &turn["permissions"]), (&json!(":workspace"), MODE_AUTO, &Value::Null));
+        // A Codex that doesn't know the profile started it with something else.
+        let (_, shown, turn) = resume(MODE_READ_ONLY, None, json!({"thread": {"id": "old"}, "sandbox": {"type": "workspaceWrite"}}));
+        assert_eq!((shown.as_str(), &turn["sandboxPolicy"]["type"]), (MODE_READ_ONLY, &json!("readOnly")));
+    }
+
+    #[test]
+    fn threads_are_marked_read_once_seen() {
+        let (shared, rx) = shared(MODE_AUTO);
+        let changed = |thread: &str, first: Value| json!({"method": "thread/readState/changed", "params": {"threadId": thread, "readState": {"firstUnread": first, "revision": "7"}}});
+        let turn = json!({"type": "turn", "turnId": "x"});
+        assert_eq!(feed(&shared, &[changed("t1", Value::Null), changed("other", turn.clone())]), []);
+        assert_eq!(feed(&shared, &[changed("t1", turn.clone())]), [Event::Other(json!({"type": "unread"}))]);
+
+        let mark = |first: Value| {
+            session(shared.clone()).mark_read("t1");
+            let read = sent(&rx).remove(0);
+            feed(&shared, &[json!({"id": read["id"], "result": {"thread": {"id": "t1"}, "readState": {"firstUnread": first, "revision": "7"}}})]);
+            sent(&rx)
+        };
+        assert_eq!(mark(turn)[0]["params"], json!({"threadId": "t1", "expectedRevision": "7", "operation": {"type": "read"}}));
+        assert!(mark(Value::Null).is_empty(), "already read");
+    }
+
+    #[test]
     fn rate_limit_windows_by_duration() {
         let snapshot = json!({"primary": {"usedPercent": 12.5, "windowDurationMins": 300, "resetsAt": 100}, "secondary": {"usedPercent": 40.0, "windowDurationMins": 10080, "resetsAt": 200}});
         let usage = usage_from(&snapshot);
@@ -1485,10 +1700,10 @@ mod tests {
         assert_eq!(user_text(&json!([{"type": "text", "text": "fix it"}, {"type": "text", "text": "<ide_opened_file>a</ide_opened_file>"}])), "fix it");
         let vscode = json!([{"type": "text", "text": "# Context from my IDE setup:\n\n## Open tabs:\n- a\n\n## My request for Codex:\nexplain\n"}]);
         assert_eq!(user_text(&vscode), "explain");
-        let info = session_info(&json!({"id": "t", "name": null, "preview": "first line\nsecond", "updatedAt": 10})).unwrap();
-        assert_eq!((info.title.as_str(), info.modified), ("first line", UNIX_EPOCH + Duration::from_secs(10)));
+        let info = session_info(&json!({"id": "t", "name": null, "preview": "first line\nsecond", "updatedAt": 10}), false).unwrap();
+        assert_eq!((info.title.as_str(), info.modified), ("first line second", UNIX_EPOCH + Duration::from_secs(10)));
         assert_eq!(cwd_variants(Path::new("d:\\x")), ["d:\\x", "D:\\x"]);
-        let title = |preview: &str| session_info(&json!({"id": "t", "preview": preview})).unwrap().title;
+        let title = |preview: &str| session_info(&json!({"id": "t", "preview": preview}), false).unwrap().title;
         assert_eq!(title("Reply OK<ide_opened_file>The user opened a.rs</ide_opened_file>"), "Reply OK");
         assert_eq!(title("<ide_opened_file>x</ide_opened_file>hi"), "hi");
         assert_eq!(title("<ide_selection>cut off befo"), "Untitled");
@@ -1655,9 +1870,10 @@ mod tests {
         let (shared, rx) = shared(MODE_AUTO);
         shared.state.lock().unwrap().thread = None;
         let s = session(shared.clone());
-        let _ = s.open_thread(Some("old".into()));
-        let _ = s.open_thread(None);
+        let _ = s.open_thread(Some("old".into()), "", None, None);
+        let _ = s.open_thread(None, MODE_AUTO, Some("gpt-x".into()), None);
         let opens = sent(&rx);
+        assert_eq!((&opens[0]["params"]["model"], &opens[1]["params"]["model"]), (&Value::Null, &json!("gpt-x")), "a resumed thread keeps its own model");
         assert_eq!((opens[0]["method"].as_str(), opens[1]["method"].as_str()), (Some("thread/resume"), Some("thread/start")));
         // Resume answer arrives after a new thread was requested: dropped.
         feed(&shared, &[json!({"id": opens[1]["id"], "result": {"thread": {"id": "new"}}}), json!({"id": opens[0]["id"], "result": {"thread": {"id": "old"}}})]);
@@ -1672,9 +1888,15 @@ mod tests {
         feed(&shared, &[json!({"method": "turn/completed", "params": {"threadId": "new", "turn": {"id": "c", "status": "completed"}}})]);
         assert!(sent(&rx).iter().any(|m| m["method"] == "turn/start" && m["params"]["input"][0] == text_input("hello")));
         // The resumed thread's history ends with a done marker (the view stops showing the skeleton).
-        shared.load_history("new");
+        shared.load_history("new", Value::Null);
         let list = sent(&rx).into_iter().find(|m| m["method"] == "thread/turns/list").unwrap();
-        let events = feed(&shared, &[json!({"id": list["id"], "result": {"data": []}})]);
+        let turn = |text: &str| json!([{"id": text, "items": [{"type": "agentMessage", "id": text, "text": text}]}]);
+        let mut events = feed(&shared, &[json!({"id": list["id"], "result": {"data": turn("one"), "nextCursor": "2"}})]);
+        assert!(!events.is_empty() && !events.contains(&Event::Other(json!({"type": "history_loaded"}))), "{events:?}");
+        let next = sent(&rx).into_iter().find(|m| m["method"] == "thread/turns/list").unwrap();
+        assert_eq!(next["params"]["cursor"], "2");
+        events = feed(&shared, &[json!({"id": next["id"], "result": {"data": turn("two"), "nextCursor": null}})]);
+        assert!(format!("{events:?}").contains("two"));
         assert_eq!(events.last(), Some(&Event::Other(json!({"type": "history_loaded"}))));
     }
 
@@ -1720,7 +1942,7 @@ mod tests {
     fn new_thread_reuses_the_process_and_drops_the_old_one() {
         let (shared, rx) = shared(MODE_AUTO);
         feed(&shared, &[json!({"method": "turn/started", "params": {"threadId": "t1", "turn": {"id": "turn1"}}})]);
-        let _ = session(shared.clone()).open_thread(None);
+        let _ = session(shared.clone()).open_thread(None, MODE_AUTO, None, None);
         let methods: Vec<String> = sent(&rx).iter().map(|m| m["method"].as_str().unwrap_or_default().to_string()).collect();
         assert_eq!(methods, ["turn/interrupt", "thread/unsubscribe", "thread/start"]);
         let late = json!({"method": "item/agentMessage/delta", "params": {"threadId": "t1", "itemId": "m", "delta": "old"}});
@@ -1779,18 +2001,42 @@ mod tests {
         assert!(reply.contains("OK"), "{reply:?}");
         // This session is opened again right after the new process started (before its initial thread is ready).
         let id = session.thread_id().expect("thread");
+        let unread = |s: &Session| futures::executor::block_on(s.list_sessions()).unwrap().into_iter().find(|t| t.id == id).unwrap().unread;
+        assert!(unread(&session), "nobody saw the answer");
+        session.mark_read(&id);
+        let read = (0..50).any(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            !unread(&session)
+        });
+        assert!(read, "marked as read");
         // A thread may only be held by one process.
         drop(session);
         let (again, init) = Session::spawn("codex", &Options { cwd: dir.clone(), ..Default::default() }, |_| {}).expect("codex on PATH");
-        let resumed = again.open_thread(Some(id.clone()));
+        let resumed = again.open_thread(Some(id.clone()), "", None, None);
         futures::executor::block_on(init).expect("initialize");
         futures::executor::block_on(resumed).expect("thread/resume");
-        assert_eq!(again.thread_id(), Some(id), "the requested session wins over the initial thread");
+        assert_eq!(again.thread_id(), Some(id.clone()), "the requested session wins over the initial thread");
+        // `again` was started without a model or effort.
+        assert_eq!(again.shared.state.lock().unwrap().model, "gpt-6-luna", "goes on with its own model");
+        assert_eq!(futures::executor::block_on(again.effort()).unwrap().as_deref(), Some("low"));
+        assert_eq!(again.shared.state.lock().unwrap().mode, MODE_AUTO, "and permissions");
+        drop(again);
         // Connection without a thread for the sessions side bar.
         let options = Options { cwd: dir, detached: true, ..Default::default() };
-        let (client, init) = Session::spawn("codex", &options, |_| {}).expect("codex on PATH");
+        let (tx, preview) = mpsc::channel();
+        let (client, init) = Session::spawn("codex", &options, move |e| drop(tx.send(e))).expect("codex on PATH");
         futures::executor::block_on(init).expect("initialize");
         assert!(client.thread_id().is_none());
-        futures::executor::block_on(client.list_threads(5, true)).expect("thread/list archived");
+        futures::executor::block_on(client.list_threads(ThreadList { archived: true, ..Default::default() })).expect("thread/list archived");
+        // Read without resuming it.
+        client.preview(&id);
+        let loaded = Event::Other(json!({"type": "history_loaded"}));
+        let events: Vec<_> = std::iter::from_fn(|| preview.recv_timeout(Duration::from_secs(20)).ok()).take_while(|e| *e != loaded).collect();
+        assert!(events.iter().any(|e| matches!(e, Event::User { text, .. } if text.contains("Reply with exactly"))), "{events:?}");
+        futures::executor::block_on(client.rename(&id, "Tubruk live test")).expect("thread/name/set");
+        let list = |all: bool| futures::executor::block_on(client.list_threads(ThreadList { everywhere: all, by_creation: all, ..Default::default() })).unwrap();
+        assert!(list(false).iter().any(|t| t.id == id && t.title == "Tubruk live test"));
+        assert!(list(true).len() > list(false).len());
+        futures::executor::block_on(client.delete(&id)).expect("thread/delete");
     }
 }

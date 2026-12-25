@@ -3,13 +3,15 @@
 
 use std::path::Path;
 
-use agent_protocol::{Event, Usage, Window, parse_iso8601};
+use agent_protocol::{Event, SessionInfo, Usage, Window, parse_iso8601};
+use futures::FutureExt;
 use futures::channel::oneshot;
 use futures::future::BoxFuture;
 use gpui::Context;
 use serde_json::Value;
 
 use super::agent::Session;
+use super::cli_update::on_thread;
 use super::{AccountChanged, AgentView, Entry, Mode, editor_tools};
 use crate::icons::Icon;
 
@@ -63,7 +65,46 @@ fn parse_usage(answer: &Value) -> Option<Usage> {
     (usage != Usage::default()).then_some(usage)
 }
 
+/// `list` of [`acp::Session::list_sessions`] as (history, archived): the CLI leaves the archived ones out of its picker, its
+/// ACP server doesn't.
+pub(crate) async fn split_archived(list: BoxFuture<'static, anyhow::Result<Vec<SessionInfo>>>) -> anyhow::Result<(Vec<SessionInfo>, Vec<SessionInfo>)> {
+    let sessions = list.await?;
+    let archived = on_thread(acp::agy::archived).await.unwrap_or_default();
+    Ok(sessions.into_iter().partition(|s| !archived.contains(&s.id)))
+}
+
 impl AgentView {
+    /// Contents of saved session `info`, for [`AgentView::preview_session`]: loading one over ACP leaves it as it was.
+    pub(super) fn preview_gemini(&mut self, info: &SessionInfo, cx: &mut Context<Self>) {
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let options = acp::Options { cwd: self.cwd.clone(), resume: Some(info.id.clone()), ..Default::default() };
+        let spawned = spawn(&options, move |e| drop(tx.unbounded_send(e))).map(|(session, init)| {
+            let outcome = async move {
+                let init = init.await?;
+                anyhow::ensure!(!init["account"].is_null(), "sign in to Gemini first");
+                Ok(())
+            };
+            (session, outcome.boxed())
+        });
+        self.preview_events(spawned, rx, cx);
+    }
+
+    /// Session `id` is about to be deleted: a process that has had it open keeps its file open, so that process ends. The
+    /// chat goes on in a new one, with a new conversation if it was this one.
+    pub(crate) fn let_go_of(&mut self, id: &str, cx: &mut Context<Self>) {
+        let current = self.session_id() == Some(id);
+        if !current && (self.busy || !self.gemini().is_some_and(|s| s.has_opened(id))) {
+            return;
+        }
+        // Events of the stopped process are no longer listened to.
+        self.generation += 1;
+        self.session = None;
+        match current {
+            true => self.clear_session(cx),
+            false => self.reconnect(cx),
+        }
+    }
+
     /// Read the quota again: at the start, after signing in, and after every turn.
     pub(super) fn refresh_gemini_usage(&mut self, cx: &mut Context<Self>) {
         if self.gemini().is_none() || self.account.is_none() {

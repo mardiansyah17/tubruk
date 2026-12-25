@@ -10,10 +10,11 @@
 //! `terminal` client capabilities are not offered. Parsing is lenient: missing fields become empty values and
 //! unknown updates are ignored.
 
+pub mod agy;
 mod mcp;
 mod tools;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -102,6 +103,8 @@ struct State {
     /// `mcpServers` entry of the editor tools.
     tool_server: Option<Value>,
     session: Option<String>,
+    /// Every session this process has had: `agy` keeps their files open until it ends.
+    opened: HashSet<String>,
     /// Session set up and configured; before that prompts are held in `inputs`.
     open: bool,
     /// Why there is no session (not signed in, failed to open): answers every prompt until one is opened.
@@ -330,24 +333,30 @@ impl Session {
         }
     }
 
-    /// Saved sessions of this project, newest first (empty if the agent cannot list them).
-    pub fn list_sessions(&self, limit: usize) -> BoxFuture<'static, Result<Vec<SessionInfo>>> {
+    /// Whether this process has had session `id` open, even if it moved on to another one.
+    pub fn has_opened(&self, id: &str) -> bool {
+        self.shared.state.lock().unwrap().opened.contains(id)
+    }
+
+    /// Saved sessions of this project or of all (`everywhere`), newest first. For `agy` with the archived ones, see
+    /// [`agy::archived`].
+    pub fn list_sessions(&self, everywhere: bool) -> BoxFuture<'static, Result<Vec<SessionInfo>>> {
         let shared = self.shared.clone();
         // The first request is made now: before `initialize` is answered it waits in the backlog.
-        let mut page = shared.request("session/list", json!({"cwd": shared.cwd}));
+        let mut params = if everywhere { json!({}) } else { json!({"cwd": shared.cwd}) };
+        let mut page = shared.request("session/list", params.clone());
         async move {
             let mut sessions = Vec::new();
             // Bounded: an agent that keeps returning a cursor must not loop forever.
-            for _ in 0..20 {
+            for _ in 0..100 {
                 let v = page.await?;
                 sessions.extend(v["sessions"].as_array().into_iter().flatten().filter_map(session_info));
-                match v["nextCursor"].as_str() {
-                    Some(cursor) if sessions.len() < limit => page = shared.request("session/list", json!({"cwd": shared.cwd, "cursor": cursor})),
-                    _ => break,
-                }
+                let Some(cursor) = v["nextCursor"].as_str() else { break };
+                params["cursor"] = cursor.into();
+                page = shared.request("session/list", params.clone());
             }
-            sessions.sort_by_key(|s| std::cmp::Reverse(s.modified));
-            sessions.truncate(limit);
+            // Times are whole seconds and `agy` doesn't keep an order among equal ones.
+            sessions.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.id.cmp(&b.id)));
             Ok(sessions)
         }
         .boxed()
@@ -369,15 +378,6 @@ impl Session {
             Ok(shared.account().await)
         }
         .boxed()
-    }
-
-    /// The agent can delete saved sessions (`false` until `initialize` is answered).
-    pub fn can_delete(&self) -> bool {
-        !self.shared.state.lock().unwrap().agent["agentCapabilities"]["sessionCapabilities"]["delete"].is_null()
-    }
-
-    pub fn delete(&self, id: &str) -> BoxFuture<'static, Result<Value>> {
-        self.shared.request("session/delete", json!({"sessionId": id}))
     }
 
     pub fn logout(&self) -> BoxFuture<'static, Result<Value>> {
@@ -625,6 +625,7 @@ impl Shared {
             st.resume = resume.clone();
             // Updates of the loaded session arrive before the answer.
             st.session = resume.clone();
+            st.opened.extend(resume.clone());
             st.loading = resume.is_some();
             (st.open, st.blocked, st.prompts, st.failure, st.plans) = (false, None, 0, None, 0);
             (st.user, st.text, st.thinking) = (None, None, None);
@@ -677,6 +678,7 @@ impl Shared {
                     let mut st = this.state.lock().unwrap();
                     if let Some(id) = v["sessionId"].as_str() {
                         st.session = Some(id.to_string());
+                        st.opened.insert(id.to_string());
                     }
                     st.read_options(&v);
                     // The model first: it decides which thinking levels exist.
@@ -1159,7 +1161,8 @@ fn session_info(s: &Value) -> Option<SessionInfo> {
     let title = without_ide_blocks(s["title"].as_str().unwrap_or_default()).lines().next().unwrap_or_default().to_string();
     let seconds = s["updatedAt"].as_str().and_then(parse_iso8601).unwrap_or(0);
     let modified = UNIX_EPOCH + Duration::from_secs(seconds.max(0) as u64);
-    Some(SessionInfo { id: s["sessionId"].as_str()?.to_string(), title: if title.is_empty() { "Untitled".into() } else { title }, modified: modified.min(SystemTime::now()) })
+    let info = SessionInfo::new(s["sessionId"].as_str()?, if title.is_empty() { "Untitled".into() } else { title }, modified.min(SystemTime::now()));
+    Some(SessionInfo { cwd: s["cwd"].as_str().map(PathBuf::from), ..info })
 }
 
 /// Project-relative path if inside it (drive letter case and separators may differ). `agy` sends the path of a finished

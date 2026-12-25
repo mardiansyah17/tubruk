@@ -57,6 +57,11 @@ pub(super) struct TaskPanel {
     _poll: Option<Task<()>>,
 }
 
+/// Whether the end was in view at the last frame (also before the first one).
+fn at_end(scroll: &ScrollHandle) -> bool {
+    scroll.max_offset().y + scroll.offset().y < px(4.)
+}
+
 /// What the details of a task are read from.
 enum Loaded {
     Steps(Option<(u64, Vec<Event>)>),
@@ -501,7 +506,19 @@ impl AgentView {
         Some((ended, request))
     }
 
+    /// Something new is about to be shown: the details of a working agent stay at its latest step, unless the user
+    /// scrolled up. Not on every render: opening a card or the prompt must not scroll it away. A finished agent
+    /// opens at the top, where its report is.
+    pub(super) fn follow_task(&self) {
+        let Some(panel) = &self.task_panel else { return };
+        let task = panel.selected.as_deref().and_then(|id| find(&self.tasks, id));
+        if task.is_some_and(|t| t.kind == Some(TaskKind::Agent) && t.is_working()) && at_end(&panel.scroll) {
+            panel.scroll.scroll_to_bottom();
+        }
+    }
+
     fn task_loaded(&mut self, ended: bool, result: Result<Loaded>, cx: &mut Context<Self>) {
+        self.follow_task();
         let selected = self.task_panel.as_ref().and_then(|p| p.selected.clone());
         let task = selected.as_deref().and_then(|id| find(&self.tasks, id));
         let Some(panel) = &mut self.task_panel else { return };
@@ -590,8 +607,7 @@ impl AgentView {
         let Some(panel) = &mut self.task_panel else { return };
         panel.stopping &= task.is_working();
         if panel.output_len != length {
-            let below = panel.output_scroll.max_offset().y + panel.output_scroll.offset().y;
-            if panel.output_len == 0 || below < px(4.) {
+            if panel.output_len == 0 || at_end(&panel.output_scroll) {
                 panel.output_scroll.scroll_to_bottom();
             }
             panel.output_len = length;
@@ -891,7 +907,7 @@ impl AgentView {
             )
         });
         let now = t.activity.as_ref().filter(|_| t.is_working()).map(|a| div().flex().gap_1().text_size(self.fs(12.5)).child(div().flex_none().text_color(muted).child("Now:")).child(div().min_w_0().truncate().child(a.clone())));
-        // Its permission request can be answered here too.
+        // Its permission request can be answered here too; below the steps, where a working agent is followed.
         let asking = owner.filter(|_| status == Status::Waiting).and_then(waiting_tool).map(|tool| self.card().p_3().child(self.render_tool(tool, true, cx)));
         let problem = [panel.failed.clone(), t.error.clone().filter(|_| t.state == Some(TaskState::Failed))]
             .into_iter()
@@ -942,11 +958,11 @@ impl AgentView {
                     .child(head)
                     .children(starter)
                     .children(now)
-                    .children(asking)
                     .children(problem)
                     .children(report)
                     .children(prompt)
-                    .child(body),
+                    .child(body)
+                    .children(asking),
             )
             .children(actions);
         let back = div()
@@ -1088,6 +1104,14 @@ fn waiting_tool(tool: &Tool) -> Option<&Tool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_end_is_in_view_until_scrolled_up() {
+        let scroll = ScrollHandle::new();
+        assert!(at_end(&scroll), "nothing drawn yet: opens at the end");
+        scroll.set_offset(gpui::point(px(0.), px(40.)));
+        assert!(!at_end(&scroll));
+    }
 
     fn agent(id: &str, parent: Option<&str>) -> TaskUpdate {
         TaskUpdate { id: id.into(), kind: Some(TaskKind::Agent), parent: parent.map(str::to_string), started_at: Some(1000), ..Default::default() }

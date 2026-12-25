@@ -438,6 +438,7 @@ pub(crate) struct AssetView {
     svg: Option<SvgPreview>,
     /// Stage backdrop for images and Lottie.
     backdrop: Backdrop,
+    picker: viewer::Picker,
     theme: Theme,
     focus: FocusHandle,
 }
@@ -533,7 +534,7 @@ impl AssetView {
                 }),
             }
         });
-        Self { path, kind, bytes, camera: Rc::default(), mouse: None, space: false, map_bounds: Rc::default(), zoom_bar: Rc::default(), native: None, shown: None, animation: None, drawn: Instant::now(), area: Rc::default(), playback, lottie, svg: None, backdrop: Backdrop::Checker, theme: theme.clone(), focus: cx.focus_handle() }
+        Self { path, kind, bytes, camera: Rc::default(), mouse: None, space: false, map_bounds: Rc::default(), zoom_bar: Rc::default(), native: None, shown: None, animation: None, drawn: Instant::now(), area: Rc::default(), playback, lottie, svg: None, backdrop: Backdrop::Checker, picker: Default::default(), theme: theme.clone(), focus: cx.focus_handle() }
     }
 
     /// Preview of the SVG in `source`, following its unsaved contents.

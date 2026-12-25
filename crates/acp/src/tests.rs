@@ -405,19 +405,23 @@ fn editor_tools_are_offered_and_need_no_permission() {
 #[test]
 fn session_list_is_sorted_and_follows_pages() {
     let (s, rx, _, _init) = start(Options { detached: true, ..Default::default() });
-    let list = s.list_sessions(2);
+    let list = s.list_sessions(true);
     answer(&s, &expect(&rx, "initialize"), json!({"agentCapabilities": {"sessionCapabilities": {"list": {}}}}));
-    assert!(!s.can_delete());
     let sessions = std::thread::scope(|scope| {
         let list = scope.spawn(|| block_on(list));
         let next = || rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
-        answer(&s, &next(), json!({"sessions": [{"sessionId": "old", "title": "Old", "updatedAt": "2025-10-27T15:30:00Z"}], "nextCursor": "p2"}));
+        let first = next();
+        assert!(first["params"]["cwd"].is_null(), "of all projects");
+        answer(&s, &first, json!({"sessions": [{"sessionId": "old", "cwd": "D:/other", "title": "Old", "updatedAt": "2025-10-27T15:30:00Z"}], "nextCursor": "p2"}));
         let second = next();
         assert_eq!(second["params"]["cursor"], "p2");
         answer(&s, &second, json!({"sessions": [{"sessionId": "new", "updatedAt": "2025-10-29T14:22:15Z"}]}));
         list.join().unwrap().unwrap()
     });
     assert_eq!(sessions.iter().map(|s| (s.id.as_str(), s.title.as_str())).collect::<Vec<_>>(), [("new", "Untitled"), ("old", "Old")]);
+    assert_eq!(sessions[1].cwd, Some(PathBuf::from("D:/other")));
+    drop(s.list_sessions(false));
+    assert_eq!(expect(&rx, "session/list")["params"]["cwd"], "D:/proj");
 }
 
 #[test]
@@ -436,5 +440,7 @@ fn live_session_opens() {
     println!("{init:#}");
     assert!(init["account"]["email"].is_string(), "sign in with `agy` first");
     assert!(!agent_protocol::ModelInfo::list(&init).is_empty());
-    println!("{:?}", block_on(session.list_sessions(5)).unwrap());
+    let (own, all) = (block_on(session.list_sessions(false)).unwrap(), block_on(session.list_sessions(true)).unwrap());
+    println!("{} of {}", own.len(), all.len());
+    assert!(all.iter().all(|s| s.cwd.is_some()) && own.iter().all(|s| all.contains(s)));
 }

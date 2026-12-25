@@ -4,6 +4,8 @@
 //! was built for Claude first; the `initialize` answer (read by [`ModelInfo::list`] and
 //! [`SlashCommand::list`]) is also shaped like the Claude CLI answer.
 
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use serde_json::Value;
@@ -297,6 +299,32 @@ pub struct SessionInfo {
     pub id: String,
     pub title: String,
     pub modified: SystemTime,
+    /// Folder it belongs to.
+    pub cwd: Option<PathBuf>,
+    /// Git branch it was on.
+    pub branch: Option<String>,
+    /// First message in lowercase, for a search that also looks there.
+    pub first_message: Option<Arc<str>>,
+    /// Has an answer nobody looked at yet.
+    pub unread: bool,
+}
+
+impl SessionInfo {
+    pub fn new(id: impl Into<String>, title: impl Into<String>, modified: SystemTime) -> Self {
+        Self { id: id.into(), title: title.into(), modified, cwd: None, branch: None, first_message: None, unread: false }
+    }
+}
+
+/// Which saved sessions to list, seen from a project folder.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Scope {
+    /// The ones of the folder, or of its Git worktree.
+    #[default]
+    Project,
+    /// Also the ones of the other worktrees of its repository.
+    Worktrees,
+    /// Every session.
+    All,
 }
 
 /// Standard Base64 (with `=`), for attached images.
@@ -339,6 +367,22 @@ pub fn parse_iso8601(s: &str) -> Option<i64> {
     Some(days * 86_400 + hour * 3600 + minute * 60 + second - offset * 60)
 }
 
+/// Unix seconds → `2026-12-05T12:09:59Z`, the reverse of [`parse_iso8601`].
+pub fn format_iso8601(seconds: i64) -> String {
+    let (days, rest) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
+    // civil_from_days algorithm.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z", rest / 3600, rest / 60 % 60, rest % 60)
+}
+
 /// `text` without `<ide_x>...</ide_x>` blocks; a truncated block (short preview) is dropped to the end.
 pub fn without_ide_blocks(text: &str) -> String {
     let mut out = String::new();
@@ -368,6 +412,10 @@ mod tests {
         assert_eq!(parse_iso8601("2026-12-05T19:10:00+07:00"), Some(1_796_472_600));
         assert_eq!(parse_iso8601("2024-02-29T00:00:00-0130"), Some(1_709_170_200));
         assert_eq!(parse_iso8601("tomorrow"), None);
+        assert_eq!(format_iso8601(1_796_472_600), "2026-12-05T12:10:00Z");
+        for t in [0, 951_782_399, 951_782_400, 1_709_170_200, 1_735_689_599] {
+            assert_eq!(parse_iso8601(&format_iso8601(t)), Some(t));
+        }
     }
 
     #[test]

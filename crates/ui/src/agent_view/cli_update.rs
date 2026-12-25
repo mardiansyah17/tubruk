@@ -201,7 +201,7 @@ impl AgentView {
         cx.notify();
     }
 
-    fn reconnect(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn reconnect(&mut self, cx: &mut Context<Self>) {
         // Without a message there is no conversation to resume yet.
         if !self.entries.iter().any(|e| matches!(e, Entry::User { .. })) {
             self.session_id = None;
@@ -210,7 +210,7 @@ impl AgentView {
             // Codex and Gemini send the whole conversation again when they resume it.
             Some(id) if self.agent != Agent::Claude => {
                 let title = self.title.clone().unwrap_or_default();
-                self.resume(SessionInfo { id, title, modified: std::time::SystemTime::now() }, cx);
+                self.resume(SessionInfo::new(id, title, std::time::SystemTime::now()), cx);
             }
             _ => self.start(cx),
         }

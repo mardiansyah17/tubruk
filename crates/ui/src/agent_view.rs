@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use agent_protocol::{Decision, Event, McpTool, ModelInfo, PermissionRequest, SessionInfo, SlashCommand, ToolCall, Usage, Window as UsageWindow};
+use agent_protocol::{Decision, Event, McpTool, ModelInfo, PermissionRequest, Scope, SessionInfo, SlashCommand, ToolCall, Usage, Window as UsageWindow};
 use futures::{FutureExt, StreamExt};
 use gpui::{
     KeyDownEvent, ListAlignment, ListOffset, ListState, Animation, AnimationExt, AnyElement, App, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
@@ -48,8 +48,9 @@ use edit_diff::EditDiff;
 use std::ops::Range;
 use std::rc::Rc;
 pub(crate) use agent::Agent;
+pub(crate) use claude_chat::worktrees;
 pub(crate) use cli_update::{CliUpdateEvent, installed_version, on_thread};
-pub(crate) use gemini_chat::{spawn_detached as spawn_detached_gemini, usage as gemini_usage};
+pub(crate) use gemini_chat::{spawn_detached as spawn_detached_gemini, split_archived, usage as gemini_usage};
 use agent::Session;
 use claude_manage::Page;
 use dialog::{DIALOG_COMMANDS, Dialog};
@@ -960,6 +961,9 @@ pub(crate) struct NewSession;
 /// config" in the VS Code extension).
 pub(crate) struct OpenClaudeSettings;
 
+/// Resume in the bar of a previewed session (see [`AgentView::preview_session`]).
+pub(crate) struct ResumePreview(pub(crate) SessionInfo);
+
 /// Ask the workspace to run this shell line in a new terminal.
 pub(crate) struct RunInTerminal(pub(crate) String);
 
@@ -973,6 +977,7 @@ impl EventEmitter<OpenFile> for AgentView {}
 impl EventEmitter<NewSession> for AgentView {}
 impl EventEmitter<OpenClaudeSettings> for AgentView {}
 impl EventEmitter<AccountChanged> for AgentView {}
+impl EventEmitter<ResumePreview> for AgentView {}
 impl EventEmitter<RunInTerminal> for AgentView {}
 impl EventEmitter<CliUpdateEvent> for AgentView {}
 
@@ -1107,6 +1112,13 @@ pub(crate) struct AgentView {
     model: Option<String>,
     mode: usize,
     title: Option<String>,
+    /// The saved session shown is only looked at: no process runs, and [`AgentView::render_preview_bar`] stands in for the
+    /// composer.
+    previewing: Option<SessionInfo>,
+    /// Codex: the session being resumed goes on with its own mode, not known yet.
+    keep_mode: bool,
+    /// Codex: there may be an answer nobody has seen; marked as read once this view is on screen.
+    unread: bool,
     account: Option<String>,
     /// The CLI has answered `initialize` (account status is known).
     initialized: bool,
@@ -1297,8 +1309,11 @@ impl AgentView {
             loading: false,
             status: None,
             model: None,
-            mode: saved["mode"].as_str().and_then(|m| agent.modes().iter().position(|x| x.0 == m)).unwrap_or(agent.default_mode()),
+            mode: saved_mode(agent, &saved),
             title: None,
+            previewing: None,
+            keep_mode: false,
+            unread: false,
             account: None,
             initialized: false,
             usage: Usage::default(),
@@ -1350,8 +1365,27 @@ impl AgentView {
         self.agent
     }
 
+    /// A new conversation starts with the user's last choices, not with the model and mode of the session that was
+    /// resumed in this tab.
+    fn use_saved_choices(&mut self) {
+        let saved = platform::config_dir().map(|d| load_choices(&d, self.agent.choices_file())).unwrap_or_default();
+        self.model_choice = saved["model"].as_str().map(str::to_string);
+        self.effort_choice = saved["effort"].as_str().map(str::to_string);
+        self.model = None;
+        self.mode = saved_mode(self.agent, &saved);
+    }
+
     fn modes(&self) -> &'static [Mode] {
-        self.agent.modes()
+        let modes = self.agent.modes();
+        match self.agent == Agent::Claude && !self.settings.claude_allow_bypass {
+            true => &modes[..modes.len() - 1],
+            false => modes,
+        }
+    }
+
+    /// The mode to start with; empty = the resumed session's own.
+    fn wanted_mode(&self) -> &'static str {
+        if self.keep_mode { "" } else { self.modes()[self.mode].0 }
     }
 
     fn remember(&self, key: &str, value: &str) {
@@ -1366,6 +1400,19 @@ impl AgentView {
     /// Full session title (not truncated like [`Self::title`]).
     pub(crate) fn session_title(&self) -> Option<&str> {
         self.title.as_deref()
+    }
+
+    /// Session `id` is open here, or only looked at.
+    pub(crate) fn shows_session(&self, id: &str) -> bool {
+        self.session_id() == Some(id) || self.previewing.as_ref().is_some_and(|p| p.id == id)
+    }
+
+    pub(crate) fn set_title(&mut self, title: String, cx: &mut Context<Self>) {
+        if let Some(info) = &mut self.previewing {
+            info.title = title.clone();
+        }
+        self.title = Some(title);
+        cx.notify();
     }
 
     pub(crate) fn is_busy(&self) -> bool {
@@ -1410,6 +1457,10 @@ impl AgentView {
 
     pub(crate) fn set_settings(&mut self, settings: &Settings, cx: &mut Context<Self>) {
         self.settings = settings.clone();
+        if self.mode >= self.modes().len() {
+            // No longer allowed.
+            self.set_mode(self.agent.default_mode(), cx);
+        }
         self.mono = settings.chat_code_font().to_string().into();
         self.chat_font = chat_font(settings);
         (self.text_scale, self.code_scale) = (text_scale(settings), code_scale(settings));
@@ -1484,7 +1535,7 @@ impl AgentView {
         let send = move |e| {
             let _ = tx.unbounded_send(e);
         };
-        let mode = self.modes()[self.mode].0.to_string();
+        let mode = self.wanted_mode().to_string();
         let model = self.model_choice.clone().filter(|m| m != "default");
         let spawned = match self.agent {
             Agent::Claude => self.spawn_claude(mode, model, send),
@@ -1578,6 +1629,7 @@ impl AgentView {
     }
 
     fn on_event(&mut self, event: Event) {
+        self.follow_task();
         // Claude tells which message it starts on; the rest of its queue is only shown if it stops.
         let whole = self.agent != Agent::Claude || matches!(event, Event::Exited { .. });
         let flush = whole && consumes_queue(&event, self.busy);
@@ -1608,6 +1660,7 @@ impl AgentView {
                 if let Some(i) = self.modes().iter().position(|m| m.0 == permission_mode) {
                     self.mode = i;
                 }
+                self.keep_mode = false;
             }
             Event::Status(status) => {
                 // A message queued while the agent was working can become a new turn after `result`.
@@ -1664,8 +1717,10 @@ impl AgentView {
             // Codex: the history of the resumed thread has fully arrived.
             Event::Other(v) if v["type"] == "history_loaded" => {
                 self.loading = false;
+                self.unread = true;
                 tasks::stop(&mut self.tasks, tasks::now_ms(), |_| true);
             }
+            Event::Other(v) if v["type"] == "unread" => self.unread = true,
             Event::Task(update) => {
                 // In a saved session only this tells that a new turn follows: a task that ended woke the agent.
                 self.sealed |= !self.busy && !update.is_working();
@@ -1779,6 +1834,76 @@ impl AgentView {
         self.status = None;
         self.last_reply = None;
         self.context = None;
+        self.previewing = None;
+    }
+
+    pub(crate) fn is_previewing(&self) -> bool {
+        self.previewing.is_some()
+    }
+
+    /// Show saved session `info` without going on with it, like Space in the CLI's session picker.
+    pub(crate) fn preview_session(&mut self, info: SessionInfo, cx: &mut Context<Self>) {
+        self.reset_chat();
+        self.generation += 1;
+        self.loading = true;
+        self.session = None;
+        self.session_id = None;
+        self.title = Some(info.title.clone());
+        match self.agent {
+            Agent::Claude => self.preview_claude(&info, cx),
+            Agent::Codex => self.preview_codex(&info, cx),
+            Agent::Gemini => self.preview_gemini(&info, cx),
+        }
+        self.previewing = Some(info);
+        cx.notify();
+    }
+
+    fn preview_loaded(&mut self, cx: &mut Context<Self>) {
+        self.loading = false;
+        self.parse_pending();
+        self.follow_end();
+        cx.notify();
+    }
+
+    /// What stands in for the composer while saved session `info` is only looked at.
+    fn render_preview_bar(&self, info: &SessionInfo, cx: &Context<Self>) -> Div {
+        let muted = self.color("descriptionForeground");
+        let facts = [Some("Preview".to_string()), Some(format!("last active {}", ago(info.modified))), info.branch.clone()];
+        let hover = self.color("button.hoverBackground");
+        div().flex().justify_center().px_4().pb_3().pt_1().child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .w_full()
+                .max_w(px(820.))
+                .px_3()
+                .py_2()
+                .rounded(px(10.))
+                .border_1()
+                .border_color(self.faint("widget.border", 0.6))
+                .child(icon(Icon::Preview, 15., muted))
+                .child(div().flex_1().min_w_0().truncate().text_size(self.fs(12.5)).text_color(muted).child(facts.into_iter().flatten().collect::<Vec<_>>().join(" \u{b7} ")))
+                .child(
+                    div()
+                        .id("preview-resume")
+                        .flex_none()
+                        .px_3()
+                        .py_1()
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .bg(self.color("button.background"))
+                        .hover(move |s| s.bg(hover))
+                        .text_size(self.fs(12.5))
+                        .text_color(self.color("button.foreground"))
+                        .child("Resume")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(info) = this.previewing.clone() {
+                                cx.emit(ResumePreview(info));
+                            }
+                        })),
+                ),
+        )
     }
 
     /// Answer an editor tool called by the agent (requested via a [`ToolCall`] event).
@@ -1816,6 +1941,8 @@ impl AgentView {
         if parent.is_none() {
             self.session_id = None;
             self.title = None;
+            // Nothing left to resume, so the CLI no longer knows which model this conversation was on.
+            self.model_choice = self.model_choice.take().or_else(|| self.model.clone());
         }
         self.resume_at = parent;
         self.last_reply = None;
@@ -1977,7 +2104,7 @@ impl AgentView {
             Action::History => self.toggle_menu(Menu::History, cx),
             // Rewind choice for the last message (other messages via the button on the message).
             Action::Rewind => match self.entries.iter().rposition(|e| matches!(e, Entry::User { uuid: Some(_), .. })) {
-                Some(i) if !self.busy => self.rewinding = Some(i),
+                Some(i) if !self.busy && self.previewing.is_none() => self.rewinding = Some(i),
                 _ => self.entries.push(Entry::Notice("Nothing to rewind yet.".into())),
             },
             Action::Export => self.export(cx),
@@ -2138,20 +2265,25 @@ impl AgentView {
         let history = match self.agent {
             Agent::Claude => {
                 let root = self.cwd.clone();
-                cx.background_executor().spawn(async move { anyhow::Ok(claude::list_sessions(&root, MAX_HISTORY)) }).boxed()
+                let list = move || {
+                    let worktrees: Vec<_> = claude_chat::worktrees(&root).into_iter().map(|w| w.path).collect();
+                    claude::list_sessions(&root, &worktrees, Scope::Project)
+                };
+                cx.background_executor().spawn(async move { anyhow::Ok(list()) }).boxed()
             }
             // Codex history is read via the running process (`thread/list`).
             Agent::Codex => match self.codex() {
-                Some(s) => s.list_sessions(MAX_HISTORY),
+                Some(s) => s.list_sessions(),
                 None => return,
             },
             Agent::Gemini => match self.gemini() {
-                Some(s) => s.list_sessions(MAX_HISTORY),
+                Some(s) => gemini_chat::split_archived(s.list_sessions(false)).map(|lists| Ok(lists?.0)).boxed(),
                 None => return,
             },
         };
         cx.spawn(async move |this, cx| {
-            let Ok(history) = history.await else { return };
+            let Ok(mut history) = history.await else { return };
+            history.truncate(MAX_HISTORY);
             this.update(cx, |this, cx| {
                 this.history = history;
                 cx.notify();
@@ -2164,6 +2296,10 @@ impl AgentView {
     pub(crate) fn clear_session(&mut self, cx: &mut Context<Self>) {
         self.session_id = None;
         self.title = None;
+        self.keep_mode = false;
+        if self.agent != Agent::Gemini {
+            self.use_saved_choices();
+        }
         self.reset_chat();
         self.switch_thread(None, cx);
         // The start screen appears again; the conversation just left is included in its list.
@@ -2175,7 +2311,7 @@ impl AgentView {
     /// are restarted (`resume` = `session_id`).
     fn switch_thread(&mut self, resume: Option<String>, cx: &mut Context<Self>) {
         let request = match &self.session {
-            Some(agent::Session::Codex(s)) => s.open_thread(resume),
+            Some(agent::Session::Codex(s)) => s.open_thread(resume, self.wanted_mode(), self.model_choice.clone().filter(|m| m != "default"), self.effort_choice.clone()),
             Some(agent::Session::Gemini(s)) => s.open_session(resume),
             _ => {
                 self.session = None;
@@ -2184,14 +2320,18 @@ impl AgentView {
         };
         let name = self.agent.name();
         cx.spawn(async move |this, cx| {
-            if let Err(e) = request.await {
-                this.update(cx, |this, cx| {
-                    this.loading = false;
-                    this.entries.push(Entry::Error(format!("{name} did not start: {e}")));
-                    cx.notify();
-                })
-                .ok();
-            }
+            let result = request.await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => this.refresh_effort(cx),
+                    Err(e) => {
+                        this.loading = false;
+                        this.entries.push(Entry::Error(format!("{name} did not start: {e}")));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
         })
         .detach();
     }
@@ -2325,9 +2465,13 @@ impl AgentView {
 
     fn set_mode(&mut self, mode: usize, cx: &mut Context<Self>) {
         self.mode = mode;
+        self.keep_mode = false;
         self.menu = None;
         let value = self.modes()[mode].0;
-        self.remember("mode", value);
+        // Chosen again every time.
+        if value != claude_chat::BYPASS {
+            self.remember("mode", value);
+        }
         if let Some(session) = &self.session {
             let request = session.set_mode(value);
             cx.spawn(async move |this, cx| {
@@ -4156,7 +4300,7 @@ impl AgentView {
         let p = self.palette();
         match entry {
             Entry::User { text, files, context, images, uuid } => {
-                let rewind = index.filter(|_| uuid.is_some() && !self.busy && self.agent.supports(Action::Rewind)).map(|i| self.render_rewind(i, cx));
+                let rewind = index.filter(|_| uuid.is_some() && !self.busy && self.previewing.is_none() && self.agent.supports(Action::Rewind)).map(|i| self.render_rewind(i, cx));
                 let (button, options) = rewind.map_or((None, None), |(b, o)| (Some(b), o));
                 // A box as wide as the chat column with an accent tint, text on the left (like the VS Code extension).
                 let bubble = div()
@@ -6127,6 +6271,12 @@ impl Render for AgentView {
         if let Some(handle) = self.focus_next.take() {
             window.focus(&handle, cx);
         }
+        if self.unread && self.previewing.is_none() && window.is_window_active() {
+            self.unread = false;
+            if let (Some(agent::Session::Codex(session)), Some(id)) = (&self.session, &self.session_id) {
+                session.mark_read(id);
+            }
+        }
         if !cx.has_active_drag() {
             self.drag_over = None;
         }
@@ -6314,7 +6464,10 @@ impl Render for AgentView {
                     .child(self.transcript.clone().cached(gpui::StyleRefinement::default().flex_1().min_h_0()))
                     .children(sheet)
                     .children(self.render_cli_notice(cx))
-                    .child(self.render_composer(window, cx)),
+                    .child(match &self.previewing {
+                        Some(info) => self.render_preview_bar(info, cx).into_any_element(),
+                        None => self.render_composer(window, cx),
+                    }),
             )
             .children(column)
             .children(self.dialog.as_ref().map(|d| self.render_dialog(d, None, cx)))
@@ -6704,10 +6857,15 @@ fn context_usage(agent: Agent, tokens: u64, window: Option<u64>) -> (String, Str
 }
 
 /// The user's last choices in the composer (`mode`, `model`, `effort`, ...) are saved in `<dir>/<file>`
-/// (one file per agent, [`Agent::choices_file`]) and reused by the next tabs: new chats
-/// as well as reopened old sessions. An empty object if missing or corrupt.
+/// (one file per agent, [`Agent::choices_file`]) and reused by the next new chats,
+/// and by reopened old sessions except in Claude (they keep their own model and mode). An empty object if missing or corrupt.
 fn load_choices(dir: &Path, file: &str) -> Value {
     std::fs::read(dir.join(file)).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}))
+}
+
+/// Index of the mode in `saved` choices ([`load_choices`]), or the agent's default.
+fn saved_mode(agent: Agent, saved: &Value) -> usize {
+    saved["mode"].as_str().and_then(|m| agent.modes().iter().position(|x| x.0 == m && m != claude_chat::BYPASS)).unwrap_or(agent.default_mode())
 }
 
 /// Save one choice; other keys are left alone (they may be written by other tabs/windows).
@@ -7081,7 +7239,6 @@ fn clip_lines_to(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
-    #[test]
     fn only_the_newest_auto_opened_tool_stays_open() {
         let tool = |id: &str, name: &str| Tool::new(id.into(), name.into(), json!({}), None);
         let (mut touched, read) = (tool("b", "Bash"), tool("r", "Read"));
@@ -7092,6 +7249,7 @@ mod tests {
         assert_eq!(open, [false, true, false, false], "the one opened by the user stays; Read is closed anyway");
     }
 
+    #[test]
     fn chat_font_settings_scale_from_defaults() {
         let mut s = Settings::default();
         assert_eq!((text_scale(&s), code_scale(&s)), (1., 1.), "default = old look");

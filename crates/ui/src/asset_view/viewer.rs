@@ -1,13 +1,14 @@
 //! Image tab (also the SVG preview): the picture fills the tab and is looked at through a [`Camera`] that zooms and
 //! pans smoothly. Pan with the mouse (hold Space, the middle button, or just drag), the wheel, two fingers or the arrow keys;
 //! while part of the picture is out of view a small map shows where you are. One slim bar holds the facts and zoom.
+//! With the color picker on (I) a loupe follows the mouse and a click copies the color under it.
 
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, Bounds, BorderStyle, Context, CursorStyle, Div, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PinchEvent, Pixels, Point,
+    AnyElement, Bounds, BorderStyle, ClipboardItem, Context, CursorStyle, Div, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PinchEvent, Pixels, Point,
     RenderImage, Rgba, ScrollDelta, ScrollEvent, Stateful, Window, canvas, div, point, prelude::*, px, size,
 };
 
@@ -30,6 +31,53 @@ const NOTCH: f32 = 0.05;
 const MAP: (f32, f32) = (156., 112.);
 /// Pixels drawn one by one at most; above it the GPU's smoothing is used.
 const MAX_CRISP: usize = 40_000;
+/// Loupe of the color picker: pixels per side (odd, one is in the middle), their size, and the height of the code below.
+const LOUPE: usize = 11;
+const LOUPE_CELL: f32 = 10.;
+const LOUPE_TEXT: f32 = 26.;
+
+/// Color picker: while it is on, a click takes the color under the mouse instead of moving the picture.
+#[derive(Default)]
+pub(super) struct Picker {
+    on: bool,
+    /// Last color taken (RGBA).
+    color: Option<[u8; 4]>,
+    /// How it was copied last, and the next one will be.
+    format: Format,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Format {
+    #[default]
+    Hex,
+    Rgb,
+    Hsl,
+}
+
+impl Format {
+    const ALL: [Self; 3] = [Self::Hex, Self::Rgb, Self::Hsl];
+
+    /// `color` (RGBA) the way CSS writes it.
+    fn text(self, [r, g, b, a]: [u8; 4]) -> String {
+        let alpha = (f32::from(a) / 2.55).round() / 100.;
+        match self {
+            Self::Hex if a == 255 => format!("#{r:02X}{g:02X}{b:02X}"),
+            Self::Hex => format!("#{r:02X}{g:02X}{b:02X}{a:02X}"),
+            Self::Rgb if a == 255 => format!("rgb({r}, {g}, {b})"),
+            Self::Rgb => format!("rgba({r}, {g}, {b}, {alpha})"),
+            Self::Hsl => {
+                let c = Hsla::from(to_color([r, g, b, a]));
+                let (h, s, l) = ((c.h * 360.).round() % 360., (c.s * 100.).round(), (c.l * 100.).round());
+                if a == 255 { format!("hsl({h}, {s}%, {l}%)") } else { format!("hsla({h}, {s}%, {l}%, {alpha})") }
+            }
+        }
+    }
+}
+
+fn to_color(rgba: [u8; 4]) -> Rgba {
+    let [r, g, b, a] = rgba.map(|v| f32::from(v) / 255.);
+    Rgba { r, g, b, a }
+}
 
 /// The scale is animated as its logarithm (every step looks equally large), in units fine enough for `Glide` to
 /// come to rest without a visible jump.
@@ -276,6 +324,13 @@ impl Camera {
         (x >= 0. && y >= 0. && x < self.dims.0 && y < self.dims.1).then_some((x as u32, y as u32))
     }
 
+    /// Where a window position is on the picture, as fractions of its size.
+    fn fraction(&self, p: Point<Pixels>) -> Option<(f32, f32)> {
+        let (at, (w, h)) = (self.local(p), self.len());
+        let (x, y) = ((at.x - self.offset.x) / w, (at.y - self.offset.y) / h);
+        ((0. ..1.).contains(&x) && (0. ..1.).contains(&y)).then_some((x, y))
+    }
+
     /// Bring the point at fraction `fx`, `fy` of the picture to the middle.
     fn look_at(&mut self, fx: f32, fy: f32) {
         let ((w, h), middle) = (self.len(), self.center());
@@ -373,7 +428,7 @@ impl AssetView {
         let bar = self.image_bar(image.as_ref(), alpha, cx);
         let stage = div().id("asset-image").relative().flex_1().min_h_0().w_full().overflow_hidden();
         let stage = match (image, self.native) {
-            (Some(image), Some(dims)) => self.stage_events(stage, cx).child(self.picture_canvas(image.clone(), dims, alpha, reduce, cx)).children(self.map(image, dims, cx)),
+            (Some(image), Some(dims)) => self.stage_events(stage, cx).child(self.picture_canvas(image.clone(), dims, alpha, reduce, cx)).children(self.map(image.clone(), dims, cx)).children(self.loupe(image, alpha)).children(self.picker_card(cx)),
             // Only seen for files that take a while (large photos, camera RAW).
             _ => stage.flex().items_center().justify_center().text_color(self.color("descriptionForeground")).child(super::enter(
                 div().child(format!("Decoding {}…", self.file_name())),
@@ -411,6 +466,9 @@ impl AssetView {
     fn stage_events(&self, stage: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
         let press = |this: &mut Self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>| {
             window.focus(&this.focus, cx);
+            if this.picker.on && e.button == MouseButton::Left && !this.space {
+                return this.pick(e.position, cx);
+            }
             let mut camera = this.camera.borrow_mut();
             let at = camera.local(e.position);
             if e.button == MouseButton::Left && e.click_count == 2 && !this.space {
@@ -430,7 +488,7 @@ impl AssetView {
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
                 let before = this.mouse.replace(e.position);
                 let camera = this.camera.borrow();
-                if before.and_then(|p| camera.pixel(p)) != camera.pixel(e.position) {
+                if this.picker.on || before.and_then(|p| camera.pixel(p)) != camera.pixel(e.position) {
                     cx.notify();
                 }
             }))
@@ -473,7 +531,7 @@ impl AssetView {
     fn picture_canvas(&self, image: Arc<RenderImage>, dims: (f32, f32), alpha: bool, reduce: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
         let camera = self.camera.clone();
         let (opacity, shown, space) = (camera.borrow().appear.value(), camera.borrow().scale(), self.space);
-        let (backdrop, vector) = (self.backdrop, self.svg.is_some());
+        let (backdrop, vector, picking) = (self.backdrop, self.svg.is_some(), self.picker.on);
         let (base, alt, border) = (self.color("editorWidget.background"), self.color("scrollbarSlider.background"), self.color("widget.border"));
         let view = cx.entity().downgrade();
         let map = self.map_bounds.clone();
@@ -505,6 +563,8 @@ impl AssetView {
                     window.set_window_cursor_style(CursorStyle::ClosedHand);
                 } else if space && cam.overflows() {
                     window.set_cursor_style(CursorStyle::OpenHand, &hitbox);
+                } else if picking {
+                    window.set_cursor_style(CursorStyle::Crosshair, &hitbox);
                 }
                 // Not `on_pinch`: that one ignores pinches from a key press (Space, 0, 1) until the mouse moves.
                 let pinched = view.clone();
@@ -623,6 +683,118 @@ impl AssetView {
         Some(map.into_any_element())
     }
 
+    /// Turn the color picker on or off.
+    fn toggle_picker(&mut self, cx: &mut Context<Self>) {
+        self.picker.on = !self.picker.on;
+        cx.notify();
+    }
+
+    /// Take the color at a window position and copy it.
+    fn pick(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let at = self.camera.borrow().fraction(position);
+        let image = self.animation.as_ref().and_then(|a| a.frame.as_ref()).or(self.shown.as_ref());
+        let color = at.zip(image).and_then(|(at, image)| rgba_at(image, texel(image, at)));
+        if color.is_some() {
+            self.picker.color = color;
+            self.copy_color(self.picker.format, cx);
+        }
+    }
+
+    fn copy_color(&mut self, format: Format, cx: &mut Context<Self>) {
+        let Some(color) = self.picker.color else { return };
+        self.picker.format = format;
+        cx.write_to_clipboard(ClipboardItem::new_string(format.text(color)));
+        cx.notify();
+    }
+
+    /// The pixels around the mouse, enlarged, with the code of the one a click takes.
+    fn loupe(&self, image: Arc<RenderImage>, alpha: bool) -> Option<Div> {
+        let mouse = self.mouse.filter(|_| self.picker.on && !self.space)?;
+        let camera = self.camera.borrow();
+        if camera.drag.is_some() {
+            return None;
+        }
+        let (x, y) = texel(&image, camera.fraction(mouse)?);
+        let color = rgba_at(&image, (x, y))?;
+        let side = LOUPE as f32 * LOUPE_CELL;
+        // Beside the mouse, on the other side of it where there is no room.
+        let place = |at: f32, len: f32, area: f32| if at + 18. + len > area { (at - 18. - len).max(0.) } else { at + 18. };
+        let at = camera.local(mouse);
+        let (left, top) = (place(at.x, side + 2., camera.area.0), place(at.y, side + LOUPE_TEXT + 2., camera.area.1));
+        let (base, alt, border) = (self.color("editorWidget.background"), self.color("scrollbarSlider.background"), self.color("widget.border"));
+        let backdrop = self.backdrop;
+        let grid = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                if alpha {
+                    paint_backdrop(bounds, backdrop, base, alt, window);
+                }
+                // Edges on whole screen pixels, so neighbors touch without gaps.
+                let dpr = window.scale_factor();
+                let edge = |from: Pixels, i: usize| px(((f32::from(from) + i as f32 * LOUPE_CELL) * dpr).round() / dpr);
+                let cell = |i: usize, j: usize| {
+                    let (x, y) = (bounds.origin.x, bounds.origin.y);
+                    Bounds::from_corners(point(edge(x, i), edge(y, j)), point(edge(x, i + 1), edge(y, j + 1)))
+                };
+                for (i, j) in (0..LOUPE * LOUPE).map(|n| (n % LOUPE, n / LOUPE)) {
+                    let near = |at: usize, i: usize| (at + i).checked_sub(LOUPE / 2);
+                    // Nothing beyond the edges of the picture.
+                    let color = near(x, i).zip(near(y, j)).and_then(|at| rgba_at(&image, at)).map_or(base, |c| to_color(c).into());
+                    window.paint_quad(gpui::fill(cell(i, j), color));
+                }
+                // Two outlines: one of them shows on any color.
+                let middle = cell(LOUPE / 2, LOUPE / 2);
+                window.paint_quad(gpui::outline(middle.dilate(px(1.)), gpui::white(), BorderStyle::Solid));
+                window.paint_quad(gpui::outline(middle.dilate(px(2.)), gpui::black(), BorderStyle::Solid));
+            },
+        );
+        let text = div().h(px(LOUPE_TEXT)).flex().items_center().justify_center().text_size(px(12.)).child(Format::Hex.text(color));
+        Some(div().absolute().left(px(left)).top(px(top)).border_1().border_color(border).bg(base).shadow_md().child(grid.w(px(side)).h(px(side))).child(text))
+    }
+
+    /// Card in the corner while the color picker is on: the color taken last, a click on a notation copies it.
+    fn picker_card(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        if !self.picker.on {
+            return None;
+        }
+        let (muted, border, hover) = (self.color("descriptionForeground"), self.color("widget.border"), self.color("toolbar.hoverBackground"));
+        let card = div()
+            .id("asset-picker")
+            .occlude()
+            .absolute()
+            .top(px(12.))
+            .right(px(12.))
+            .p(px(6.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(border)
+            .bg(self.color("editorWidget.background"))
+            .shadow_md()
+            .text_size(px(12.));
+        let Some(color) = self.picker.color else {
+            return Some(card.px(px(10.)).text_color(muted).child("Click the image to copy a color").into_any_element());
+        };
+        let rows = Format::ALL.into_iter().enumerate().map(|(i, format)| {
+            div()
+                .id(("asset-color", i))
+                .h(px(24.))
+                .px(px(6.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .rounded(px(5.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .tooltip(self.tip("Copy"))
+                .child(div().flex_1().whitespace_nowrap().child(format.text(color)))
+                // The one that was copied.
+                .child(if self.picker.format == format { icon(Icon::Check, 14., self.color("focusBorder")) } else { icon(Icon::Copy, 14., muted) })
+                .on_click(cx.listener(move |this, _, _, cx| this.copy_color(format, cx)))
+        });
+        let swatch = div().h(px(32.)).mb(px(4.)).rounded(px(5.)).border_1().border_color(border).bg(to_color(color));
+        Some(card.w(px(208.)).child(swatch).children(rows).into_any_element())
+    }
+
     /// Slim bar under the picture: what it is and the pixel under the mouse, then how it is shown.
     fn image_bar(&self, image: Option<&Arc<RenderImage>>, alpha: bool, cx: &Context<Self>) -> Div {
         let (muted, fg) = (self.color("descriptionForeground"), self.color("editor.foreground"));
@@ -698,8 +870,19 @@ impl AssetView {
                     .when(width >= 520., |d| d.children(facts.into_iter().map(|f| div().flex_none().child(f))))
                     .children(pixel),
             )
+            .child(
+                self.icon_button("asset-pick", Icon::Pipette, "Pick a Color (I)")
+                    .size(px(24.))
+                    .rounded(px(5.))
+                    .when(self.picker.on, |d| d.bg(self.color("toolbar.activeBackground")))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        window.focus(&this.focus, cx);
+                        this.toggle_picker(cx);
+                    })),
+            )
             // Only pictures with see-through parts have a background to choose.
-            .when(alpha, |d| d.child(self.backdrop_picker(cx)).child(self.divider()))
+            .when(alpha, |d| d.child(self.backdrop_picker(cx)))
+            .child(self.divider())
             .child(step("asset-zoom-out", Icon::Minus, &format!("Zoom Out (−, {wheel}Scroll)"), false))
             .when(width >= 420., |d| d.child(self.zoom_slider(slider_at(scale), cx)))
             .child(step("asset-zoom-in", Icon::Plus, &format!("Zoom In (+, {wheel}Scroll)"), true))
@@ -758,6 +941,8 @@ impl AssetView {
         const STEP: f32 = 80.;
         match e.keystroke.key.as_str() {
             "space" => self.space = true,
+            "i" => self.toggle_picker(cx),
+            "escape" if self.picker.on => self.toggle_picker(cx),
             "+" | "=" => self.zoom_step(true, cx),
             "-" | "_" => self.zoom_step(false, cx),
             "0" => self.camera.borrow_mut().zoom_to(None, None),
@@ -781,15 +966,28 @@ fn look_from_map(camera: &mut Camera, map: Bounds<Pixels>, at: Point<Pixels>) {
     camera.look_at(fraction(at.x, map.origin.x, map.size.width), fraction(at.y, map.origin.y, map.size.height));
 }
 
+/// Pixel of `image` at a fraction of its size.
+fn texel(image: &RenderImage, at: (f32, f32)) -> (usize, usize) {
+    let size = image.size(0);
+    let pixel = |at: f32, len: i32| ((at * len as f32) as usize).min((len as usize).saturating_sub(1));
+    (pixel(at.0, size.width.0), pixel(at.1, size.height.0))
+}
+
+/// RGBA of a pixel of `image`; `None` outside it.
+fn rgba_at(image: &RenderImage, (x, y): (usize, usize)) -> Option<[u8; 4]> {
+    let w = image.size(0).width.0 as usize;
+    if x >= w {
+        return None;
+    }
+    let i = (y * w + x) * 4;
+    let [b, g, r, a] = *image.as_bytes(0)?.get(i..i + 4)?.first_chunk::<4>()?;
+    Some([r, g, b, a])
+}
+
 /// Color of picture pixel `x`, `y` and its hex code; `image` may be smaller than the picture (`MAX_SIDE`).
 fn pixel_color(image: &RenderImage, dims: (f32, f32), x: u32, y: u32) -> Option<(Rgba, String)> {
-    let (w, h) = (image.size(0).width.0 as usize, image.size(0).height.0 as usize);
-    let at = |v: u32, dim: f32, len: usize| ((v as f32 + 0.5) / dim * len as f32) as usize;
-    let i = (at(y, dims.1, h).min(h.checked_sub(1)?) * w + at(x, dims.0, w).min(w.checked_sub(1)?)) * 4;
-    let [b, g, r, a] = *image.as_bytes(0)?.get(i..i + 4)?.first_chunk::<4>()?;
-    let c = |v: u8| f32::from(v) / 255.;
-    let hex = if a == 255 { format!("#{r:02X}{g:02X}{b:02X}") } else { format!("#{r:02X}{g:02X}{b:02X}{a:02X}") };
-    Some((Rgba { r: c(r), g: c(g), b: c(b), a: c(a) }, hex))
+    let color = rgba_at(image, texel(image, ((x as f32 + 0.5) / dims.0, (y as f32 + 0.5) / dims.1)))?;
+    Some((to_color(color), Format::Hex.text(color)))
 }
 
 #[cfg(test)]
@@ -933,5 +1131,27 @@ mod tests {
         assert_eq!((hex((3., 2.), 2, 0), hex((3., 2.), 0, 1), hex((3., 2.), 2, 1)), ("#0000FF".into(), "#00000000".into(), "#FF0000".into()));
         // The picture was scaled down to a third.
         assert_eq!(hex((9., 6.), 8, 1), "#0000FF");
+        // Around the edges the loupe finds nothing, not the pixel on the other side.
+        assert_eq!((rgba_at(&image, (2, 0)), rgba_at(&image, (3, 0)), rgba_at(&image, (0, 2))), (Some([0, 0, 255, 255]), None, None));
+        assert_eq!((texel(&image, (0., 0.)), texel(&image, (0.99, 0.99))), ((0, 0), (2, 1)));
+    }
+
+    #[test]
+    fn the_picker_finds_the_pixel_under_the_mouse() {
+        let mut camera = Camera::default();
+        rest(&mut camera, (100., 50.));
+        camera.zoom_to(Some(4.), None);
+        rest(&mut camera, (100., 50.));
+        let corner = camera.picture().origin;
+        assert_eq!(camera.fraction(corner + point(px(200.), px(50.))), Some((0.5, 0.25)));
+        assert_eq!((camera.fraction(corner - point(px(1.), px(0.))), camera.fraction(corner + point(px(401.), px(10.)))), (None, None));
+    }
+
+    #[test]
+    fn colors_are_written_like_css() {
+        let all = |c| Format::ALL.map(|f| f.text(c));
+        assert_eq!(all([69, 85, 108, 255]), ["#45556C", "rgb(69, 85, 108)", "hsl(215, 22%, 35%)"]);
+        assert_eq!(all([255, 0, 0, 128]), ["#FF000080", "rgba(255, 0, 0, 0.5)", "hsla(0, 100%, 50%, 0.5)"]);
+        assert_eq!(all([255, 255, 255, 255])[2], "hsl(0, 0%, 100%)");
     }
 }

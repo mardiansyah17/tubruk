@@ -33,7 +33,7 @@ use serde_json::{Value, json};
 pub mod cli;
 mod history;
 mod tasks;
-pub use history::{archive_session, config_dir, delete_session, list_archived_sessions, list_sessions, load_session, load_subagent, parent_uuid, sessions_dir};
+pub use history::{Conversation, archive_session, config_dir, delete_session, list_archived_sessions, list_sessions, load_session, load_subagent, parent_uuid, rename_session, sessions_dir, worktree_of};
 
 /// Name of the editor's MCP server ("SDK MCP server": runs in the editor process, its messages go via
 /// the `mcp_message` control request). Its tools appear to Claude as `mcp__tubruk__<name>`.
@@ -50,6 +50,8 @@ pub struct Options {
     pub effort: Option<String>,
     /// `default`, `acceptEdits`, `auto`, `plan`, `bypassPermissions`, ...
     pub permission_mode: Option<String>,
+    /// The session may be switched to `bypassPermissions`.
+    pub allow_bypass: bool,
     /// Id of the session being resumed.
     pub resume: Option<String>,
     /// With `resume`: continue only up to the transcript entry with this `uuid` (conversation
@@ -88,6 +90,9 @@ pub fn args(options: &Options) -> Vec<String> {
     }
     if resume_at.is_some() {
         args.push("--fork-session".into());
+    }
+    if options.allow_bypass {
+        args.push("--allow-dangerously-skip-permissions".into());
     }
     args
 }

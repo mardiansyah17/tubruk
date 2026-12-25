@@ -53,6 +53,8 @@ pub(super) enum Target {
     Extension(extension::Extension),
     /// Session in the Claude Code / Codex "Sessions" list.
     ClaudeSession(crate::agent_view::Agent, String),
+    /// Filter button of a "Sessions" list.
+    SessionFilter(crate::agent_view::Agent),
     /// Call/type hierarchy tree node (row index).
     Hierarchy(usize),
     /// Activity bar, and the icon that was clicked.
@@ -201,6 +203,7 @@ impl Workspace {
             })],
             Target::Extension(ext) => self.extension_menu(ext),
             Target::ClaudeSession(agent, id) => self.session_menu(*agent, id),
+            Target::SessionFilter(agent) => self.session_filter_menu(*agent),
             Target::Hierarchy(i) => self.hierarchy_menu(*i),
             Target::Breadcrumbs(pane, path) => self.breadcrumb_menu(*pane, path.as_deref()),
             Target::ActivityBar(on) => self.activity_menu(*on),

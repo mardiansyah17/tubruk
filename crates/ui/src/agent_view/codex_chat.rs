@@ -1,13 +1,15 @@
 //! The Codex-specific part of the chat tab (crate `codex`): work mode, the `codex app-server` process,
 //! threads (resume, rewind), special turns (review, compact), and ChatGPT login.
 
+use futures::channel::mpsc::UnboundedReceiver;
 use futures::future::BoxFuture;
+use futures::{FutureExt, StreamExt};
 use gpui::Context;
 use serde_json::Value;
 
 use agent_protocol::{Event, SessionInfo};
 
-use super::agent::Session;
+use super::agent::{Agent, Session};
 use super::{AccountChanged, AgentView, Entry, Mode, editor_tools};
 use crate::icons::Icon;
 
@@ -43,8 +45,58 @@ impl AgentView {
     pub(super) fn resume_in_process(&mut self, info: SessionInfo, cx: &mut Context<Self>) {
         self.session_id = Some(info.id.clone());
         self.title = Some(info.title);
+        if self.agent == Agent::Codex {
+            // Like the CLI, the thread goes on with its own model, effort and permissions.
+            self.keep_mode = true;
+            (self.model_choice, self.model, self.effort_choice) = (None, None, None);
+        }
         self.switch_thread(Some(info.id), cx);
         cx.notify();
+    }
+
+    /// Contents of saved thread `info`, for [`AgentView::preview_session`]: read by a process that doesn't resume it.
+    pub(super) fn preview_codex(&mut self, info: &SessionInfo, cx: &mut Context<Self>) {
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let options = codex::Options { cwd: self.cwd.clone(), detached: true, ..Default::default() };
+        let spawned = codex::Session::spawn(self.agent.program(), &options, move |e| drop(tx.unbounded_send(e)));
+        // Requests wait until it is initialized; a failure comes as an event.
+        let spawned = spawned.map(|(session, _)| (session.preview(&info.id), session).1).map(|session| (session, futures::future::ready(Ok(())).boxed()));
+        self.preview_events(spawned, rx, cx);
+    }
+
+    /// Show the conversation the just started process `spawned` sends to `rx`, then stop it. Its future tells what went wrong.
+    pub(super) fn preview_events<S: 'static>(&mut self, spawned: std::io::Result<(S, BoxFuture<'static, anyhow::Result<()>>)>, mut rx: UnboundedReceiver<Event>, cx: &mut Context<Self>) {
+        let (session, outcome) = match spawned {
+            Ok(spawned) => spawned,
+            Err(e) => {
+                self.entries.push(Entry::Error(format!("Could not load this session: {e}")));
+                return self.preview_loaded(cx);
+            }
+        };
+        let generation = self.generation;
+        cx.spawn(async move |this, cx| {
+            let mut events = Vec::new();
+            while let Some(event) = rx.next().await {
+                let end = matches!(&event, Event::Other(v) if v["type"] == "history_loaded") || matches!(event, Event::Exited { .. });
+                events.push(event);
+                if end {
+                    break;
+                }
+            }
+            let outcome = outcome.await;
+            drop(session);
+            this.update(cx, |this, cx| {
+                if this.generation == generation {
+                    events.into_iter().for_each(|e| this.on_event(e));
+                    if let Err(e) = outcome {
+                        this.entries.push(Entry::Error(format!("Could not load this session: {e}")));
+                    }
+                    this.preview_loaded(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Codex rewind: the turn of message `index` (uuid = turn id) and everything after it are dropped from the thread;

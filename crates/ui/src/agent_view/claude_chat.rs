@@ -2,6 +2,8 @@
 //! transcripts on disk, rewind with file checkpoints, and thinking. The management page (account,
 //! permissions, hooks, plugins) lives in `claude_manage.rs`.
 
+use std::path::Path;
+
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use gpui::Context;
@@ -19,7 +21,16 @@ pub(super) const MODES: &[Mode] = &[
     ("acceptEdits", "Accept edits", "Edits and deletes project files without asking", Icon::Code),
     ("plan", "Plan", "Explores and presents a plan before editing", Icon::FileText),
     ("auto", "Auto", "Runs what it judges lower-risk, blocks the rest, rarely asks", Icon::Zap),
+    // Last: left out unless `claudeCode.allowDangerouslySkipPermissions` is on.
+    (BYPASS, "Bypass permissions", "Runs even dangerous commands without asking", Icon::Warning),
 ];
+
+pub(super) const BYPASS: &str = "bypassPermissions";
+
+/// All worktrees of the Git repository that has `cwd` (none outside of one). Runs Git: not for the UI thread.
+pub(crate) fn worktrees(cwd: &Path) -> Vec<git::Worktree> {
+    git::Repo::discover(cwd).and_then(|r| r.worktrees().ok()).unwrap_or_default()
+}
 
 impl AgentView {
     /// The `claude` process for this tab (see [`AgentView::start`]).
@@ -27,6 +38,7 @@ impl AgentView {
         let options = claude::Options {
             cwd: self.cwd.clone(),
             permission_mode: Some(mode),
+            allow_bypass: self.settings.claude_allow_bypass,
             resume: self.session_id.clone(),
             resume_at: self.resume_at.take(),
             model,
@@ -41,13 +53,18 @@ impl AgentView {
         cx.notify();
         let (cwd, id) = (self.cwd.clone(), info.id.clone());
         cx.spawn(async move |this, cx| {
-            let events = cx.background_executor().spawn(async move { claude::load_session(&cwd, &id) }).await;
+            let conversation = cx.background_executor().spawn(async move { claude::load_session(&cwd, &id) }).await;
             this.update(cx, |this, cx| {
                 // Opened from the middle of a chat: the displayed conversation is replaced (still kept in history).
                 this.reset_chat();
                 this.loading = false;
-                match events {
-                    Ok(events) => events.into_iter().for_each(|e| this.on_event(e)),
+                match conversation {
+                    Ok(c) => {
+                        // Like the CLI, the session goes on in its own permission mode (its last event) and on its own
+                        // model: the CLI picks that one up by itself, unless it is told which model to use.
+                        c.events.into_iter().for_each(|e| this.on_event(e));
+                        (this.model_choice, this.model) = (None, c.model);
+                    }
                     Err(e) => this.entries.push(Entry::Error(format!("Could not load this session: {e}"))),
                 }
                 this.parse_pending();
@@ -63,6 +80,34 @@ impl AgentView {
             .ok();
         })
         .detach();
+    }
+
+    /// Contents of saved session `info`, for [`AgentView::preview_session`].
+    pub(super) fn preview_claude(&mut self, info: &SessionInfo, cx: &mut Context<Self>) {
+        let (cwd, id, generation) = (self.cwd.clone(), info.id.clone(), self.generation);
+        cx.spawn(async move |this, cx| {
+            let conversation = cx.background_executor().spawn(async move { claude::load_session(&cwd, &id) }).await;
+            this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                let mode = this.mode;
+                match conversation {
+                    Ok(c) => c.events.into_iter().for_each(|e| this.on_event(e)),
+                    Err(e) => this.entries.push(Entry::Error(format!("Could not load this session: {e}"))),
+                }
+                this.mode = mode;
+                this.preview_loaded(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Name this conversation `name`: the running CLI writes it to the transcript and keeps it. `None` without a process.
+    pub(crate) fn rename_running(&self, name: &str) -> Option<BoxFuture<'static, anyhow::Result<Value>>> {
+        let (session, id) = (self.session.as_ref().and_then(Session::claude)?, self.session_id.as_ref()?);
+        Some(session.request("rename_session", serde_json::json!({"title": name, "source": "host", "session_id": id})).boxed())
     }
 
     /// "Send now" on queued message `uuid`: take it out of the CLI's queue, then send it again without

@@ -365,6 +365,9 @@ pub struct Settings {
     /// Where Claude Code opens: `"panel"` = editor tab, `"sidebar"` = right side bar.
     #[serde(rename = "claudeCode.preferredLocation")]
     pub claude_location: String,
+    /// Offer the "Bypass permissions" mode of Claude Code.
+    #[serde(rename = "claudeCode.allowDangerouslySkipPermissions")]
+    pub claude_allow_bypass: bool,
     /// Not a VS Code setting: a mascot walking along the top edge of the Claude Code input.
     #[serde(rename = "tubruk.claudeCode.mascot")]
     pub claude_mascot: bool,
@@ -791,6 +794,7 @@ impl Default for Settings {
             chat_editor_font_size: 12.5,
             disabled_extensions: Vec::new(),
             claude_location: "panel".into(),
+            claude_allow_bypass: false,
             codex_location: "panel".into(),
             gemini_location: "panel".into(),
             other: serde_json::Map::new(),
@@ -1166,6 +1170,7 @@ pub fn schema() -> Vec<SettingSpec> {
             ("panel", "Open Claude Code as an editor tab."),
             ("sidebar", "Open Claude Code in the secondary side bar."),
         ])),
+        spec("Extensions/Claude Code", "claudeCode.allowDangerouslySkipPermissions", "Allow the Bypass permissions mode, in which Claude can run dangerous commands without asking. Use it only in a sandbox with no internet access. Applies to conversations started or opened from now on.", Bool),
         spec("Features/Chat", "chat.fontFamily", "Controls the font family of messages in the Claude Code, Codex, and Gemini tabs. `default` uses the UI font.", Font),
         spec("Features/Chat", "chat.fontSize", "Controls the font size in pixels of messages in the Claude Code, Codex, and Gemini tabs. Labels and badges scale along.", num(8., 32.)),
         spec("Features/Chat", "chat.editor.fontFamily", "Controls the font family of code blocks, diffs, and shell output in the Claude Code, Codex, and Gemini tabs. `default` uses `editor.fontFamily`.", Font),

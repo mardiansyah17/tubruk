@@ -27,7 +27,7 @@ Tubruk primarily targets **Windows**. A macOS port is in progress (see [ROADMAP.
   installed, and an outdated one updated, from the chat tab).
 - **Extensions:** `extension.json` manifests with themes, language servers, and sandboxed WASM
   commands (see [extensions/examples/hello-ext](extensions/examples/hello-ext)).
-- **Media:** image, video, audio, and Lottie animation viewers.
+- **Media:** image (with color picker), video, audio, and Lottie animation viewers.
 
 ## Install
 

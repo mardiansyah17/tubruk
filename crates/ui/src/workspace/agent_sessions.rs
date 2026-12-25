@@ -2,10 +2,11 @@
 //! of the VS Code extension: account and subscription usage limits, then the project's session list (open ones
 //! marked). Both agents look the same; their state is separate (`Workspace::sessions`).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use agent_protocol::{Limit, SessionInfo, Usage};
+use agent_protocol::{Limit, Scope, SessionInfo, Usage};
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use gpui::{
@@ -13,7 +14,7 @@ use gpui::{
     PromptLevel, SharedString, SpringAnimation, Task, Window, div, point, prelude::*, px, relative,
 };
 
-use super::chrome::{MenuEntry, item};
+use super::chrome::{CHECKED, MenuEntry, item};
 use super::context_menu::{Target, copy_item};
 use super::sidebar::SidebarView;
 use super::{Item, Workspace};
@@ -21,8 +22,8 @@ use crate::{EditorView, anim};
 use crate::agent_view::{Agent, AgentView};
 use crate::icons::{self, Icon, icon};
 
-/// History shows at most this many sessions.
-const MAX_SESSIONS: usize = 200;
+/// This many more rows are shown at a time.
+const PAGE: usize = 200;
 /// Account and usage are reread at most once per minute (each read = one CLI process).
 const USAGE_TTL: Duration = Duration::from_secs(60);
 /// Quota is reread automatically as long as the Sessions view has been opened.
@@ -41,6 +42,12 @@ pub(super) struct AgentSessions {
     missing: bool,
     loading: bool,
     loaded_at: Option<Instant>,
+    filter: Filter,
+    /// Worktrees of the project's repository; `branch` = checked out in the project's own (Claude only).
+    worktrees: Vec<PathBuf>,
+    branch: Option<String>,
+    /// How many rows are shown.
+    shown: usize,
     history: Vec<SessionInfo>,
     /// Archived sessions (`claude::archive_session`), shown in the Archived tab.
     archived: Vec<SessionInfo>,
@@ -78,7 +85,7 @@ pub(super) struct AgentSessions {
 }
 
 impl AgentSessions {
-    pub(super) fn new(search: Entity<EditorView>) -> Self {
+    pub(super) fn new(agent: Agent, search: Entity<EditorView>) -> Self {
         Self {
             account: None,
             limits: Vec::new(),
@@ -86,6 +93,10 @@ impl AgentSessions {
             missing: false,
             loading: false,
             loaded_at: None,
+            filter: Filter::of(agent),
+            worktrees: Vec::new(),
+            branch: None,
+            shown: PAGE,
             history: Vec::new(),
             archived: Vec::new(),
             tab: TAB_RECENT,
@@ -107,6 +118,46 @@ impl AgentSessions {
             _cli_update: None,
         }
     }
+}
+
+/// Which sessions are listed, and how: the choices of the CLIs' own session pickers.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Filter {
+    scope: Scope,
+    /// Claude: only the ones on the current branch.
+    branch_only: bool,
+    /// Codex: by the time they were created, not used last.
+    by_creation: bool,
+}
+
+impl Filter {
+    /// What the picker of `agent`'s CLI starts with: only `agy` lists every project right away.
+    fn of(agent: Agent) -> Self {
+        Self { scope: if agent == Agent::Gemini { Scope::All } else { Scope::Project }, ..Default::default() }
+    }
+}
+
+/// What [`Workspace::load_lists`] reads.
+#[derive(Default)]
+struct Lists {
+    history: Vec<SessionInfo>,
+    archived: Vec<SessionInfo>,
+    worktrees: Vec<PathBuf>,
+    branch: Option<String>,
+}
+
+/// Whether a session of folder `dir` can go on in project `cwd`: the same folder, or one of its repository.
+fn same_project(cwd: &Path, dir: &Path, worktrees: &[PathBuf]) -> bool {
+    let inside = |path: &Path, root: &Path| claude::worktree_of(path, &[root.to_path_buf()]).is_some();
+    claude::worktree_of(dir, worktrees).is_some() || (inside(cwd, dir) && inside(dir, cwd))
+}
+
+/// The folder `cwd` as it is in each of `worktrees`: Codex takes only these as the same project.
+fn same_folder_in(worktrees: &[PathBuf], cwd: &Path) -> Vec<PathBuf> {
+    // The spelling of `cwd` may differ from Git's in case and slashes, the number of parts doesn't.
+    let Some(own) = claude::worktree_of(cwd, worktrees) else { return Vec::new() };
+    let inside: PathBuf = cwd.components().skip(own.components().count()).collect();
+    worktrees.iter().map(|w| w.components().chain(inside.components()).collect()).collect()
 }
 
 /// Account email and usage limits, or an error message.
@@ -131,11 +182,29 @@ struct Row {
     modified: Option<SystemTime>,
     open: bool,
     busy: bool,
+    cwd: Option<PathBuf>,
+    branch: Option<String>,
+    first_message: Option<Arc<str>>,
+    unread: bool,
+}
+
+impl Row {
+    /// Whether it is found with `query` (lowercase), like in the picker of `agent`'s CLI: by title and branch, except for
+    /// Claude also by first message, folder and id. `title:` limits it to the title for Gemini.
+    // ponytail: `agy` also searches the text of the conversations, ACP doesn't; that index is in its SQLite database.
+    fn matches(&self, query: &str, agent: Agent) -> bool {
+        if let Some(title) = query.strip_prefix("title:").filter(|_| agent == Agent::Gemini) {
+            return self.title.to_lowercase().contains(title.trim());
+        }
+        let has = |text: &str| text.to_lowercase().contains(query);
+        let folder = || self.cwd.as_ref().is_some_and(|c| has(&c.to_string_lossy()));
+        has(&self.title) || self.branch.as_deref().is_some_and(has) || (agent != Agent::Claude && (folder() || has(&self.id) || self.first_message.as_ref().is_some_and(|m| m.contains(query))))
+    }
 }
 
 /// Merge history with open sessions (their latest titles; new sessions not yet
 /// saved on top), then filter by `query` (case-insensitive).
-fn session_rows(history: &[SessionInfo], open: &[OpenSession], query: &str) -> Vec<Row> {
+fn session_rows(history: &[SessionInfo], open: &[OpenSession], query: &str, agent: Agent) -> Vec<Row> {
     let query = query.trim().to_lowercase();
     let fresh = open.iter().filter(|o| !history.iter().any(|h| h.id == o.id)).map(|o| Row {
         id: o.id.clone(),
@@ -143,6 +212,10 @@ fn session_rows(history: &[SessionInfo], open: &[OpenSession], query: &str) -> V
         modified: None,
         open: true,
         busy: o.busy,
+        cwd: None,
+        branch: None,
+        first_message: None,
+            unread: false,
     });
     let saved = history.iter().map(|h| {
         let live = open.iter().find(|o| o.id == h.id);
@@ -152,9 +225,14 @@ fn session_rows(history: &[SessionInfo], open: &[OpenSession], query: &str) -> V
             modified: Some(h.modified),
             open: live.is_some(),
             busy: live.is_some_and(|o| o.busy),
+            cwd: h.cwd.clone(),
+            branch: h.branch.clone(),
+            first_message: h.first_message.clone(),
+            // Marked as read by its view.
+            unread: h.unread && live.is_none(),
         }
     });
-    fresh.chain(saved).filter(|r| r.title.to_lowercase().contains(&query)).collect()
+    fresh.chain(saved).filter(|r| r.matches(&query, agent)).collect()
 }
 
 /// Groups in the session list, in display order.
@@ -208,8 +286,9 @@ fn row_tip(row: &Row, offset: i64) -> String {
         let minute = (secs + offset).rem_euclid(86400) / 60;
         format!("Last active {}, {:02}:{:02}", day_label(secs, offset, Group::Older), minute / 60, minute % 60)
     });
-    let state = if row.busy { Some("Working now".to_string()) } else { when };
-    [Some(crate::agent_view::title_tip(&row.title)), state].into_iter().flatten().collect::<Vec<_>>().join("\n")
+    let state = if row.busy { Some("Working now".to_string()) } else { when.map(|w| if row.unread { format!("Unread \u{b7} {w}") } else { w }) };
+    let place = [row.branch.clone(), row.cwd.as_ref().map(|c| c.display().to_string())].into_iter().flatten().collect::<Vec<_>>().join(" \u{b7} ");
+    [Some(crate::agent_view::title_tip(&row.title)), state, Some(place).filter(|p| !p.is_empty())].into_iter().flatten().collect::<Vec<_>>().join("\n")
 }
 
 /// Group rows: those open in the editor on top, the rest per local calendar day
@@ -437,29 +516,167 @@ impl Workspace {
         self.sessions_mut(agent)._cli_update = None;
     }
 
-    /// History and archive of `agent` sessions in this project.
-    fn load_lists(&mut self, agent: Agent, cx: &mut Context<Self>) -> LocalBoxFuture<'static, (Vec<SessionInfo>, Vec<SessionInfo>)> {
+    /// History and archive of `agent` sessions, of this project or as chosen in the filter.
+    fn load_lists(&mut self, agent: Agent, cx: &mut Context<Self>) -> LocalBoxFuture<'static, Lists> {
+        let Filter { scope, by_creation, .. } = self.sessions(agent).filter;
+        let cwd = self.claude_cwd();
         match agent {
             Agent::Claude => {
-                let cwd = self.claude_cwd();
-                let lists = cx.background_executor().spawn(async move { (claude::list_sessions(&cwd, MAX_SESSIONS), claude::list_archived_sessions(&cwd, MAX_SESSIONS)) });
+                let lists = cx.background_executor().spawn(async move {
+                    let trees = crate::agent_view::worktrees(&cwd);
+                    let worktrees: Vec<PathBuf> = trees.iter().map(|w| w.path.clone()).collect();
+                    let here = claude::worktree_of(&cwd, &worktrees);
+                    let branch = trees.iter().find(|w| Some(&w.path) == here).and_then(|w| w.branch.clone());
+                    let (history, archived) = (claude::list_sessions(&cwd, &worktrees, scope), claude::list_archived_sessions(&cwd, &worktrees, scope));
+                    Lists { history, archived, worktrees, branch }
+                });
                 lists.boxed_local()
             }
-            Agent::Codex => match self.codex_client() {
-                Ok(client) => {
-                    let (history, archived) = (client.list_threads(MAX_SESSIONS, false), client.list_threads(MAX_SESSIONS, true));
-                    async move { (history.await.unwrap_or_default(), archived.await.unwrap_or_default()) }.boxed_local()
+            Agent::Codex => {
+                // Known since the last time: the filter offers them only then.
+                let folders = if scope == Scope::Worktrees { same_folder_in(&self.sessions(agent).worktrees, &cwd) } else { Vec::new() };
+                let worktrees = cx.background_executor().spawn(async move { crate::agent_view::worktrees(&cwd).into_iter().map(|w| w.path).collect() });
+                match self.codex_client() {
+                    Ok(client) => {
+                        let list = |archived| client.list_threads(codex::ThreadList { archived, folders: folders.clone(), everywhere: scope == Scope::All, by_creation });
+                        let (history, archived) = (list(false), list(true));
+                        async move { Lists { history: history.await.unwrap_or_default(), archived: archived.await.unwrap_or_default(), worktrees: worktrees.await, branch: None } }.boxed_local()
+                    }
+                    Err(_) => futures::future::ready(Default::default()).boxed_local(),
                 }
-                Err(_) => futures::future::ready(Default::default()).boxed_local(),
-            },
-            // ACP has no archive.
+            }
             Agent::Gemini => match self.gemini_client() {
                 Ok(client) => {
-                    let history = client.list_sessions(MAX_SESSIONS);
-                    async move { (history.await.unwrap_or_default(), Vec::new()) }.boxed_local()
+                    let lists = crate::agent_view::split_archived(client.list_sessions(scope == Scope::All));
+                    async move {
+                        let (history, archived) = lists.await.unwrap_or_default();
+                        Lists { history, archived, ..Default::default() }
+                    }
+                    .boxed_local()
                 }
                 Err(_) => futures::future::ready(Default::default()).boxed_local(),
             },
+        }
+    }
+
+    /// Menu of the filter button of the session list.
+    pub(super) fn session_filter_menu(&self, agent: Agent) -> Vec<MenuEntry> {
+        let s = self.sessions(agent);
+        let choice = |label: String, on: bool, change: fn(&mut Filter)| {
+            item(label, on.then(|| CHECKED.to_string()), move |this, _, cx| {
+                let s = this.sessions_mut(agent);
+                change(&mut s.filter);
+                s.shown = PAGE;
+                this.refresh_sessions(agent, false, cx);
+                cx.notify();
+            })
+        };
+        fn toggle(f: &mut Filter, scope: Scope) {
+            f.scope = if f.scope == scope { Scope::Project } else { scope };
+        }
+        let worktrees = (s.worktrees.len() > 1).then(|| choice("Show All Worktrees".into(), s.filter.scope == Scope::Worktrees, |f| toggle(f, Scope::Worktrees)));
+        let mut menu = vec![choice("Show All Projects".into(), s.filter.scope == Scope::All, |f| toggle(f, Scope::All))];
+        menu.extend(worktrees);
+        match agent {
+            Agent::Codex => menu.extend([
+                None,
+                choice("Sort by Last Updated".into(), !s.filter.by_creation, |f| f.by_creation = false),
+                choice("Sort by Created".into(), s.filter.by_creation, |f| f.by_creation = true),
+            ]),
+            _ => {
+                if let Some(branch) = &s.branch {
+                    menu.push(choice(format!("Only Current Branch ({branch})"), s.filter.branch_only, |f| f.branch_only = !f.branch_only));
+                }
+            }
+        }
+        menu
+    }
+
+    /// Session `id` is about to be seen: its mark in the list goes away.
+    fn seen(&mut self, agent: Agent, id: &str) {
+        let s = self.sessions_mut(agent);
+        s.history.iter_mut().chain(&mut s.archived).filter(|h| h.id == id).for_each(|h| h.unread = false);
+    }
+
+    fn saved_session(&self, agent: Agent, id: &str) -> Option<SessionInfo> {
+        let s = self.sessions(agent);
+        s.history.iter().chain(&s.archived).find(|h| h.id == id).cloned()
+    }
+
+    /// Folder of `info` if it is a session of another project than this one, which Claude and Codex don't just go on with here.
+    /// For Codex every other folder is one; `agy` opens any session in the folder it runs in.
+    fn elsewhere(&self, agent: Agent, info: &SessionInfo) -> Option<PathBuf> {
+        let s = self.sessions(agent);
+        let (same, worktrees) = match agent {
+            Agent::Gemini => return None,
+            Agent::Codex => (s.filter.scope == Scope::Project, &[][..]),
+            _ => (s.filter.scope != Scope::All, &s.worktrees[..]),
+        };
+        let dir = info.cwd.clone().filter(|_| !same)?;
+        (!same_project(&self.claude_cwd(), &dir, worktrees)).then_some(dir)
+    }
+
+    fn resume_in_terminal(&mut self, agent: Agent, id: &str, cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let command = match agent {
+            Agent::Claude => format!("claude --resume {id}"),
+            Agent::Codex => format!("codex resume {id}"),
+            Agent::Gemini => format!("agy --conversation {id}"),
+        };
+        self.run_in_terminal(Some(cwd), command, window, cx)
+    }
+
+    /// `info` is a session of `dir`, another project: Claude only goes on with it there, Codex asks where.
+    fn ask_where_to_resume(&mut self, agent: Agent, info: SessionInfo, dir: PathBuf, view: Option<Entity<AgentView>>, window: &mut Window, cx: &mut Context<Self>) {
+        const HERE: &str = "Resume Here";
+        const TERMINAL: &str = "Resume in Terminal";
+        const FOLDER: &str = "Open Its Folder";
+        let mut choices = Vec::new();
+        if agent == Agent::Codex {
+            choices.push(HERE);
+        }
+        if dir.is_dir() {
+            choices.extend([FOLDER, TERMINAL]);
+        } else if choices.is_empty() {
+            return self.show_message(format!("The folder of this session no longer exists: {}", dir.display()), cx);
+        }
+        choices.push("Cancel");
+        let answer = window.prompt(PromptLevel::Info, "This session is from a different folder.", Some(&dir.display().to_string()), &choices, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(choice) = answer.await.ok().and_then(|i| choices.get(i).copied()) else { return };
+            this.update_in(cx, |this, window, cx| match choice {
+                HERE => this.resume_saved(agent, info, None, view, window, cx),
+                TERMINAL => this.resume_in_terminal(agent, &info.id, dir, window, cx),
+                FOLDER => {
+                    if let Err(e) = super::open_window_like(vec![dir], window, cx) {
+                        this.show_message(format!("Failed to open a new window: {e}"), cx);
+                    }
+                }
+                _ => {}
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Show the conversation of session `id` without going on with it.
+    fn preview_session(&mut self, agent: Agent, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut info) = self.saved_session(agent, id) else { return };
+        // From here on only set for a session of another project: the filter may be another one when it is resumed.
+        info.cwd = self.elsewhere(agent, &info);
+        if info.unread && let Ok(client) = self.codex_client() {
+            client.mark_read(id);
+        }
+        self.seen(agent, id);
+        let view = self.view_for_other_session(agent, window, cx);
+        view.update(cx, |v, cx| v.preview_session(info, cx));
+    }
+
+    /// Go on with session `info`, which `view` shows a preview of, in that same view.
+    pub(super) fn resume_preview(&mut self, view: &Entity<AgentView>, mut info: SessionInfo, window: &mut Window, cx: &mut Context<Self>) {
+        let (agent, view) = (view.read(cx).agent(), Some(view.clone()));
+        match info.cwd.take() {
+            Some(dir) => self.ask_where_to_resume(agent, info, dir, view, window, cx),
+            None => self.resume_saved(agent, info, None, view, window, cx),
         }
     }
 
@@ -517,10 +734,10 @@ impl Workspace {
         crate::bookmarks::ensure(cx);
         let lists = self.load_lists(agent, cx);
         self.sessions_mut(agent)._history_task = Some(cx.spawn(async move |this, cx| {
-            let (history, archived) = lists.await;
+            let lists = lists.await;
             this.update(cx, |this, cx| {
                 let s = this.sessions_mut(agent);
-                (s.history, s.archived, s.lists_loaded) = (history, archived, true);
+                (s.history, s.archived, s.worktrees, s.branch, s.lists_loaded) = (lists.history, lists.archived, lists.worktrees, lists.branch, true);
                 cx.notify();
             })
             .ok();
@@ -608,7 +825,7 @@ impl Workspace {
 
     fn new_session(&mut self, agent: Agent, window: &mut Window, cx: &mut Context<Self>) {
         let view = self.view_for_other_session(agent, window, cx);
-        if view.read(cx).session_id().is_some() {
+        if view.read(cx).session_id().is_some() || view.read(cx).is_previewing() {
             view.update(cx, |v, cx| v.clear_session(cx));
         }
     }
@@ -618,6 +835,15 @@ impl Workspace {
     /// `reveal` = the response to scroll into view (bookmark).
     fn open_session(&mut self, agent: Agent, id: &str, reveal: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let place = self.agent_places(agent, cx).into_iter().find(|(v, _)| v.read(cx).session_id() == Some(id));
+        if place.is_none() {
+            let Some(info) = self.saved_session(agent, id) else {
+                return self.show_message("This conversation is no longer available.".into(), cx);
+            };
+            return match self.elsewhere(agent, &info) {
+                Some(dir) => self.ask_where_to_resume(agent, info, dir, None, window, cx),
+                None => self.resume_saved(agent, info, reveal, None, window, cx),
+            };
+        }
         let show = move |view: &Entity<AgentView>, cx: &mut App| {
             if let Some(text) = reveal {
                 view.update(cx, |v, cx| v.reveal(text, cx));
@@ -632,32 +858,36 @@ impl Workspace {
                 self.activate(pane, Some(i), window, cx);
                 show(&view, cx);
             }
-            None => {
-                let s = self.sessions(agent);
-                let Some(info) = s.history.iter().chain(&s.archived).find(|h| h.id == id).cloned() else {
-                    return self.show_message("This conversation is no longer available.".into(), cx);
-                };
-                // An archived session is restored to history first so the agent can resume it.
-                if s.archived.iter().any(|h| h.id == id) {
-                    let restored = self.archive_session(agent, id, false, cx);
-                    cx.spawn_in(window, async move |this, cx| {
-                        if restored.await {
-                            this.update_in(cx, |this, window, cx| {
-                                let view = this.view_for_other_session(agent, window, cx);
-                                view.update(cx, |v, cx| v.resume(info, cx));
-                                show(&view, cx);
-                            })
-                            .ok();
-                        }
-                    })
-                    .detach();
-                    return;
-                }
-                let view = self.view_for_other_session(agent, window, cx);
-                view.update(cx, |v, cx| v.resume(info, cx));
-                show(&view, cx);
-            }
+            None => {}
         }
+    }
+
+    /// Go on with saved session `info` in `view` or one of its own, and scroll to response `reveal`.
+    fn resume_saved(&mut self, agent: Agent, info: SessionInfo, reveal: Option<String>, view: Option<Entity<AgentView>>, window: &mut Window, cx: &mut Context<Self>) {
+        let id = info.id.clone();
+        let resume = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            let view = view.unwrap_or_else(|| this.view_for_other_session(agent, window, cx));
+            window.focus(&view.focus_handle(cx), cx);
+            this.seen(agent, &info.id);
+            view.update(cx, |v, cx| {
+                v.resume(info, cx);
+                if let Some(text) = reveal {
+                    v.reveal(text, cx);
+                }
+            });
+        };
+        // An archived session is restored to history first so the agent can resume it.
+        if self.sessions(agent).archived.iter().any(|h| h.id == id) {
+            let restored = self.archive_session(agent, &id, false, cx);
+            return cx
+                .spawn_in(window, async move |this, cx| {
+                    if restored.await {
+                        this.update_in(cx, resume).ok();
+                    }
+                })
+                .detach();
+        }
+        resume(self, window, cx);
     }
 
     /// Context menu of session `id` in the session list.
@@ -668,32 +898,67 @@ impl Workspace {
         let saved = archived || s.history.iter().any(|h| h.id == id);
         let (open, resume, archive, delete) = (id.to_string(), id.to_string(), id.to_string(), id.to_string());
         let mut menu = vec![item("Open Session", None, move |this, window, cx| this.open_session(agent, &open, None, window, cx))];
+        if saved {
+            let id = id.to_string();
+            menu.push(item("Preview Session", None, move |this, window, cx| this.preview_session(agent, &id, window, cx)));
+        }
         if !archived {
             menu.push(item("Resume in Terminal", None, move |this, window, cx| {
-                let cwd = this.claude_cwd();
-                let command = match agent {
-                    Agent::Claude => format!("claude --resume {resume}"),
-                    Agent::Codex => format!("codex resume {resume}"),
-                    Agent::Gemini => format!("agy --conversation {resume}"),
-                };
-                this.run_in_terminal(Some(cwd), command, window, cx)
+                let cwd = this.saved_session(agent, &resume).and_then(|info| this.elsewhere(agent, &info)).unwrap_or_else(|| this.claude_cwd());
+                this.resume_in_terminal(agent, &resume, cwd, window, cx)
             }));
         }
-        // Gemini: no archive, and deleting only if its CLI can.
-        let can_delete = agent != Agent::Gemini || s.gemini.as_ref().is_some_and(|(_, c)| c.can_delete());
-        if saved && can_delete {
-            menu.push(None);
+        if saved {
+            let id = id.to_string();
+            menu.push(item("Rename Session\u{2026}", None, move |this, window, cx| this.rename_session(agent, &id, window, cx)));
         }
-        if saved && agent != Agent::Gemini {
+        if saved {
+            menu.push(None);
             menu.push(item(if archived { "Unarchive Session" } else { "Archive Session" }, None, move |this, _, cx| {
                 this.archive_session(agent, &archive, !archived, cx).detach();
             }));
-        }
-        if saved && can_delete {
             menu.push(item("Delete Session…", None, move |this, window, cx| this.delete_session(agent, &delete, window, cx)));
         }
         menu.extend([None, copy_item("Copy Session ID", id.to_string())]);
         menu
+    }
+
+    /// Ask for a new name for session `id`; the CLI and the VS Code extension of `agent` show it too.
+    fn rename_session(&mut self, agent: Agent, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.saved_session(agent, id).map(|h| h.title).unwrap_or_default();
+        let id = id.to_string();
+        let run = Box::new(move |this: &mut Self, name: String, _: &mut Window, cx: &mut Context<Self>| {
+            let name = name.trim().to_string();
+            if name.is_empty() {
+                return this.show_message("Enter a name for the session".into(), cx);
+            }
+            let views: Vec<_> = this.agent_places(agent, cx).into_iter().map(|(v, _)| v).filter(|v| v.read(cx).shows_session(&id)).collect();
+            let request = match views.iter().find_map(|v| v.read(cx).rename_running(&name)) {
+                Some(request) => async move { request.await.map(drop).map_err(|e| format!("{e:#}")) }.boxed_local(),
+                None if agent == Agent::Codex => match this.codex_client() {
+                    Ok(client) => {
+                        let request = client.rename(&id, &name);
+                        async move { request.await.map(drop).map_err(|e| format!("{e:#}")) }.boxed_local()
+                    }
+                    Err(e) => futures::future::ready(Err(e)).boxed_local(),
+                },
+                None if agent == Agent::Gemini => futures::future::ready(acp::agy::rename(&id, &name).map_err(|e| e.to_string())).boxed_local(),
+                None => futures::future::ready(claude::rename_session(&this.claude_cwd(), &id, &name).map_err(|e| e.to_string())).boxed_local(),
+            };
+            cx.spawn(async move |this, cx| {
+                let result = request.await;
+                this.update(cx, |this, cx| {
+                    match result {
+                        Ok(()) => views.iter().for_each(|v| v.update(cx, |v, cx| v.set_title(name.clone(), cx))),
+                        Err(e) => this.show_message(format!("Could not rename the session: {e}"), cx),
+                    }
+                    this.sessions_changed(agent, cx);
+                })
+                .ok();
+            })
+            .detach();
+        });
+        self.show_text_input("Rename Session", &current, run, window, cx);
     }
 
     /// The `agent` view that has session `id` open moves to a new chat (its transcript will be
@@ -724,7 +989,7 @@ impl Workspace {
         }
         let verb = if archive { "archive" } else { "unarchive" };
         let request = match agent {
-            // Only a file rename, fast enough for the UI thread.
+            // Only writes a small file, fast enough for the UI thread.
             Agent::Claude => futures::future::ready(claude::archive_session(&self.claude_cwd(), id, archive).map_err(|e| e.to_string())).boxed_local(),
             Agent::Codex => match self.codex_client() {
                 Ok(client) => {
@@ -733,8 +998,7 @@ impl Workspace {
                 }
                 Err(e) => futures::future::ready(Err(e)).boxed_local(),
             },
-            // Not in the menu for Gemini.
-            Agent::Gemini => futures::future::ready(Err("Gemini has no archive".to_string())).boxed_local(),
+            Agent::Gemini => futures::future::ready(acp::agy::archive(id, archive).map_err(|e| e.to_string())).boxed_local(),
         };
         cx.spawn(async move |this, cx| {
             let result = request.await;
@@ -761,7 +1025,10 @@ impl Workspace {
                 return;
             }
             let request = this.update(cx, |this, cx| {
-                this.leave_session(agent, &id, cx);
+                match agent {
+                    Agent::Gemini => this.agent_places(agent, cx).iter().for_each(|(v, _)| v.update(cx, |v, cx| v.let_go_of(&id, cx))),
+                    _ => this.leave_session(agent, &id, cx),
+                }
                 match agent {
                     Agent::Claude => futures::future::ready(claude::delete_session(&this.claude_cwd(), &id).map_err(|e| e.to_string())).boxed_local(),
                     Agent::Codex => match this.codex_client() {
@@ -771,13 +1038,10 @@ impl Workspace {
                         }
                         Err(e) => futures::future::ready(Err(e)).boxed_local(),
                     },
-                    Agent::Gemini => match this.gemini_client() {
-                        Ok(client) => {
-                            let request = client.delete(&id);
-                            async move { request.await.map(drop).map_err(|e| format!("{e:#}")) }.boxed_local()
-                        }
-                        Err(e) => futures::future::ready(Err(e)).boxed_local(),
-                    },
+                    Agent::Gemini => {
+                        let request = crate::agent_view::on_thread(move || acp::agy::delete(Agent::Gemini.program(), &id));
+                        async move { request.await.unwrap_or_else(|_| Err("the delete command stopped".into())) }.boxed_local()
+                    }
                 }
             });
             let Ok(request) = request else { return };
@@ -1322,20 +1586,28 @@ impl Workspace {
                 .child(icon(Icon::Plus, 14., ink))
                 .child(div().truncate().child("New session"))
                 .on_click(cx.listener(move |this, _, window, cx| this.new_session(agent, window, cx)));
-            let search = div()
-                .id("claude-search")
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .size(px(32.))
-                .rounded_full()
-                .border_1()
-                .border_color(accent.opacity(0.3))
-                .bg(accent.opacity(0.06))
-                .cursor_pointer()
-                .hover(move |s| s.bg(accent.opacity(0.16)).border_color(accent.opacity(0.6)))
-                .child(icon(Icon::Search, 14., accent))
+            let round = |id: &'static str, glyph: Icon, on: bool| {
+                div()
+                    .id(id)
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(px(32.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(accent.opacity(if on { 0.8 } else { 0.3 }))
+                    .bg(accent.opacity(if on { 0.24 } else { 0.06 }))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(accent.opacity(0.16)).border_color(accent.opacity(0.6)))
+                    .child(icon(glyph, 14., accent))
+            };
+            let filter = round("claude-filter", Icon::Filter, s.filter != Filter::of(agent))
+                .tooltip(self.tooltip("Filter sessions".into()))
+                .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
+                    this.open_context_menu(Target::SessionFilter(agent), e.position, cx)
+                }));
+            let search = round("claude-search", Icon::Search, false)
                 .tooltip(self.tooltip("Search sessions".into()))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.sessions_mut(agent).search_open = true;
@@ -1351,6 +1623,7 @@ impl Workspace {
                     .items_center()
                     .gap(px(6.))
                     .child(new_session)
+                    .child(filter)
                     .child(search)
                     .with_animation("claude-toolbar-in", Animation::new(anim::ENTER).with_easing(anim::ease_out_cubic), |d, t| d.opacity(t)),
             )
@@ -1479,20 +1752,27 @@ impl Workspace {
         if s.tab == TAB_SAVED {
             return self.render_saved(agent, &query, list, cx);
         }
-        let rows = match s.tab {
-            TAB_ARCHIVED => session_rows(&s.archived, &[], &query),
-            _ => session_rows(&s.history, &open, &query),
+        let mut rows = match s.tab {
+            TAB_ARCHIVED => session_rows(&s.archived, &[], &query, agent),
+            _ => session_rows(&s.history, &open, &query, agent),
         };
+        let branch = s.branch.as_ref().filter(|_| s.filter.branch_only);
+        rows.retain(|r| r.modified.is_none() || branch.is_none_or(|b| r.branch.as_ref() == Some(b)));
+        let more = rows.len().saturating_sub(s.shown);
+        rows.truncate(s.shown);
         let empty = if !rows.is_empty() {
             None
         } else if s.tab == TAB_ARCHIVED && s.archived.is_empty() {
-            Some((Icon::Archive, if agent == Agent::Gemini { "Gemini sessions cannot be archived." } else { "No archived sessions. Right-click a session to archive it." }.to_string()))
+            Some((Icon::Archive, "No archived sessions. Right-click a session to archive it.".to_string()))
         } else if !query.trim().is_empty() {
             Some((Icon::Search, format!("No sessions match \u{201c}{}\u{201d}.", query.trim())))
+        } else if let Some(branch) = branch {
+            Some((Icon::Filter, format!("No sessions on branch {branch}.")))
         } else {
-            Some((Icon::History, "No conversations yet in this folder.".to_string()))
+            Some((Icon::History, if s.filter.scope == Scope::All { "No conversations yet." } else { "No conversations yet in this folder." }.to_string()))
         };
         let current = self.current_session(agent, cx);
+        let own = self.claude_cwd();
         let mut index = 0usize;
         let offset = platform::utc_offset_seconds();
         let groups = group_rows(rows, unix_now(), offset).into_iter().map(|(group, rows)| {
@@ -1530,6 +1810,8 @@ impl Workspace {
                 };
                 let bar = div().absolute().left_0().top(px(7.)).bottom(px(7.)).w(px(2.)).rounded_full().bg(accent);
                 let tip = row_tip(&row, offset);
+                // Titles alone don't tell the projects apart. `agy` leaves out the folder it runs in.
+                let folder = row.cwd.as_ref().filter(|c| s.filter.scope != Scope::Project && (agent != Agent::Gemini || !same_project(&own, c, &[]))).and_then(|c| Some(c.file_name()?.to_string_lossy().into_owned()));
                 let id = row.id;
                 div()
                     .id(("claude-session", index))
@@ -1552,10 +1834,12 @@ impl Workspace {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_color(if selected || row.open { fg } else { anim::mix(fg, muted, 0.35) })
+                            .text_color(if selected || row.open || row.unread { fg } else { anim::mix(fg, muted, 0.35) })
                             .when(selected, |d| d.font_weight(FontWeight::SEMIBOLD))
                             .child(row.title),
                     )
+                    .children(folder.map(|f| div().flex_none().max_w(px(90.)).truncate().text_size(px(11.)).text_color(muted).child(f)))
+                    .when(row.unread, |d| d.child(div().flex_none().size(px(6.)).rounded_full().bg(accent)))
                     .child(when.flex_none().text_size(px(11.)))
                     .on_mouse_down(gpui::MouseButton::Right, cx.listener({
                         let id = id.clone();
@@ -1578,7 +1862,27 @@ impl Workspace {
                 .child(icon(glyph, 20., muted))
                 .child(div().text_center().child(text))
         });
+        let more = (more > 0).then(|| {
+            div()
+                .id("sessions-more")
+                .flex()
+                .flex_none()
+                .justify_center()
+                .my_2()
+                .py(px(5.))
+                .rounded(px(5.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .text_size(px(12.))
+                .text_color(muted)
+                .child(format!("Show older sessions ({more})"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.sessions_mut(agent).shown += PAGE;
+                    cx.notify();
+                }))
+        });
         list.children(groups.collect::<Vec<_>>())
+            .children(more)
             .children(empty)
     }
 
@@ -1608,7 +1912,7 @@ mod tests {
     use super::*;
 
     fn saved(id: &str, title: &str) -> SessionInfo {
-        SessionInfo { id: id.into(), title: title.into(), modified: UNIX_EPOCH }
+        SessionInfo::new(id, title, UNIX_EPOCH)
     }
 
     #[test]
@@ -1618,15 +1922,35 @@ mod tests {
             OpenSession { id: "b".into(), title: "Add dark theme toggle".into(), busy: true },
             OpenSession { id: "c".into(), title: "New chat".into(), busy: false },
         ];
-        let rows = session_rows(&history, &open, "");
+        let rows = session_rows(&history, &open, "", Agent::Claude);
         let ids: Vec<_> = rows.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, ["c", "a", "b"], "new unsaved session on top");
         assert_eq!((rows[0].modified, rows[0].open), (None, true));
         assert_eq!((rows[2].title.as_str(), rows[2].busy), ("Add dark theme toggle", true), "latest title from the view");
         assert!(!rows[1].open);
 
-        let found: Vec<_> = session_rows(&history, &open, "  LOGIN ").into_iter().map(|r| r.id).collect();
-        assert_eq!(found, ["a"]);
+        let mut history = history;
+        (history[1].branch, history[1].cwd) = (Some("feat/theme".into()), Some("D:/shop".into()));
+        history[1].first_message = Some("paint it blue".into());
+        let found = |query: &str, agent: Agent| session_rows(&history, &open, query, agent).into_iter().map(|r| r.id).collect::<Vec<_>>().concat();
+        assert_eq!((found("  LOGIN ", Agent::Claude), found("feat", Agent::Claude)), ("a".into(), "b".into()));
+        assert_eq!((found("shop", Agent::Claude), found("shop", Agent::Codex)), ("".into(), "b".into()));
+        assert_eq!((found("Blue", Agent::Claude), found("Blue", Agent::Codex)), ("".into(), "b".into()));
+        assert_eq!((found("shop", Agent::Gemini), found("title: SHOP", Agent::Gemini), found("title:dark", Agent::Gemini)), ("b".into(), "".into(), "b".into()));
+        history[1].unread = true;
+        let marked = |open: &[OpenSession]| session_rows(&history, open, "", Agent::Codex).iter().filter(|r| r.unread).count();
+        assert_eq!((marked(&[]), marked(&[OpenSession { id: "b".into(), title: "B".into(), busy: false }])), (1, 0), "an open one is being read");
+    }
+
+    #[test]
+    fn sessions_of_other_projects_do_not_go_on_here() {
+        let trees = ["C:/repo", "C:/repo-wt"].map(PathBuf::from);
+        let same = |cwd: &str, dir: &str, trees: &[PathBuf]| same_project(Path::new(cwd), Path::new(dir), trees);
+        assert!(same("C:/repo", "C:/repo-wt/src", &trees) && !same("C:/repo", "C:/other", &trees));
+        let folders = |cwd: &str| same_folder_in(&trees, Path::new(cwd));
+        assert_eq!(folders("c:\\Repo\\src"), ["C:/repo/src", "C:/repo-wt/src"].map(PathBuf::from));
+        assert!(folders("C:/other").is_empty());
+        assert!(same("C:/plain", "c:/Plain", &[]) && !same("C:/plain", "C:/plain/sub", &[]) && !same("C:/plain/sub", "C:/plain", &[]));
     }
 
     #[test]
@@ -1640,6 +1964,10 @@ mod tests {
             modified: secs.map(|s| UNIX_EPOCH + Duration::from_secs(s as u64)),
             open,
             busy: false,
+            cwd: None,
+            branch: None,
+            first_message: None,
+            unread: false,
         };
         let rows = vec![
             row("new", None, true),
@@ -1666,7 +1994,7 @@ mod tests {
 
     #[test]
     fn row_tooltip_has_the_whole_title_and_time() {
-        let row = |title: &str, busy| Row { id: "a".into(), title: title.into(), modified: Some(UNIX_EPOCH + Duration::from_secs(1_796_551_500)), open: busy, busy };
+        let row = |title: &str, busy| Row { id: "a".into(), title: title.into(), modified: Some(UNIX_EPOCH + Duration::from_secs(1_796_551_500)), open: busy, busy, cwd: None, branch: None, first_message: None, unread: false };
         assert_eq!(row_tip(&row("A long title", false), 7 * 3600), "A long title\nLast active Dec 6, 17:05");
         assert_eq!(row_tip(&row("A", true), 0), "A\nWorking now");
         assert_eq!(row_tip(&Row { modified: None, ..row("New", false) }, 0), "New");

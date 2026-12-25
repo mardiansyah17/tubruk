@@ -99,7 +99,7 @@ pub use extensions::Extensions;
 pub use recent::{folder_to_restore, recent_folders};
 
 use crate::EditorView;
-use crate::agent_view::{AccountChanged, Agent, AgentView, CliUpdateEvent, NewSession, OpenClaudeSettings, OpenDiff, OpenFile, RunInTerminal};
+use crate::agent_view::{AccountChanged, Agent, AgentView, CliUpdateEvent, NewSession, OpenClaudeSettings, OpenDiff, OpenFile, ResumePreview, RunInTerminal};
 use crate::diff_view::{CloseDiff, DiffView};
 use crate::asset_view::AssetView;
 use crate::markdown_preview::MarkdownPreview;
@@ -897,9 +897,9 @@ impl Workspace {
             codex_dock: None,
             gemini_dock: None,
             dock_agent: Agent::Claude,
-            claude_sessions: AgentSessions::new(claude_search),
-            codex_sessions: AgentSessions::new(codex_search),
-            gemini_sessions: AgentSessions::new(gemini_search),
+            claude_sessions: AgentSessions::new(Agent::Claude, claude_search),
+            codex_sessions: AgentSessions::new(Agent::Codex, codex_search),
+            gemini_sessions: AgentSessions::new(Agent::Gemini, gemini_search),
             dock_visible: false,
             dock_anim: Tween::new(0., DRAWER),
             dock_open: 0.,
@@ -1260,6 +1260,7 @@ impl Workspace {
         .detach();
         cx.subscribe_in(&view, window, |this, _, _: &OpenClaudeSettings, window, cx| this.open_settings_search("claudeCode", window, cx)).detach();
         cx.subscribe_in(&view, window, |this, view, _: &AccountChanged, _, cx| this.account_changed(view.read(cx).agent(), cx)).detach();
+        cx.subscribe_in(&view, window, |this, view, e: &ResumePreview, window, cx| this.resume_preview(view, e.0.clone(), window, cx)).detach();
         cx.subscribe_in(&view, window, |this, _, e: &RunInTerminal, window, cx| this.run_in_terminal(None, e.0.clone(), window, cx)).detach();
         cx.subscribe_in(&view, window, |this, view, e: &CliUpdateEvent, window, cx| {
             let agent = view.read(cx).agent();
@@ -1605,7 +1606,7 @@ impl Workspace {
         let resume = |view: &Entity<AgentView>, agent: Agent, saved: recent::SavedAgent, cx: &mut Context<Self>| {
             if let Some(id) = saved.id {
                 let title = saved.title.filter(|t| !t.is_empty()).unwrap_or_else(|| agent.name().into());
-                let info = agent_protocol::SessionInfo { id, title, modified: std::time::SystemTime::now() };
+                let info = agent_protocol::SessionInfo::new(id, title, std::time::SystemTime::now());
                 view.update(cx, |v, cx| v.resume(info, cx));
             }
         };

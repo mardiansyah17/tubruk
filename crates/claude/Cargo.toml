@@ -11,4 +11,5 @@ serde_json.workspace = true
 anyhow.workspace = true
 futures.workspace = true
 platform.workspace = true
+regex.workspace = true
 uuid = { version = "1", features = ["v4"] }
