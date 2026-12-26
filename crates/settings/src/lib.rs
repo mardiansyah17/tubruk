@@ -194,7 +194,7 @@ pub struct Settings {
     /// Confirm before moving files/folders with drag & drop in the explorer.
     #[serde(rename = "explorer.confirmDragAndDrop")]
     pub confirm_drag_and_drop: bool,
-    /// The explorer expands folders and scrolls to the active tab's file when the tab changes.
+    /// The explorer expands folders and scrolls to the active tab's file when the tab changes (default: only its button does).
     #[serde(rename = "explorer.autoReveal")]
     pub explorer_auto_reveal: bool,
     /// Glob pattern → language id (`"**/templates/**/*.html": "jinja"`), see `syntax::set_associations`.
@@ -729,7 +729,7 @@ impl Default for Settings {
                 .collect(),
             exclude_git_ignore: false,
             confirm_drag_and_drop: false,
-            explorer_auto_reveal: true,
+            explorer_auto_reveal: false,
             files_associations: BTreeMap::new(),
             editorconfig: true,
             color_theme: None,
@@ -818,7 +818,7 @@ pub enum SettingKind {
     /// A number in the range `min..=max`; `integer` = no fractions.
     Number { min: f64, max: f64, integer: bool },
     Text,
-    /// Font family list: free text, plus a menu of the bundled fonts filled by the UI.
+    /// Font family list: free text, plus a menu of the bundled and installed fonts filled by the UI.
     Font,
     /// Theme name; its options (built-in + extension themes) are filled by the UI.
     Theme,
@@ -1469,7 +1469,7 @@ impl Keybinding {
 }
 
 /// The first font name from a CSS-style list (`"Cascadia Code, 'Courier New', monospace"`).
-fn first_font(list: &str) -> &str {
+pub fn first_font(list: &str) -> &str {
     list.split(',').next().unwrap_or("").trim().trim_matches(['\'', '"'])
 }
 

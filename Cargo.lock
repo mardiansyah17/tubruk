@@ -6203,6 +6203,7 @@ dependencies = [
  "git",
  "globset",
  "gpui",
+ "gpui_platform",
  "image",
  "lottie",
  "lsp",

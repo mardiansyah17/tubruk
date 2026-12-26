@@ -246,6 +246,21 @@ pub(super) fn card_note(t: &TaskUpdate) -> String {
     if parts.is_empty() { state_word(t).into() } else { parts.join(" · ") }
 }
 
+/// `text` on one line: `truncate` only cuts the width, line breaks would run out of the card.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Title of a task on one line. A command without a description is its own title: the `cd <folder>` it starts with
+/// is left out, many commands share it and it hides what they do.
+fn title_line(text: &str) -> String {
+    let after_cd = text.trim_start().strip_prefix("cd ").and_then(|t| {
+        let (at, separator) = ["\n", ";", "&&"].iter().filter_map(|s| Some((t.find(s)?, s))).min()?;
+        Some(one_line(&t[at + separator.len()..])).filter(|rest| !rest.is_empty())
+    });
+    after_cd.unwrap_or_else(|| one_line(text))
+}
+
 /// First sentence-like line of a report without its markdown markers; its title if there is nothing else.
 pub(super) fn preview_line(report: &str) -> String {
     let lines = || report.lines().map(str::trim).filter(|l| !l.is_empty());
@@ -399,7 +414,7 @@ impl AgentView {
     /// Its description; tasks of a reopened session may only have the input of their tool call.
     fn task_title(&self, t: &TaskUpdate) -> String {
         let input = || self.tool_ref(t.tool_use_id.as_deref()?).filter(|tool| tool.name != "Workflow").map(|tool| tool_title(&tool.name, &tool.input, &self.cwd).0);
-        t.description.clone().or_else(input).filter(|title| !title.is_empty()).unwrap_or_else(|| match t.kind {
+        t.description.clone().or_else(input).map(|title| title_line(&title)).filter(|title| !title.is_empty()).unwrap_or_else(|| match t.kind {
             Some(TaskKind::Agent) => "Agent".into(),
             Some(TaskKind::Workflow) => "Workflow".into(),
             _ => "Task".into(),
@@ -836,7 +851,7 @@ impl AgentView {
                     .children(status.map(|s| div().flex_none().size(px(7.)).rounded_full().bg(self.status_color(s))))
                     .child(div().flex_1().min_w_0().truncate().text_size(self.fs(13.)).font_weight(FontWeight::MEDIUM).child(title)),
             )
-            .children(lines.into_iter().filter(|l| !l.is_empty()).map(|l| div().truncate().text_size(self.fs(11.5)).text_color(muted).child(l)))
+            .children(lines.into_iter().filter(|l| !l.is_empty()).map(|l| div().truncate().text_size(self.fs(11.5)).text_color(muted).child(one_line(&l))))
     }
 
     fn task_card(&self, t: &TaskUpdate, queued: bool, wide: bool, cx: &Context<Self>) -> AnyElement {
@@ -906,7 +921,7 @@ impl AgentView {
                     .on_click(cx.listener(move |this, _, _, cx| this.select_task(Some(id.clone()), cx))),
             )
         });
-        let now = t.activity.as_ref().filter(|_| t.is_working()).map(|a| div().flex().gap_1().text_size(self.fs(12.5)).child(div().flex_none().text_color(muted).child("Now:")).child(div().min_w_0().truncate().child(a.clone())));
+        let now = t.activity.as_ref().filter(|_| t.is_working()).map(|a| div().flex().gap_1().text_size(self.fs(12.5)).child(div().flex_none().text_color(muted).child("Now:")).child(div().min_w_0().truncate().child(one_line(a))));
         // Its permission request can be answered here too; below the steps, where a working agent is followed.
         let asking = owner.filter(|_| status == Status::Waiting).and_then(waiting_tool).map(|tool| self.card().p_3().child(self.render_tool(tool, true, cx)));
         let problem = [panel.failed.clone(), t.error.clone().filter(|_| t.state == Some(TaskState::Failed))]
@@ -1180,6 +1195,15 @@ mod tests {
         assert!(card_lines(&tasks[0], "Working".into(), None, 13_000)[0].starts_with("41k tokens"), "every step brings a new count");
         let shell = TaskUpdate { kind: Some(TaskKind::Shell), ..agent("b", None) };
         assert_eq!(card_lines(&shell, "Working".into(), None, 13_000), ["Working · 12s"]);
+    }
+
+    #[test]
+    fn titles_are_one_line_without_the_folder() {
+        assert_eq!(title_line("cd /c/a; python - <<'E'\nimport sys\n  from sub"), "python - <<'E' import sys from sub");
+        assert_eq!(title_line("cd C:/a/b\nsed -i 's/x;y/z/' f && ls"), "sed -i 's/x;y/z/' f && ls");
+        assert_eq!(title_line("cd a && cat > b; ls"), "cat > b; ls");
+        assert_eq!(title_line("cd /only/this\n"), "cd /only/this");
+        assert_eq!(title_line("Run clippy; then tests"), "Run clippy; then tests");
     }
 
     #[test]

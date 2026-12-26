@@ -111,7 +111,7 @@ Third-party components keep their own licenses, including:
 
 - [GPUI](https://github.com/zed-industries/zed) (Apache-2.0), used as a dependency
 - [Material Icon Theme](crates/ui/assets/icon-themes/material/LICENSE.txt) (MIT)
-- Bundled fonts in [crates/ui/assets/fonts](crates/ui/assets/fonts) (SIL OFL 1.1): Cascadia Code, Fira Code, Geist Mono, JetBrains Mono
+- Bundled fonts in [crates/ui/assets/fonts](crates/ui/assets/fonts) (SIL OFL 1.1): Anonymous Pro, Cascadia Code, Courier Prime, Fira Code, Geist Mono, IBM Plex Mono, Inconsolata, JetBrains Mono, Maple Mono, Roboto Mono, Source Code Pro, Space Mono, Victor Mono
 - Vendored tree-sitter grammars in [crates/grammars/vendor](crates/grammars/vendor) (MIT)
 - [ThorVG](https://github.com/thorvg/thorvg) (MIT), compiled into the Lottie player
 - [Node.js](https://nodejs.org) (MIT), shipped with release builds for npm language servers

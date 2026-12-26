@@ -8,6 +8,7 @@
 //! per setting (Reset Setting, Copy Setting ID, Copy Setting as JSON), and array/object
 //! settings are edited via "Edit in settings.json".
 
+mod fonts;
 mod pets;
 
 use std::collections::HashMap;
@@ -46,6 +47,7 @@ pub(super) struct SettingsUi {
     errors: HashMap<&'static str, String>,
     /// Key of the setting whose dropdown is open.
     dropdown: Option<&'static str>,
+    fonts: fonts::FontMenu,
     /// Key of the setting whose gear menu is open.
     gear: Option<&'static str>,
     /// Language of the `@lang:` filter in the search box: the values shown are that language's effective values
@@ -224,7 +226,12 @@ impl Workspace {
             });
             let key = spec.key;
             let handle = input.focus_handle(cx);
-            blur.push(cx.on_blur(&handle, window, move |this, _, cx| this.commit_setting_input(key, cx)));
+            blur.push(cx.on_blur(&handle, window, move |this, _, cx| {
+                // While the font menu is open the input holds a filter, not a value (e.g. on Alt+Tab).
+                if this.settings_ui.as_ref().is_none_or(|ui| ui.dropdown != Some(key)) {
+                    this.commit_setting_input(key, cx);
+                }
+            }));
             inputs.push((key, input));
         }
         window.focus(&search.focus_handle(cx), cx);
@@ -234,6 +241,7 @@ impl Workspace {
             inputs,
             errors: HashMap::new(),
             dropdown: None,
+            fonts: Default::default(),
             gear: None,
             lang: None,
             _blur: blur,
@@ -265,7 +273,12 @@ impl Workspace {
     fn settings_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ui) = self.settings_ui.as_mut() else { return };
         if ui.dropdown.is_some() || ui.gear.is_some() {
-            (ui.dropdown, ui.gear) = (None, None);
+            let key = ui.dropdown.take();
+            ui.gear = None;
+            // Text typed to filter the font menu is dropped.
+            if let Some(key) = key {
+                self.show_setting_value(key, cx);
+            }
             return cx.notify();
         }
         if !ui.search.read(cx).text().is_empty() {
@@ -322,6 +335,11 @@ impl Workspace {
             None => self.edit_settings(key, |text| settings::remove_value(text, key), cx),
         }
         // Settings have been reloaded (`files_changed`): inputs show their new values.
+        self.show_setting_value(key, cx);
+    }
+
+    /// Fill the input of `key` (if it has one) from the current value.
+    fn show_setting_value(&mut self, key: &'static str, cx: &mut Context<Self>) {
         let text = display_value(&self.setting_value(key));
         if let Some(ui) = &mut self.settings_ui {
             ui.errors.remove(key);
@@ -711,8 +729,11 @@ impl Workspace {
             }
             SettingKind::Number { .. } | SettingKind::Text | SettingKind::Font => {
                 let input = ui.input(key).expect("input for a number/text setting");
-                let width = if matches!(spec.kind, SettingKind::Number { .. }) { 120. } else { 360. };
+                let width = if matches!(spec.kind, SettingKind::Number { .. }) { 120. } else { fonts::WIDTH };
                 let error = self.color("errorForeground");
+                let is_font = spec.kind == SettingKind::Font;
+                let missing = if is_font { self.missing_font(key, cx) } else { None };
+                let warning = self.color("editorWarning.foreground");
                 div()
                     .flex()
                     .flex_col()
@@ -724,22 +745,23 @@ impl Workspace {
                             .gap_1()
                             .w(px(width))
                             .max_w_full()
-                            .on_action(cx.listener(move |this, _: &Newline, _, cx| this.commit_setting_input(key, cx)))
+                            .on_action(cx.listener(move |this, _: &Newline, _, cx| match is_font {
+                                true => this.commit_font_input(key, cx),
+                                false => this.commit_setting_input(key, cx),
+                            }))
                             .child(self.input_box(input, window, cx))
-                            .when(spec.kind == SettingKind::Font, |d| d.child(self.bundled_font_menu(key, window, cx))),
+                            .when(is_font, |d| d.child(self.font_menu(key, window, cx))),
                     )
-                    .when_some(ui.errors.get(key), |d, e| {
-                        d.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .text_size(px(12.))
-                                .text_color(error)
-                                .child(icon(Icon::Warning, 13., error))
-                                .child(e.clone()),
-                        )
-                    })
+                    .children(ui.errors.get(key).map(|e| (e.clone(), error)).or(missing.map(|m| (m, warning))).map(|(text, color)| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_size(px(12.))
+                            .text_color(color)
+                            .child(icon(Icon::Warning, 13., color))
+                            .child(text)
+                    }))
                     .into_any_element()
             }
             SettingKind::Json => {
@@ -906,41 +928,6 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// Button next to a font input: menu of the fonts bundled with Tubruk. Installed fonts are typed.
-    fn bundled_font_menu(&self, key: &'static str, window: &Window, cx: &Context<Self>) -> AnyElement {
-        let open = self.settings_ui.as_ref().is_some_and(|ui| ui.dropdown == Some(key));
-        let hover = self.color("toolbar.hoverBackground");
-        let button = div()
-            .id("bundled-fonts")
-            .flex()
-            .items_center()
-            .justify_center()
-            .size(px(28.))
-            .rounded_md()
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover))
-            .child(icon(Icon::ChevronDown, 14., self.color("icon.foreground")))
-            .on_click(cx.listener(move |this, _, _, cx| this.set_settings_dropdown(Some(key), cx)));
-        let entries = || {
-            crate::bundled_families()
-                .map(|family| -> MenuEntry {
-                    Some((
-                        family.into(),
-                        Some("Included with Tubruk".into()),
-                        Box::new(move |this: &mut Workspace, _: &mut Window, cx: &mut Context<Workspace>| {
-                            this.set_settings_dropdown(None, cx);
-                            this.write_setting(key, family.into(), cx);
-                            this.refresh_setting_inputs(cx);
-                        }),
-                    ))
-                })
-                .collect()
-        };
-        self.settings_popup(open, button.into_any_element(), "bundled-fonts-menu", entries, px(32.), window, cx, |this, cx| {
-            this.set_settings_dropdown(None, cx)
-        })
-    }
-
     /// Dropdown button for setting `key`.
     fn settings_dropdown(
         &self,
@@ -990,23 +977,28 @@ impl Workspace {
         cx: &Context<Self>,
         close: fn(&mut Self, &mut Context<Self>),
     ) -> AnyElement {
-        let viewport = window.viewport_size();
         div()
             .relative()
             .flex_none()
             .child(anchor)
             .when(open, |d| {
-                let overlay: Stateful<_> = div()
-                    .id("settings-popup-overlay")
-                    .w(viewport.width)
-                    .h(viewport.height)
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| close(this, cx)));
                 let menu = self.menu_list(id, entries(), cx);
-                d.child(deferred(anchored().position(point(px(0.), px(0.))).child(overlay)).with_priority(2))
+                d.child(self.popup_overlay(window, cx, close))
                     .child(div().absolute().top(top).left_0().child(deferred(anchored().child(menu)).with_priority(3)))
             })
             .into_any_element()
+    }
+
+    /// Transparent layer over the whole window, below an open popup: a click on it only closes the popup.
+    fn popup_overlay(&self, window: &Window, cx: &Context<Self>, close: fn(&mut Self, &mut Context<Self>)) -> impl IntoElement + use<> {
+        let viewport = window.viewport_size();
+        let overlay: Stateful<_> = div()
+            .id("settings-popup-overlay")
+            .w(viewport.width)
+            .h(viewport.height)
+            .occlude()
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| close(this, cx)));
+        deferred(anchored().position(point(px(0.), px(0.))).child(overlay)).with_priority(2)
     }
 }
 
