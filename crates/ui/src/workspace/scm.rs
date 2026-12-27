@@ -727,7 +727,8 @@ impl Workspace {
     // at the end of the burst. If a folder with dozens of repos feels slow, refresh only the repos
     // whose changed paths are inside them.
     pub(super) fn refresh_git(&mut self, delay: Duration, cx: &mut Context<Self>) {
-        let Some(project) = &self.project else { return };
+        // `git status` runs programs named in `.git/config`. Without repositories nothing else here runs Git either.
+        let Some(project) = self.project.as_ref().filter(|_| self.trusted) else { return };
         let root = project.root.clone();
         let (depth, selected) = (self.settings.git_scan_depth, self.git.selected.clone());
         let known_repos: Option<Vec<Repo>> =
@@ -2566,12 +2567,14 @@ impl Workspace {
                     .child(label)
                     .on_click(cx.listener(move |this, _, window, cx| run(this, window, cx)))
             };
-            return div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .px_4()
-                .pt_2()
+            let page = div().flex().flex_col().gap_2().px_4().pt_2();
+            if !self.trusted {
+                return page
+                    .child(div().text_color(muted).child("Source control is off in Restricted Mode, because Git can run code from this folder."))
+                    .child(button("scm-trust", "Trust Folder…", |this, window, cx| this.ask_trust(window, cx)))
+                    .into_any_element();
+            }
+            return page
                 .child(div().text_color(muted).child("The folder currently open doesn't have a git repository. You can initialize a repository which will enable source control features powered by git."))
                 .child(button("scm-init", "Initialize Repository", |this, _, cx| this.git_init(cx)))
                 .child(div().pt_2().text_color(muted).child("You can directly publish this folder to a new repository on GitHub or GitLab."))

@@ -31,6 +31,8 @@ const USAGE_REFRESH: Duration = Duration::from_secs(300);
 /// How often and how long an update of the CLI in the terminal is looked for.
 const CLI_UPDATE_POLL: Duration = Duration::from_secs(5);
 const CLI_UPDATE_LIMIT: Duration = Duration::from_secs(30 * 60);
+/// Shown instead of the account: even reading it starts the CLI in the project folder, which runs its hooks.
+const UNTRUSTED: &str = "Off in Restricted Mode. Trust this folder to connect.";
 const USAGE_URL: &str = "https://claude.ai/settings/usage";
 
 pub(super) struct AgentSessions {
@@ -447,6 +449,9 @@ impl Workspace {
     /// Thread-less `codex app-server` connection for the "Codex: Sessions" view, restarted
     /// when the project folder changes (the thread list is filtered per working folder).
     fn codex_client(&mut self) -> Result<&codex::Session, String> {
+        if !self.trusted {
+            return Err(UNTRUSTED.into());
+        }
         let cwd = self.claude_cwd();
         let s = &mut self.codex_sessions;
         if s.codex.as_ref().is_none_or(|(at, _)| *at != cwd) {
@@ -461,6 +466,9 @@ impl Workspace {
 
     /// Session-less `agy acp` connection for the "Gemini: Sessions" view, like [`Self::codex_client`].
     fn gemini_client(&mut self) -> Result<&acp::Session, String> {
+        if !self.trusted {
+            return Err(UNTRUSTED.into());
+        }
         let cwd = self.claude_cwd();
         let s = &mut self.gemini_sessions;
         if s.gemini.as_ref().is_none_or(|(at, _)| *at != cwd) {
@@ -660,6 +668,10 @@ impl Workspace {
 
     /// Show the conversation of session `id` without going on with it.
     fn preview_session(&mut self, agent: Agent, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // Only Claude's transcripts can be read without its CLI.
+        if !self.trusted && agent != Agent::Claude {
+            return self.ask_trust(window, cx);
+        }
         let Some(mut info) = self.saved_session(agent, id) else { return };
         // From here on only set for a session of another project: the filter may be another one when it is resumed.
         info.cwd = self.elsewhere(agent, &info);
@@ -736,6 +748,11 @@ impl Workspace {
         self.sessions_mut(agent)._history_task = Some(cx.spawn(async move |this, cx| {
             let lists = lists.await;
             this.update(cx, |this, cx| {
+                for view in this.claude_views() {
+                    if view.read(cx).agent() == agent {
+                        view.update(cx, |v, cx| v.sync_title(&lists.history, cx));
+                    }
+                }
                 let s = this.sessions_mut(agent);
                 (s.history, s.archived, s.worktrees, s.branch, s.lists_loaded) = (lists.history, lists.archived, lists.worktrees, lists.branch, true);
                 cx.notify();
@@ -747,6 +764,12 @@ impl Workspace {
         if s.missing {
             return cx.notify();
         }
+        if !self.trusted {
+            // `loaded_at` stays: it is read as soon as the folder is trusted.
+            self.sessions_mut(agent).error = Some(UNTRUSTED.into());
+            return cx.notify();
+        }
+        let s = self.sessions_mut(agent);
         if s.loading || (!force && s.loaded_at.is_some_and(|t| t.elapsed() < USAGE_TTL)) {
             return;
         }

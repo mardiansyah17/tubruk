@@ -25,7 +25,7 @@ pub fn recent_folders() -> Vec<PathBuf> {
     platform::config_dir().map(|d| list_in(&d)).unwrap_or_default()
 }
 
-fn list_in(dir: &Path) -> Vec<PathBuf> {
+pub(super) fn list_in(dir: &Path) -> Vec<PathBuf> {
     let list: Vec<PathBuf> =
         std::fs::read(dir.join("recent.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     list.into_iter().filter(|p| p.is_dir()).collect()

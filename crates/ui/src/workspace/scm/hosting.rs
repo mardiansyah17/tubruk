@@ -336,6 +336,9 @@ impl Workspace {
         let Some(root) = self.project.as_ref().map(|p| p.root.clone()) else {
             return self.show_message(format!("Open a folder to publish it to {}", provider.name()), cx);
         };
+        if !self.trusted {
+            return self.ask_trust(window, cx);
+        }
         let then: AfterSignIn = Rc::new(move |this, account, window, cx| this.ask_repo_name(account, root.clone(), window, cx));
         match account(provider) {
             Some(account) => then(self, account, window, cx),

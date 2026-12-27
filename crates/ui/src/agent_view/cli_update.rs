@@ -266,7 +266,7 @@ impl AgentView {
     /// Setup card or update bar between the conversation and the composer.
     pub(super) fn render_cli_notice(&self, cx: &Context<Self>) -> Option<Div> {
         // An empty chat shows the setup card on the start screen.
-        let notice = self.render_setup(cx).filter(|_| !self.entries.is_empty()).or_else(|| self.render_cli_update(cx).filter(|_| self.setup.is_none()))?;
+        let notice = self.render_setup(cx).filter(|_| !self.entries.is_empty()).or_else(|| self.render_cli_update(cx).filter(|_| !self.held_back()))?;
         Some(div().flex_none().flex().justify_center().px_4().pb(px(self.transcript_bottom_pad())).child(div().w_full().max_w(px(820.)).child(notice)))
     }
 }

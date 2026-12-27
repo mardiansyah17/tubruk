@@ -79,6 +79,10 @@ the `COMMANDS` table in `crates/ui/src/lib.rs` maps those names to GPUI actions.
   may be used, and only as dependencies. Zed's editor crates (`editor`, `multi_buffer`,
   `language`, `workspace`, etc.) are GPL-licensed: don't use them and don't imitate their code.
   Examples in `crates/gpui/examples` (Apache-2.0) may be used as an API reference.
+- **Nothing runs code of an untrusted folder.** A folder opened for the first time is asked about (`ui/src/workspace/trust.rs`,
+  `<config>/trusted.json`). Until it is trusted `Workspace::trusted` is false (Restricted Mode) and agents, language servers, debug
+  adapters, formatters, and Git are not started; even reading an agent's account runs the project's hooks. New code that starts a
+  program in the project folder on its own must check that field (`AgentView::trusted` in agent views).
 - **Every crate has unit tests** (`#[cfg(test)] mod tests`). New logic brings at least one
   test that fails if the logic breaks.
 - **New grammars** go in as dynamic grammars: feature + a line in the `grammars!` macro in `crates/grammars`,

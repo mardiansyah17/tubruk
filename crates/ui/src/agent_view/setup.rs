@@ -1,11 +1,11 @@
-//! The agent's CLI is not installed: a card in the chat that runs the vendor's installer in a terminal, and a watch
+//! What keeps the agent from starting. The project folder is not trusted: a card that asks for it. The CLI is not installed: a card in the chat that runs the vendor's installer in a terminal, and a watch
 //! that starts the agent as soon as the CLI shows up, however it was installed.
 
 use std::time::Duration;
 
 use gpui::{Context, Div, FontWeight, Task, div, prelude::*};
 
-use super::{AccountChanged, AgentView, RunInTerminal};
+use super::{AccountChanged, AgentView, AskTrust, RunInTerminal};
 
 const CHECK_EVERY: Duration = Duration::from_secs(3);
 /// The installer may still be writing the program when it is first seen.
@@ -46,6 +46,24 @@ impl AgentView {
         self.setup = Some(Setup { installing: false, _watch });
     }
 
+    /// There is no agent to talk to: the folder is not trusted, or the CLI is missing.
+    pub(super) fn held_back(&self) -> bool {
+        !self.trusted || self.setup.is_some()
+    }
+
+    /// The folder is trusted from now on: start the agent, with the session that was open.
+    pub(crate) fn set_trusted(&mut self, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.trusted, true) {
+            return;
+        }
+        // Only a preview: it needs no process.
+        if !self.is_previewing() {
+            self.start(cx);
+        }
+        self.reload_history(cx);
+        cx.notify();
+    }
+
     fn install(&mut self, cx: &mut Context<Self>) {
         let Some(setup) = &mut self.setup else { return };
         setup.installing = true;
@@ -53,8 +71,30 @@ impl AgentView {
         cx.notify();
     }
 
-    /// What is missing and how to install it; `None` when the CLI is there.
+    fn render_untrusted(&self, cx: &Context<Self>) -> Div {
+        let name = self.agent.name();
+        self.attention_card()
+            .w_full()
+            .gap_3()
+            .p_4()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(self.color("foreground")).child("This folder isn't trusted"))
+                    .child(div().text_size(self.fs(12.5)).text_color(self.color("descriptionForeground")).child(format!(
+                        "{name} runs hooks and settings from the project folder as soon as it starts, so it stays off in Restricted Mode."
+                    ))),
+            )
+            .child(div().flex().child(self.button("setup-trust", "Trust Folder…", true, cx, |_, cx| cx.emit(AskTrust))))
+    }
+
+    /// What is missing and how to get it; `None` when the agent can start.
     pub(super) fn render_setup(&self, cx: &Context<Self>) -> Option<Div> {
+        if !self.trusted {
+            return Some(self.render_untrusted(cx));
+        }
         let installing = self.setup.as_ref()?.installing;
         let agent = self.agent;
         let (fg, muted) = (self.color("foreground"), self.color("descriptionForeground"));

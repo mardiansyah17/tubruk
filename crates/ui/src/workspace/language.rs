@@ -1229,6 +1229,9 @@ impl Workspace {
     /// Servers for `path` (main first, then extra servers whose project conditions are met),
     /// started first if not yet. Those not usable yet (downloading, failed) are left out.
     fn start_servers(&mut self, path: &Path, cx: &mut Context<Self>) -> Vec<String> {
+        if !self.trusted {
+            return Vec::new();
+        }
         // Extension first, then the full file name (`Dockerfile`, `CMakeLists.txt`).
         let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_ascii_lowercase) else { return Vec::new() };
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");

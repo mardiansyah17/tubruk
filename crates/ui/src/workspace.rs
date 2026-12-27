@@ -35,6 +35,7 @@ mod settings_ui;
 mod sidebar;
 mod tabs;
 mod timeline;
+mod trust;
 mod update;
 pub(crate) use update::parse_version;
 
@@ -99,7 +100,7 @@ pub use extensions::Extensions;
 pub use recent::{folder_to_restore, recent_folders};
 
 use crate::EditorView;
-use crate::agent_view::{AccountChanged, Agent, AgentView, CliUpdateEvent, NewSession, OpenClaudeSettings, OpenDiff, OpenFile, ResumePreview, RunInTerminal};
+use crate::agent_view::{AccountChanged, Agent, AgentView, AskTrust, CliUpdateEvent, NewSession, OpenClaudeSettings, OpenDiff, OpenFile, ResumePreview, RunInTerminal};
 use crate::diff_view::{CloseDiff, DiffView};
 use crate::asset_view::AssetView;
 use crate::markdown_preview::MarkdownPreview;
@@ -128,6 +129,7 @@ actions!(
         OpenFolder,
         CloseFolder,
         OpenRecent,
+        ManageTrust,
         NewWindow,
         QuickOpen,
         GoToSymbol,
@@ -561,6 +563,8 @@ pub struct Workspace {
     /// Unsaved changes and active file last reported to the OS (macOS: dot in the close button, window document).
     os_document: (bool, Option<PathBuf>),
     project: Option<Project>,
+    /// The user trusts the open folder; `false` = Restricted Mode, nothing that can run its code is started (`trust.rs`).
+    trusted: bool,
     /// The watcher and the task receiving its events; stop when replaced/dropped.
     _watcher: Option<project::Watcher>,
     _watch_task: Option<Task<()>>,
@@ -874,6 +878,7 @@ impl Workspace {
             title: String::new(),
             os_document: Default::default(),
             project: None,
+            trusted: true,
             _watcher: None,
             _watch_task: None,
             files_cache: None,
@@ -1248,7 +1253,7 @@ impl Workspace {
     /// A new chat tab (`agent`) in the project folder (or working folder), connected to the workspace.
     fn new_agent(&mut self, agent: Agent, window: &mut Window, cx: &mut Context<Self>) -> Entity<AgentView> {
         let cwd = self.claude_cwd();
-        let view = cx.new(|cx| AgentView::new(agent, cwd, &self.settings, &self.theme, cx));
+        let view = cx.new(|cx| AgentView::new(agent, cwd, self.trusted, &self.settings, &self.theme, cx));
         cx.observe(&view, |_, _, cx| cx.notify()).detach();
         cx.subscribe_in(&view, window, |this, claude, e: &OpenDiff, window, cx| this.open_diff(claude, e, window, cx)).detach();
         cx.subscribe_in(&view, window, |this, _, e: &OpenFile, window, cx| {
@@ -1262,6 +1267,7 @@ impl Workspace {
         cx.subscribe_in(&view, window, |this, view, _: &AccountChanged, _, cx| this.account_changed(view.read(cx).agent(), cx)).detach();
         cx.subscribe_in(&view, window, |this, view, e: &ResumePreview, window, cx| this.resume_preview(view, e.0.clone(), window, cx)).detach();
         cx.subscribe_in(&view, window, |this, _, e: &RunInTerminal, window, cx| this.run_in_terminal(None, e.0.clone(), window, cx)).detach();
+        cx.subscribe_in(&view, window, |this, _, _: &AskTrust, window, cx| this.ask_trust(window, cx)).detach();
         cx.subscribe_in(&view, window, |this, view, e: &CliUpdateEvent, window, cx| {
             let agent = view.read(cx).agent();
             match e {
@@ -1467,6 +1473,8 @@ impl Workspace {
             .detach();
             return;
         }
+        // Before the folder becomes a recent one.
+        self.trusted = trust::is_trusted(&root);
         let mut project = Project::open(root.clone());
         project.exclude = self.settings.excluded_globs();
         project.exclude_git_ignore = self.settings.exclude_git_ignore;
@@ -1516,6 +1524,7 @@ impl Workspace {
         self.run_project_search(true, cx);
         self.refresh_git(Duration::ZERO, cx);
         self.restore_session(&root, window, cx);
+        self.ask_trust(window, cx);
         cx.notify();
     }
 
@@ -3053,6 +3062,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &FocusGroup3, window, cx| this.focus_group(2, window, cx)))
             .on_action(cx.listener(Self::open_folder_action))
             .on_action(cx.listener(Self::close_folder))
+            .on_action(cx.listener(Self::manage_trust))
             .on_action(cx.listener(Self::open_recent))
             .on_action(cx.listener(|this, _: &NewWindow, window, cx| {
                 if let Err(e) = open_window_like(Vec::new(), window, cx) {

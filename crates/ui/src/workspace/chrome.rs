@@ -1481,6 +1481,19 @@ impl Workspace {
                     .on_click(cx.listener(|this, _, _, cx| this.show_sidebar(SidebarView::Explorer, cx))),
             );
         }
+        if !self.trusted {
+            let (fg, hover) = (self.color(bar_fg), self.color("statusBarItem.hoverBackground"));
+            left = left.child(
+                item("sb-trust")
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .active(|s| s.opacity(0.7))
+                    .child(icon(Icon::Lock, 13., fg))
+                    .child("Restricted Mode")
+                    .tooltip(self.tooltip("Agents, language servers, debugging, formatters, and Git are off. Click to trust this folder.".into()))
+                    .on_click(cx.listener(|this, _, window, cx| this.ask_trust(window, cx))),
+            );
+        }
         // Branch of the active file's repo (may be a nested repo), or the repo selected in Source Control,
         // then the sync status with its upstream.
         if let Some((repo, status)) = self.active_git(cx)

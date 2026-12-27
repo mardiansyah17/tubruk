@@ -153,6 +153,9 @@ impl Workspace {
     /// Format `view` with the project's formatter; `None` if there is none (use the language server).
     /// The task finishes after the result is applied (or fails).
     pub(super) fn external_format(&mut self, view: &Entity<EditorView>, cx: &mut Context<Self>) -> Option<Task<()>> {
+        if !self.trusted {
+            return None;
+        }
         let v = view.read(cx);
         let editor = &v.editor;
         let path = editor.path()?;

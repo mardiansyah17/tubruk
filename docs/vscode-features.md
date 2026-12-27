@@ -291,7 +291,7 @@ development, inline completions (ghost text), watch/hover in debug, and advanced
 | Untitled files | ✅ | |
 | Local History (`localHistory`) | ✅ | |
 | Multi-root workspace (`.code-workspace`) | ❌ | |
-| Workspace trust | ❌ | |
+| Workspace trust | ✅ | Asked per folder, Restricted Mode; single files opened without a folder are not asked about |
 | Large file / binary file handling | 🟡 | > 8 MB without highlighting |
 | Image/audio/video preview (`mediaPreview`) | ❌ | |
 | Hex editor / binary | ❌ | |

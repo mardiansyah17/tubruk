@@ -74,6 +74,8 @@ impl AgentView {
                 this.load_aside();
                 this.title = Some(info.title);
                 this.start(cx);
+                // A tab restored at startup only knows the title it had back then.
+                this.reload_history(cx);
                 this.follow_end();
                 cx.notify();
             })

@@ -471,6 +471,9 @@ impl Workspace {
 
     /// Start the adapter for `config` (already resolved) then start its session.
     pub(super) fn launch_session(&mut self, config: LaunchConfig, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.trusted {
+            return self.ask_trust(window, cx);
+        }
         let adapter = match dap::resolve_adapter(&config.type_, &self.settings.debug_adapters) {
             Ok(adapter) => adapter,
             Err(e) => return self.debug_error(format!("{e:#}"), cx),

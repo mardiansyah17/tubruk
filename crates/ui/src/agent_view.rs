@@ -967,6 +967,9 @@ pub(crate) struct ResumePreview(pub(crate) SessionInfo);
 /// Ask the workspace to run this shell line in a new terminal.
 pub(crate) struct RunInTerminal(pub(crate) String);
 
+/// Ask the user whether the project folder is trusted.
+pub(crate) struct AskTrust;
+
 /// The agent account changed (Codex login/logout, or its CLI was just installed): the sessions side bar rereads the
 /// account and its quota.
 pub(crate) struct AccountChanged;
@@ -979,6 +982,7 @@ impl EventEmitter<OpenClaudeSettings> for AgentView {}
 impl EventEmitter<AccountChanged> for AgentView {}
 impl EventEmitter<ResumePreview> for AgentView {}
 impl EventEmitter<RunInTerminal> for AgentView {}
+impl EventEmitter<AskTrust> for AgentView {}
 impl EventEmitter<CliUpdateEvent> for AgentView {}
 
 pub(crate) struct AgentView {
@@ -1054,6 +1058,9 @@ pub(crate) struct AgentView {
     session: Option<Session>,
     /// The CLI is not installed: the chat offers to install it and waits for it.
     setup: Option<setup::Setup>,
+    /// The project folder is trusted. The CLIs don't ask themselves when another program runs them, and a hook of the
+    /// project runs as soon as they start.
+    trusted: bool,
     /// A newer version of the CLI is available or being installed.
     cli_update: Option<cli_update::CliUpdate>,
     _update_watch: Option<Task<()>>,
@@ -1193,7 +1200,7 @@ pub(crate) struct AgentView {
 }
 
 impl AgentView {
-    pub(crate) fn new(agent: Agent, cwd: PathBuf, settings: &Settings, theme: &Theme, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(agent: Agent, cwd: PathBuf, trusted: bool, settings: &Settings, theme: &Theme, cx: &mut Context<Self>) -> Self {
         crate::bookmarks::ensure(cx);
         let input = cx.new(|cx| {
             let mut v = EditorView::multiline_input(settings, theme, cx);
@@ -1280,6 +1287,7 @@ impl AgentView {
             cwd,
             session: None,
             setup: None,
+            trusted,
             cli_update: None,
             _update_watch: None,
             session_id: None,
@@ -1415,6 +1423,14 @@ impl AgentView {
         cx.notify();
     }
 
+    /// Take over the title the open session has in `history`: Claude Code and Gemini think of one during the first turn,
+    /// and a session can be renamed elsewhere (Codex: only that, its own list shows the first prompt too).
+    pub(crate) fn sync_title(&mut self, history: &[SessionInfo], cx: &mut Context<Self>) {
+        if let Some(title) = newer_title(history, self.session_id(), self.session_title()) {
+            self.set_title(title.to_string(), cx);
+        }
+    }
+
     pub(crate) fn is_busy(&self) -> bool {
         self.busy
     }
@@ -1526,6 +1542,10 @@ impl AgentView {
 
     /// Run the CLI (resuming the previous session if any) and stream its events to the view.
     fn start(&mut self, cx: &mut Context<Self>) {
+        if !self.trusted {
+            self.loading = false;
+            return cx.notify();
+        }
         self.generation += 1;
         self.suggestion = None;
         // Tasks belong to the process that ran them.
@@ -1595,8 +1615,13 @@ impl AgentView {
                                 if account {
                                     cx.emit(AccountChanged);
                                 }
-                                let spent = account || matches!(e, Event::TurnEnd { .. });
+                                let ended = matches!(e, Event::TurnEnd { .. });
+                                let spent = account || ended;
                                 this.on_event(e);
+                                if ended {
+                                    // For the title, see `sync_title`.
+                                    this.reload_history(cx);
+                                }
                                 if spent {
                                     this.refresh_gemini_usage(cx);
                                 }
@@ -2091,8 +2116,8 @@ impl AgentView {
 
     fn run_action(&mut self, action: Action, cx: &mut Context<Self>) {
         self.menu = None;
-        // Answered by the CLI; the chat already shows how to install it.
-        if self.setup.is_some() && matches!(action, Action::Permissions | Action::Hooks | Action::Plugins | Action::Login | Action::Logout) {
+        // Answered by the CLI; the chat already shows what it is waiting for.
+        if self.held_back() && matches!(action, Action::Permissions | Action::Hooks | Action::Plugins | Action::Login | Action::Logout) {
             return cx.notify();
         }
         match action {
@@ -2283,8 +2308,9 @@ impl AgentView {
         };
         cx.spawn(async move |this, cx| {
             let Ok(mut history) = history.await else { return };
-            history.truncate(MAX_HISTORY);
             this.update(cx, |this, cx| {
+                this.sync_title(&history, cx);
+                history.truncate(MAX_HISTORY);
                 this.history = history;
                 cx.notify();
             })
@@ -2349,7 +2375,7 @@ impl AgentView {
             self.start(cx);
         }
         // The message stays in the composer until there is an agent to send it to.
-        if self.setup.is_some() || self.held_by_update() {
+        if self.held_back() || self.held_by_update() {
             return cx.notify();
         }
         if let Some(subtype) = dialog::command_request(&text).filter(|s| self.agent.supports_dialog(s)) {
@@ -2383,7 +2409,7 @@ impl AgentView {
         if self.session.is_none() && !self.held_by_update() {
             self.start(cx);
         }
-        if self.setup.is_some() || self.held_by_update() {
+        if self.held_back() || self.held_by_update() {
             if self.input.read(cx).text().trim().is_empty() {
                 self.input.update(cx, |v, cx| v.set_text(&text, cx));
             }
@@ -5678,6 +5704,13 @@ impl Focusable for AgentView {
     }
 }
 
+/// Title of session `id` in `history`, if it is not `current` already and not just a stand-in for a missing one.
+fn newer_title<'a>(history: &'a [SessionInfo], id: Option<&str>, current: Option<&str>) -> Option<&'a str> {
+    let saved = history.iter().find(|h| Some(h.id.as_str()) == id)?;
+    let title = Some(saved.title.as_str()).filter(|t| !matches!(*t, "Untitled" | "(session)"))?;
+    (Some(title) != current).then_some(title)
+}
+
 /// Session title for a tooltip: whole, unless it is a pasted prompt.
 pub(crate) fn title_tip(title: &str) -> String {
     match title.char_indices().nth(300) {
@@ -6266,7 +6299,11 @@ impl Render for AgentView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
         let placeholder = self.offered_suggestion(cx).map_or_else(|| default_placeholder(self.agent), |s| format!("{s}   (Tab to use)"));
-        let placeholder = if self.setup.is_some() { format!("Install {} to send messages…", self.agent.cli()) } else { placeholder };
+        let placeholder = match self.trusted {
+            false => "Trust this folder to send messages…".into(),
+            true if self.setup.is_some() => format!("Install {} to send messages…", self.agent.cli()),
+            true => placeholder,
+        };
         self.input.update(cx, |v, cx| v.set_placeholder(placeholder, cx));
         if let Some(handle) = self.focus_next.take() {
             window.focus(&handle, cx);
@@ -7238,6 +7275,17 @@ fn clip_lines_to(text: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn open_session_takes_over_its_saved_title() {
+        let history = [SessionInfo::new("a", "Other", UNIX_EPOCH), SessionInfo::new("b", "AI title", UNIX_EPOCH)];
+        assert_eq!(newer_title(&history, Some("b"), Some("first prompt")), Some("AI title"));
+        assert_eq!(newer_title(&history, Some("b"), Some("AI title")), None, "nothing to redraw");
+        assert_eq!(newer_title(&history, Some("c"), Some("first prompt")), None, "not saved yet: keeps the prompt");
+        assert_eq!(newer_title(&history, None, None), None, "a new chat");
+        let unnamed = [SessionInfo::new("b", "Untitled", UNIX_EPOCH)];
+        assert_eq!(newer_title(&unnamed, Some("b"), Some("first prompt")), None, "the prompt says more");
+    }
+
     #[test]
     fn only_the_newest_auto_opened_tool_stays_open() {
         let tool = |id: &str, name: &str| Tool::new(id.into(), name.into(), json!({}), None);
