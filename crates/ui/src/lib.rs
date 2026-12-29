@@ -210,6 +210,7 @@ const COMMANDS: &[(&str, ActionFn, Option<&str>)] = &[
     ("editor.action.inspectTMScopes", || Box::new(InspectTokens), Some("Editor")),
     ("editor.action.triggerSuggest", || Box::new(TriggerSuggest), Some("Editor")),
     ("editor.action.rename", || Box::new(RenameSymbol), Some("Editor")),
+    ("deleteFile", || Box::new(DeletePermanently), Some("Explorer")),
     ("editor.action.formatDocument", || Box::new(FormatDocument), Some("Editor")),
     ("editor.action.formatSelection", || Box::new(FormatSelection), Some("Editor")),
     ("editor.action.goToReferences", || Box::new(FindReferences), Some("Editor")),
@@ -539,6 +540,7 @@ const CONTEXT_KEYS: &[(&str, &str, &str)] = &[
     ("ctrl+y", "redo", "Explorer"),
     ("ctrl+shift+z", "redo", "Explorer"),
     ("delete", "deleteRight", "Explorer"),
+    ("shift+delete", "deleteFile", "Explorer"),
     ("f2", "editor.action.rename", "Explorer"),
     // Markdown Preview text selection.
     ("ctrl+c", "editor.action.clipboardCopyAction", "MarkdownPreview"),
@@ -1013,6 +1015,7 @@ const MAC_EXTRA_KEYS: &[(&str, &str, Option<&str>)] = &[
     ("enter", "editor.action.rename", Some("Explorer")),
     ("cmd+down", "type.newline", Some("Explorer")),
     ("cmd+backspace", "deleteRight", Some("Explorer")),
+    ("cmd+alt+backspace", "deleteFile", Some("Explorer")),
 ];
 
 /// Primary modifier prefix in UI text: `Ctrl+` (Windows/Linux) or `⌘` (macOS), e.g. "⌘Enter".

@@ -19,6 +19,8 @@ pub mod media;
 pub mod overlay;
 #[cfg(feature = "secret")]
 pub mod secret;
+#[cfg(feature = "trash")]
+pub mod trash;
 pub mod update;
 #[cfg(feature = "video")]
 pub mod video;

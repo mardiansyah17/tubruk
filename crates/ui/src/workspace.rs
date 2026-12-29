@@ -140,6 +140,7 @@ actions!(
         OpenSettingsUi,
         OpenKeybindings,
         SelectTheme,
+        DeletePermanently,
         ToggleSidebar,
         ZoomIn,
         ZoomOut,

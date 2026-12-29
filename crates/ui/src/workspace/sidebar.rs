@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use editor::{Editor, Query};
@@ -15,10 +16,10 @@ use project::{DirEntry, FileMatches, Project};
 
 use super::chrome::{MenuEntry, item};
 use super::context_menu::Target;
-use super::{SearchOption, SearchOptions, ToggleSidebar, Workspace};
+use super::{DeletePermanently, SearchOption, SearchOptions, ToggleSidebar, Workspace};
 use crate::EditorView;
 use crate::anim;
-use super::file_undo::{Step, move_path};
+use super::file_undo::{Stash, Step, copy_new, remove};
 use crate::editor_view::{
     CollapseCursors, Copy, Cut, Delete, MoveDown, MoveLeft, MoveLineEnd, MoveLineStart, MoveRight, MoveUp, Newline, Paste, Redo, RenameSymbol,
     SelectAll, SelectDown, SelectUp, Tab, Undo,
@@ -183,8 +184,7 @@ fn image_file(format: ImageFormat, bytes: Vec<u8>) -> (&'static str, Vec<u8>) {
 }
 
 /// Copy a file, or a folder with its contents.
-// ponytail: synchronous on the UI thread and symlinks to folders are followed (can loop if one points to
-// its parent); move to the background executor if big folders feel stuck.
+// ponytail: symlinks to folders are followed (one that points to its parent repeats until the path is too long).
 pub(super) fn copy_all(src: &Path, to: &Path) -> std::io::Result<()> {
     if !src.is_dir() {
         return std::fs::copy(src, to).map(drop);
@@ -195,6 +195,53 @@ pub(super) fn copy_all(src: &Path, to: &Path) -> std::io::Result<()> {
         copy_all(&entry.path(), &to.join(entry.file_name()))?;
     }
     Ok(())
+}
+
+/// Copy `srcs` into `dir` (see `Workspace::copy_paths`): the steps done, and a message per item that failed.
+fn copy_into(stash: &Stash, srcs: Vec<PathBuf>, dir: &Path, replace: bool) -> (Vec<Step>, Vec<String>) {
+    let (mut steps, mut errors) = (Vec::new(), Vec::new());
+    for src in srcs {
+        let name = shown_name(&src);
+        if dir.starts_with(&src) {
+            errors.push(format!("Cannot copy '{name}' into itself"));
+            continue;
+        }
+        let replacing = replace && replaces(&src, dir);
+        let Some(to) = (if replacing { Some(dir.join(&name)) } else { copy_destination(&src, dir) }) else { continue };
+        let old = match replacing.then(|| stash.put_away(&to)).transpose() {
+            Ok(old) => old.flatten(),
+            Err(e) => {
+                errors.push(format!("Failed to replace '{name}': {e}"));
+                continue;
+            }
+        };
+        match copy_new(&src, &to) {
+            Ok(()) => {
+                if replacing {
+                    steps.push(Step::Delete { path: to.clone(), held: old });
+                }
+                steps.push(Step::Create { path: to, held: None });
+            }
+            Err(e) => {
+                // The old one is restored.
+                let kept = old.map_or(Ok(()), |old| stash.bring_back(&old, &to));
+                errors.push(format!("Failed to copy '{name}': {e}"));
+                if let Err(e) = kept {
+                    errors.push(format!("Could not restore the old '{name}': {e}"));
+                }
+            }
+        }
+    }
+    (steps, errors)
+}
+
+fn shown_name(path: &Path) -> String {
+    path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+/// One name per line, for dialogs.
+fn names(paths: &[PathBuf]) -> String {
+    paths.iter().map(|p| shown_name(p)).collect::<Vec<_>>().join("\n")
 }
 
 /// Contents of a folder unrolling below it, or rolling up again.
@@ -253,6 +300,8 @@ pub(super) struct Explorer {
     followed: Option<PathBuf>,
     /// Undo/redo of file operations (Ctrl+Z / Ctrl+Y while the explorer is focused).
     pub(super) history: super::file_undo::FileHistory,
+    /// Paths (absolute) of the file operations running in the background, one list each; their rows are dimmed.
+    working: Vec<Vec<PathBuf>>,
 }
 
 impl Explorer {
@@ -916,7 +965,7 @@ impl Workspace {
                             .overflow_hidden()
                             .when(picked && !selected, |d| d.bg(selection_bg))
                             .top(px(offset))
-                            .opacity(if cut.contains(&abs) { 0.5 * alpha } else { alpha })
+                            .opacity(if cut.contains(&abs) || this.explorer.working.iter().flatten().any(|p| abs.starts_with(p)) { 0.5 * alpha } else { alpha })
                             // Everything in the folder a dragged file would land in, like VS Code.
                             .when(inside, |d| d.bg(drop_bg))
                             .children(
@@ -1087,7 +1136,13 @@ impl Workspace {
             .on_action(cx.listener(|this, _: &Delete, window, cx| {
                 this.explorer_key(window, cx, |this, window, cx| {
                     let paths = this.explorer_targets();
-                    this.delete_paths(paths, window, cx);
+                    this.delete_paths(paths, false, window, cx);
+                })
+            }))
+            .on_action(cx.listener(|this, _: &DeletePermanently, window, cx| {
+                this.explorer_key(window, cx, |this, window, cx| {
+                    let paths = this.explorer_targets();
+                    this.delete_paths(paths, true, window, cx);
                 })
             }))
             .on_action(cx.listener(|this, _: &Undo, window, cx| this.explorer_key(window, cx, |this, window, cx| this.explorer_undo(false, window, cx))))
@@ -1158,7 +1213,7 @@ impl Workspace {
                     item("Rename…", Some("F2".into()), move |this, window, cx| this.start_inline_rename(p1.clone(), window, cx)),
                     item("Delete", Some("Delete".into()), move |this, window, cx| {
                         let paths = this.explorer_targets();
-                        this.delete_paths(paths, window, cx)
+                        this.delete_paths(paths, false, window, cx)
                     }),
                 ]);
             }
@@ -1241,8 +1296,7 @@ impl Workspace {
         if let Err(e) = created {
             return self.show_message(format!("Failed to create {}: {e}", path.display()), cx);
         }
-        let stash = self.explorer.history.stash_path();
-        self.explorer.history.record(vec![Step { from: stash, to: top }]);
+        self.explorer.history.record(vec![Step::Create { path: top, held: None }]);
         if let Some(project) = self.project.clone() {
             self.explorer.refresh(&project);
         }
@@ -1252,72 +1306,159 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Run a file operation on `paths` in the background: big folders take a while, and the window must stay alive.
+    /// `None` if another folder was opened in the meantime.
+    fn file_work<T: Send + 'static>(&mut self, paths: Vec<PathBuf>, work: impl FnOnce(&Stash) -> T + Send + 'static, cx: &mut Context<Self>) -> Task<Option<T>> {
+        let stash = self.explorer.history.stash.clone();
+        self.explorer.working.push(paths.clone());
+        cx.notify();
+        let running = cx.background_executor().spawn({
+            let stash = stash.clone();
+            async move { work(&stash) }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = running.await;
+            this.update(cx, |this, cx| {
+                if !Arc::ptr_eq(&this.explorer.history.stash, &stash) {
+                    return None;
+                }
+                if let Some(i) = this.explorer.working.iter().position(|w| *w == paths) {
+                    this.explorer.working.remove(i);
+                }
+                cx.notify();
+                Some(result)
+            })
+            .ok()
+            .flatten()
+        })
+    }
+
     /// Undo (or redo) the last file operation in the explorer.
     fn explorer_undo(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let steps = if redo { self.explorer.history.redo() } else { self.explorer.history.undo() };
-        let Some(steps) = steps else { return };
-        for s in steps {
-            let result = match (self.explorer.history.in_stash(&s.from), self.explorer.history.in_stash(&s.to)) {
-                // Out of the stash: no tabs need to follow.
-                (true, _) => move_path(&s.from, &s.to).map_err(|e| e.to_string()),
-                (_, true) => {
-                    self.close_tabs_under(&s.from, window, cx);
-                    move_path(&s.from, &s.to).map_err(|e| e.to_string())
-                }
-                // Rename/move within the project: tabs that have the file open move with it.
-                _ => self.apply_op(super::refactor::EditOp::Rename { from: s.from.clone(), to: s.to.clone(), overwrite: false, ignore: false }, window, cx),
-            };
-            if let Err(e) = result {
-                self.explorer.history.forget_last(!redo);
-                self.show_message(format!("Could not {} file operation: {e}", if redo { "redo" } else { "undo" }), cx);
-                break;
-            }
+        // The running operation is the last one, but isn't in the history yet.
+        if !self.explorer.working.is_empty() {
+            return self.show_message("Wait until the running file operation is done".into(), cx);
         }
+        let Some(mut op) = self.explorer.history.take(!redo) else { return };
+        let failed = move |e: String| format!("Could not {} file operation: {e}", if redo { "redo" } else { "undo" });
+        // Rename/move within the project: tabs that have the file open move with it.
+        if let [Step::Rename { from, to }] = op.as_slice() {
+            let (from, to) = if redo { (from.clone(), to.clone()) } else { (to.clone(), from.clone()) };
+            match self.apply_op(super::refactor::EditOp::Rename { from, to, overwrite: false, ignore: false }, window, cx) {
+                Ok(()) => self.explorer.history.done(op, !redo),
+                Err(e) => self.show_message(failed(e), cx),
+            }
+            return self.refresh_explorer(cx);
+        }
+        let mut paths = Vec::new();
+        for step in &op {
+            let (path, vanish) = match step {
+                Step::Rename { .. } => continue,
+                Step::Delete { path, .. } => (path, redo),
+                Step::Create { path, .. } => (path, !redo),
+            };
+            if vanish {
+                self.close_tabs_under(path, window, cx);
+            }
+            paths.push(path.clone());
+        }
+        let work = self.file_work(
+            paths,
+            move |stash| {
+                let result = stash.run(&mut op, !redo);
+                (op, result)
+            },
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            let Some((op, result)) = work.await else { return };
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => this.explorer.history.done(op, !redo),
+                    Err(e) => this.show_message(failed(e.to_string()), cx),
+                }
+                this.refresh_explorer(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn refresh_explorer(&mut self, cx: &mut Context<Self>) {
         if let Some(project) = self.project.clone() {
             self.explorer.refresh(&project);
         }
         cx.notify();
     }
 
-    /// Delete a file/folder from the explorer, after confirmation; its tab is closed.
-    // ponytail: moved to the `file_undo` stash (lost when the folder closes), not the Recycle Bin.
-    fn delete_paths(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        let name = |p: &Path| p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
-        let (message, detail) = match paths.as_slice() {
+    /// Delete files/folders from the explorer, after confirmation: to the Recycle Bin (Ctrl+Z brings them back), or
+    /// for good with `permanent`.
+    fn delete_paths(&mut self, paths: Vec<PathBuf>, permanent: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let verb = if permanent { "permanently delete" } else { "delete" };
+        let message = match paths.as_slice() {
             [] => return,
-            [path] => (
-                format!("Are you sure you want to delete '{}'?", name(path)),
-                format!("You can restore this {} with Undo ({}Z) in the Explorer until the folder is closed.", if path.is_dir() { "folder" } else { "file" }, crate::secondary_prefix()),
-            ),
-            many => (
-                format!("Are you sure you want to delete the following {}?", plural(many.len(), "item")),
-                format!("{}\n\nYou can restore them with Undo ({}Z) in the Explorer until the folder is closed.", many.iter().map(|p| name(p)).collect::<Vec<_>>().join("\n"), crate::secondary_prefix()),
-            ),
+            [path] => format!("Are you sure you want to {verb} '{}'{}?", shown_name(path), if path.is_dir() { " and its contents" } else { "" }),
+            many => format!("Are you sure you want to {verb} the following {}?", plural(many.len(), "item")),
         };
-        let answer = window.prompt(PromptLevel::Warning, &message, Some(&detail), &["Delete", "Cancel"], cx);
+        let (one, bin) = (paths.len() == 1, platform::trash::NAME);
+        let note = match permanent {
+            true => "This action is irreversible!".to_string(),
+            false => format!("You can restore {} from the {bin}, or with Undo ({}Z) in the Explorer.", if one { "it" } else { "them" }, crate::secondary_prefix()),
+        };
+        let detail = if one { note } else { format!("{}\n\n{note}", names(&paths)) };
+        let button = if permanent { "Delete Permanently" } else { "Delete" };
+        let answer = window.prompt(PromptLevel::Warning, &message, Some(&detail), &[button, "Cancel"], cx);
         cx.spawn_in(window, async move |this, cx| {
-            if answer.await != Ok(0) {
-                return;
+            if answer.await == Ok(0) {
+                this.update_in(cx, |this, window, cx| this.delete_confirmed(paths, permanent, window, cx)).ok();
             }
-            this.update_in(cx, |this, window, cx| {
-                // Moved to the stash, not deleted, so it can be undone.
-                let mut steps = Vec::new();
-                for path in paths.into_iter().filter(|p| p.exists()) {
-                    let stash = this.explorer.history.stash_path();
-                    this.close_tabs_under(&path, window, cx);
-                    match move_path(&path, &stash) {
-                        Ok(()) => steps.push(Step { from: path, to: stash }),
-                        Err(e) => this.show_message(format!("Failed to delete {}: {e}", path.display()), cx),
+        })
+        .detach();
+    }
+
+    /// Items the Recycle Bin doesn't take (network drive, too big, in use) are offered to be deleted for good.
+    fn delete_confirmed(&mut self, paths: Vec<PathBuf>, permanent: bool, window: &mut Window, cx: &mut Context<Self>) {
+        for path in &paths {
+            self.close_tabs_under(path, window, cx);
+        }
+        self.explorer.selected.clear();
+        let targets = paths.clone();
+        let work = self.file_work(
+            paths,
+            move |_| {
+                let (mut steps, mut failed) = (Vec::new(), Vec::new());
+                for path in targets.into_iter().filter(|p| p.symlink_metadata().is_ok()) {
+                    let result = if permanent { remove(&path).map(|()| None) } else { platform::trash::put(&path) };
+                    match result {
+                        Ok(_) if permanent => {}
+                        Ok(held) => steps.push(Step::Delete { path, held }),
+                        Err(e) => failed.push((path, e.to_string())),
                     }
                 }
+                (steps, failed)
+            },
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let Some((steps, failed)) = work.await else { return };
+            let answer = this.update_in(cx, |this, window, cx| {
                 this.explorer.history.record(steps);
-                this.explorer.selected.clear();
-                if let Some(project) = this.project.clone() {
-                    this.explorer.refresh(&project);
+                this.refresh_explorer(cx);
+                let (_, error) = failed.first()?;
+                let paths: Vec<PathBuf> = failed.iter().map(|(p, _)| p.clone()).collect();
+                if permanent {
+                    this.show_message(format!("Failed to delete {}: {error}", names(&paths)), cx);
+                    return None;
                 }
-                cx.notify();
-            })
-            .ok();
+                let message = format!("Failed to delete using the {}. Do you want to permanently delete instead?", platform::trash::NAME);
+                let detail = format!("{}\n\n{error}\n\nThis action is irreversible!", names(&paths));
+                Some((window.prompt(PromptLevel::Warning, &message, Some(&detail), &["Delete Permanently", "Cancel"], cx), paths))
+            });
+            if let Ok(Some((answer, paths))) = answer
+                && answer.await == Ok(0)
+            {
+                this.update_in(cx, |this, window, cx| this.delete_confirmed(paths, true, window, cx)).ok();
+            }
         })
         .detach();
     }
@@ -1548,7 +1689,7 @@ impl Workspace {
         if let Some(outside) = cx.read_from_clipboard().and_then(|item| outside(item.entries())) {
             self.explorer.clipboard = None;
             return match outside {
-                Outside::Files(srcs) => self.copy_paths(srcs, dir, false, cx),
+                Outside::Files(srcs) => self.copy_paths(srcs, dir, false, cx).detach(),
                 Outside::Image(image) => self.paste_image(image, dir, cx),
             };
         }
@@ -1559,13 +1700,13 @@ impl Workspace {
             self.explorer.clipboard = None;
             return self.move_paths(srcs, dir, false, window, cx);
         }
-        self.copy_paths(srcs, dir, false, cx);
+        self.copy_paths(srcs, dir, false, cx).detach();
     }
 
     /// Save `image` as `image.png` (or its own format) in `dir`: written to the stash off the UI thread, then
     /// copied like any other file.
     fn paste_image(&mut self, image: Image, dir: PathBuf, cx: &mut Context<Self>) {
-        let held = self.explorer.history.stash_path();
+        let held = self.explorer.history.stash.path();
         let folder = held.clone();
         let write = cx.background_executor().spawn(async move {
             let (ext, bytes) = image_file(image.format, image.bytes);
@@ -1576,13 +1717,18 @@ impl Workspace {
         });
         cx.spawn(async move |this, cx| {
             let written = write.await;
-            this.update(cx, |this, cx| match written {
+            let copying = this.update(cx, |this, cx| match written {
                 // Another folder may have been opened in the meantime.
-                Ok(path) if this.project.as_ref().is_some_and(|p| dir.starts_with(&p.root)) => this.copy_paths(vec![path], dir, false, cx),
-                Ok(_) => {}
-                Err(e) => this.show_message(format!("Failed to paste the image: {e}"), cx),
-            })
-            .ok();
+                Ok(path) if this.project.as_ref().is_some_and(|p| dir.starts_with(&p.root)) => Some(this.copy_paths(vec![path], dir, false, cx)),
+                Ok(_) => None,
+                Err(e) => {
+                    this.show_message(format!("Failed to paste the image: {e}"), cx);
+                    None
+                }
+            });
+            if let Ok(Some(copying)) = copying {
+                copying.await;
+            }
             let _ = std::fs::remove_dir_all(&held);
         })
         .detach();
@@ -1593,7 +1739,7 @@ impl Workspace {
     fn drop_outside(&mut self, srcs: Vec<PathBuf>, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let conflicts: Vec<String> = srcs.iter().filter(|s| replaces(s, &dir)).filter_map(|s| Some(s.file_name()?.to_string_lossy().into_owned())).collect();
         let message = match conflicts.as_slice() {
-            [] => return self.copy_paths(srcs, dir, false, cx),
+            [] => return self.copy_paths(srcs, dir, false, cx).detach(),
             [name] => format!("A file or folder with the name '{name}' already exists in the destination folder. Do you want to replace it?"),
             many => format!("{} already exist in the destination folder. Do you want to replace them?", plural(many.len(), "file or folder")),
         };
@@ -1605,7 +1751,7 @@ impl Workspace {
                 Ok(1) => false,
                 _ => return,
             };
-            this.update(cx, |this, cx| this.copy_paths(srcs, dir, replace, cx)).ok();
+            this.update(cx, |this, cx| this.copy_paths(srcs, dir, replace, cx).detach()).ok();
         })
         .detach();
     }
@@ -1613,62 +1759,33 @@ impl Workspace {
     /// Copy `srcs` (absolute) into folder `dir`: Paste after Copy, or a drop from outside Tubruk.
     /// Existing names become `a copy.rs`; the result is selected in the explorer.
     /// `replace`: existing names are overwritten (the old ones are kept for undo).
-    fn copy_paths(&mut self, srcs: Vec<PathBuf>, dir: PathBuf, replace: bool, cx: &mut Context<Self>) {
-        let Some(project) = self.project.clone() else { return };
-        let mut pasted = Vec::new();
-        let mut steps = Vec::new();
-        for src in srcs {
-            let name = src.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-            if dir.starts_with(&src) {
-                self.show_message(format!("Cannot copy '{name}' into itself"), cx);
-                continue;
-            }
-            let replacing = replace && replaces(&src, &dir);
-            let to = match replacing {
-                true => dir.join(&name),
-                false => match copy_destination(&src, &dir) {
-                    Some(to) => to,
-                    None => continue,
-                },
-            };
-            let old = replacing.then(|| self.explorer.history.stash_path());
-            if let Some(old) = &old
-                && let Err(e) = move_path(&to, old)
-            {
-                self.show_message(format!("Failed to replace '{name}': {e}"), cx);
-                continue;
-            }
-            match copy_all(&src, &to) {
-                Ok(()) => {
-                    if let Some(old) = old {
-                        steps.push(Step { from: to.clone(), to: old });
-                    }
-                    steps.push(Step { from: self.explorer.history.stash_path(), to: to.clone() });
-                    pasted.push(to);
+    fn copy_paths(&mut self, srcs: Vec<PathBuf>, dir: PathBuf, replace: bool, cx: &mut Context<Self>) -> Task<()> {
+        let replaced = srcs.iter().filter(|s| replace && replaces(s, &dir)).filter_map(|s| Some(dir.join(s.file_name()?))).collect();
+        let work = self.file_work(replaced, move |stash| copy_into(stash, srcs, &dir, replace), cx);
+        cx.spawn(async move |this, cx| {
+            let Some((steps, errors)) = work.await else { return };
+            this.update(cx, |this, cx| {
+                let pasted: Vec<PathBuf> = steps.iter().filter_map(|s| if let Step::Create { path, .. } = s { Some(path.clone()) } else { None }).collect();
+                this.explorer.history.record(steps);
+                for e in errors {
+                    this.show_message(e, cx);
                 }
-                Err(e) => {
-                    // The old one is restored.
-                    if let Some(old) = old {
-                        let _ = move_path(&old, &to);
-                    }
-                    self.show_message(format!("Failed to copy '{name}': {e}"), cx);
+                this.refresh_explorer(cx);
+                let Some(project) = this.project.clone() else { return };
+                let pasted: Vec<PathBuf> = pasted.iter().filter_map(|p| p.strip_prefix(&project.root).ok().map(Path::to_path_buf)).collect();
+                if let Some(last) = pasted.last()
+                    && let Some(i) = this.explorer.reveal(&project, last)
+                {
+                    this.explorer.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
+                    this.explorer.cursor = Some(last.clone());
+                    this.explorer.anchor = Some(last.clone());
                 }
-            }
-        }
-        self.explorer.history.record(steps);
-        self.explorer.refresh(&project);
-        let pasted: Vec<PathBuf> = pasted.iter().filter_map(|p| p.strip_prefix(&project.root).ok().map(Path::to_path_buf)).collect();
-        if let Some(last) = pasted.last()
-            && let Some(i) = self.explorer.reveal(&project, last)
-        {
-            self.explorer.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
-            self.explorer.cursor = Some(last.clone());
-            self.explorer.anchor = Some(last.clone());
-        }
-        if !pasted.is_empty() {
-            self.explorer.selected = pasted;
-        }
-        cx.notify();
+                if !pasted.is_empty() {
+                    this.explorer.selected = pasted;
+                }
+            })
+            .ok();
+        })
     }
 
     fn render_search(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
@@ -2052,6 +2169,23 @@ mod tests {
         for bad in ["", "  ", "../x", "a//b", "./a", "a/"] {
             assert_eq!(new_path(dir, bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn copying_reports_failures_and_goes_on() {
+        use super::{Stash, Step, copy_into};
+        let root = std::env::temp_dir().join(format!("tubruk-copy-into-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("dir")).unwrap();
+        std::fs::write(root.join("a.txt"), "a").unwrap();
+        std::fs::write(root.join("dir/a.txt"), "taken").unwrap();
+        let dir = root.join("dir");
+        let (steps, errors) = copy_into(&Stash::default(), vec![dir.clone(), root.join("missing.txt"), root.join("a.txt")], &dir, false);
+        assert_eq!(steps, vec![Step::Create { path: dir.join("a copy.txt"), held: None }]);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "taken");
+        assert!(!dir.join("missing.txt").exists());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

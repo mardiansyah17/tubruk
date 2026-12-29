@@ -414,7 +414,7 @@ impl Workspace {
                 if let Err(e) = this.apply_op(op, window, cx) {
                     return this.show_message(format!("Rename failed: {e}"), cx);
                 }
-                this.explorer.history.record(vec![super::file_undo::Step { from: from.clone(), to: to.clone() }]);
+                this.explorer.history.record(vec![super::file_undo::Step::Rename { from: from.clone(), to: to.clone() }]);
                 for s in this.lsp.servers.values() {
                     if s.client.capabilities().is_some_and(|c| file_operation_matches(c, "didRename", &from, is_dir)) {
                         s.client.notify("workspace/didRenameFiles", files.clone());

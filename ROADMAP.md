@@ -383,7 +383,7 @@
   - Continuation lines of the body follow the cursor line's indentation, tabs become the editor's indentation unit.
   - Not yet: date/`$CLIPBOARD`/`$UUID` variables, choosing a larger expression
     (`a + b.if` only takes `b`), `editor.snippetSuggestions`.
-- Not yet: one server per project root, server stderr to Output, delete to Recycle Bin.
+- Not yet: one server per project root, server stderr to Output.
 
 ## Stage 5 — Terminal (done)
 
