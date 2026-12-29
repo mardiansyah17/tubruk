@@ -662,6 +662,23 @@ fn deepest<'a, T>(repos: &'a [(Repo, T)], path: &Path) -> Option<&'a (Repo, T)> 
     repos.iter().filter(|(r, _)| path.starts_with(&r.root)).max_by_key(|(r, _)| r.root.components().count())
 }
 
+/// Explorer decorations: each changed file, and its parent folders with their most important change.
+/// Like VS Code, a deleted file doesn't mark its folders: the explorer has no row that would explain the color.
+fn decorate(decorations: &mut HashMap<PathBuf, Change>, root: &Path, entries: &[Entry]) {
+    for entry in entries {
+        let Some(change) = entry.change() else { continue };
+        let mut path = root.join(&entry.path);
+        while path != root && path.starts_with(root) {
+            let slot = decorations.entry(path.clone()).or_insert(change);
+            *slot = (*slot).min(change);
+            if change == Change::Deleted {
+                break;
+            }
+            path.pop();
+        }
+    }
+}
+
 fn side(entry: &Entry, staged: bool) -> Option<Change> {
     if staged { entry.staged } else { entry.unstaged }
 }
@@ -849,15 +866,7 @@ impl Workspace {
             }
         }
         for (repo, status) in &self.git.repos {
-            for entry in &status.entries {
-                let Some(change) = entry.change() else { continue };
-                let mut path = repo.root.join(&entry.path);
-                while path != repo.root && path.starts_with(&repo.root) {
-                    let slot = self.git.decorations.entry(path.clone()).or_insert(change);
-                    *slot = (*slot).min(change);
-                    path.pop();
-                }
-            }
+            decorate(&mut self.git.decorations, &repo.root, &status.entries);
         }
         if let Some((signature, log)) = log {
             // Refs changed (commit, checkout, ...): the file history in Timeline is re-read too.
@@ -3327,6 +3336,20 @@ mod tests {
         assert_eq!(super::branch_name("   "), None);
         assert_eq!(super::branch_name("-D"), None);
         assert_eq!(super::local_name("origin/feat/x"), "feat/x");
+    }
+
+    #[test]
+    fn deleted_files_do_not_mark_folders() {
+        use git::{Change::*, Entry};
+        use std::path::{Path, PathBuf};
+        let root = Path::new("repo");
+        let entry = |p: &str, change| Entry { path: PathBuf::from_iter(p.split('/')), orig: None, staged: None, unstaged: Some(change) };
+        let entries = [entry("a/x/gone.rs", Deleted), entry("a/x/new.rs", Untracked), entry("a/edit.rs", Modified), entry("b/gone.rs", Deleted)];
+        let mut marks = std::collections::HashMap::new();
+        super::decorate(&mut marks, root, &entries);
+        let mark = |p: &str| marks.get(&root.join(PathBuf::from_iter(p.split('/')))).copied();
+        assert_eq!((mark("a"), mark("a/x"), mark("b")), (Some(Modified), Some(Untracked), None));
+        assert_eq!((mark("a/x/gone.rs"), marks.get(root)), (Some(Deleted), None));
     }
 
     #[test]
