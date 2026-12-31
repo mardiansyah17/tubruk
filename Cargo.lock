@@ -3055,6 +3055,7 @@ name = "lsp"
 version = "0.2.7"
 dependencies = [
  "anyhow",
+ "flate2",
  "futures",
  "platform",
  "serde_json",

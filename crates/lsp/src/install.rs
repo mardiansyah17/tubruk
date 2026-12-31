@@ -182,10 +182,17 @@ impl Package {
                 let (name, url) = latest_asset(&releases, std::env::consts::OS, std::env::consts::ARCH)
                     .ok_or_else(|| anyhow!("no release of {repo} for {}-{}", std::env::consts::OS, std::env::consts::ARCH))?;
                 log(&format!("Downloading {url}"));
-                if archive(&name) {
+                let lower = name.to_ascii_lowercase();
+                if archive(&lower) {
                     download_archive(&url, &name, dir, log)?;
                 } else {
-                    std::fs::write(dir.join(format!("{}{}", self.command, std::env::consts::EXE_SUFFIX)), platform::http_get(&url)?)?;
+                    let bytes = platform::http_get(&url)?;
+                    if lower.ends_with(".gz") {
+                        log(&format!("Extracting {name}"));
+                        self.unpack_gzip_binary(&bytes, dir).with_context(|| format!("cannot extract {name}"))?;
+                    } else {
+                        std::fs::write(dir.join(format!("{}{}", self.command, std::env::consts::EXE_SUFFIX)), bytes)?;
+                    }
                 }
                 if find_recursive(dir, self.command, 4).is_none() {
                     rename_suffixed(dir, self.command)?;
@@ -219,6 +226,14 @@ impl Package {
                 ensure!(launcher_jar(&dir.join("plugins")).is_some(), "jdtls launcher not found in {name}");
             }
         }
+        Ok(())
+    }
+
+    /// A standalone gzip stream (e.g. rust-analyzer on macOS) has no tar entries or executable bit.
+    fn unpack_gzip_binary(&self, bytes: &[u8], dir: &Path) -> Result<()> {
+        let exe = dir.join(format!("{}{}", self.command, std::env::consts::EXE_SUFFIX));
+        let mut file = platform::create_executable(&exe)?;
+        std::io::copy(&mut flate2::read::GzDecoder::new(bytes), &mut file)?;
         Ok(())
     }
 }
@@ -531,8 +546,8 @@ fn latest_asset(releases: &Value, os: &str, arch: &str) -> Option<(String, Strin
 /// Asset name matching `os`/`arch` (`std::env::consts` values). Names are split on `-`
 /// and `.`; the asset must mention this OS (or be a `.exe` on Windows) and not mention another
 /// architecture. Assets without an architecture count as x86_64 (run via emulation on ARM).
-/// Those mentioning this architecture come first, then the shortest name (the main build, not variants
-/// like `taplo-full` or `clangd_indexing_tools`).
+/// Prefer explicit architecture matches, then archives over standalone gzip, then the shortest
+/// name (the main build, not variants like `taplo-full` or `clangd_indexing_tools`).
 fn pick_asset<'a>(names: impl Iterator<Item = &'a str>, os: &str, arch: &str) -> Option<&'a str> {
     let os_tokens = OS_TOKENS.iter().find(|(o, _)| *o == os).map_or(&[][..], |(_, t)| t);
     let arch_tokens = ARCH_TOKENS.iter().find(|(a, _)| *a == arch).map_or(&[][..], |(_, t)| t);
@@ -540,7 +555,9 @@ fn pick_asset<'a>(names: impl Iterator<Item = &'a str>, os: &str, arch: &str) ->
         .filter_map(|name| {
             let lower = name.to_ascii_lowercase();
             let raw_exe = os == "windows" && lower.ends_with(".exe");
-            if !archive(&lower) && !raw_exe {
+            let is_archive = archive(&lower);
+            let gzip_binary = !is_archive && lower.ends_with(".gz");
+            if !is_archive && !gzip_binary && !raw_exe {
                 return None;
             }
             let tokens: Vec<&str> = lower.split(['-', '.']).collect();
@@ -554,7 +571,7 @@ fn pick_asset<'a>(names: impl Iterator<Item = &'a str>, os: &str, arch: &str) ->
                 return None;
             }
             let explicit = tokens.iter().any(|t| arch_tokens.contains(t));
-            Some((!explicit, name.len(), name))
+            Some((!explicit, gzip_binary, name.len(), name))
         })
         .min()
         .map(|(.., name)| name)
@@ -569,6 +586,9 @@ mod tests {
     fn picks_asset_for_platform() {
         let pick = |names: &[&'static str], os, arch| pick_asset(names.iter().copied(), os, arch);
         let ra = [
+            "rust-analyzer-aarch64-apple-darwin.gz",
+            "rust-analyzer-aarch64-apple-darwin.gz.sha256",
+            "rust-analyzer-darwin-arm64.vsix",
             "rust-analyzer-aarch64-pc-windows-msvc.zip",
             "rust-analyzer-i686-pc-windows-msvc.zip",
             "rust-analyzer-win32-x64.vsix",
@@ -578,6 +598,8 @@ mod tests {
         ];
         assert_eq!(pick(&ra, "windows", "x86_64"), Some("rust-analyzer-x86_64-pc-windows-msvc.zip"));
         assert_eq!(pick(&ra, "windows", "aarch64"), Some("rust-analyzer-aarch64-pc-windows-msvc.zip"));
+        assert_eq!(pick(&ra, "macos", "aarch64"), Some("rust-analyzer-aarch64-apple-darwin.gz"));
+        assert_eq!(pick(&ra, "macos", "x86_64"), Some("rust-analyzer-x86_64-apple-darwin.gz"));
         let clangd = ["clangd-debug-symbols-windows-23.1.0.7z", "clangd_indexing_tools-windows-23.1.0.zip", "clangd-windows-23.1.0.zip"];
         assert_eq!(pick(&clangd, "windows", "aarch64"), Some("clangd-windows-23.1.0.zip"), "no architecture counts as x64");
         let lua = ["lua-language-server-3.19.2-darwin-arm64.tar.gz", "lua-language-server-3.19.2-win32-ia32.zip", "lua-language-server-3.19.2-win32-x64.zip"];
@@ -597,6 +619,21 @@ mod tests {
         assert_eq!(pick(&lemminx, "linux", "x86_64"), Some("lemminx-linux-x86_64.zip"));
         assert_eq!(pick(&lemminx, "linux", "aarch64"), Some("lemminx-linux-aarch_64.zip"));
         assert_eq!(pick(&lemminx, "macos", "aarch64"), Some("lemminx-osx-aarch_64.zip"));
+    }
+
+    #[test]
+    fn installs_gzip_binary_and_preserves_previous_install_on_error() {
+        use std::io::Write;
+        let root = std::env::temp_dir().join(format!("lsp-gzip-{}", std::process::id()));
+        let package = package("rust-analyzer").unwrap();
+        let install = |bytes: &[u8]| install_dir(&root, package.dir, |dir| package.unpack_gzip_binary(bytes, dir));
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gzip.write_all(b"server").unwrap();
+        let bytes = gzip.finish().unwrap();
+        install(&bytes).unwrap();
+        assert!(install(&bytes[..bytes.len() - 1]).is_err(), "truncated stream");
+        assert_eq!(std::fs::read(package.installed(&root).unwrap()).unwrap(), b"server");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -782,6 +819,19 @@ mod tests {
         let args: Vec<_> = command.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert!(args.iter().any(|a| a.ends_with(jdtls_config(std::env::consts::OS, std::env::consts::ARCH))), "{args:?}");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Real installation from the network: `cargo test -p lsp -- --ignored`.
+    #[test]
+    #[ignore]
+    fn installs_rust_analyzer() {
+        let root = std::env::temp_dir().join(format!("lsp-install-ra-{}", std::process::id()));
+        let ra = package("rust-analyzer").unwrap();
+        ra.install(&root, &|line| println!("{line}")).unwrap();
+        let output = ra.command(&root).unwrap().arg("--version").output().unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stdout.starts_with(b"rust-analyzer "), "{output:?}");
     }
 
     /// Real installation from the network: `cargo test -p lsp -- --ignored`.

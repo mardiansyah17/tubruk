@@ -438,6 +438,17 @@ fn curl_config(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&
     config
 }
 
+/// Create a new executable for downloads that carry no Unix permissions.
+pub fn create_executable(path: &Path) -> io::Result<std::fs::File> {
+    let mut options = std::fs::File::options();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o755);
+    }
+    options.write(true).create_new(true).open(path)
+}
+
 /// Extract an archive (`.zip`, `.tar.gz`, `.tar.xz`) into folder `dest` via the OS's built-in `tar`.
 /// ponytail: GNU tar on Linux doesn't open `.zip`; use `unzip` there when porting to Linux.
 pub fn extract(archive: &Path, dest: &Path) -> io::Result<()> {
@@ -690,6 +701,16 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "the temporary file must be gone");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn downloaded_executable_has_owner_execute_permission() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("platform-executable-{}", std::process::id()));
+        let file = create_executable(&path).unwrap();
+        assert_ne!(file.metadata().unwrap().permissions().mode() & 0o100, 0);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -8,5 +8,6 @@ publish.workspace = true
 [dependencies]
 serde_json.workspace = true
 anyhow.workspace = true
+flate2 = "1"
 futures.workspace = true
 platform.workspace = true
