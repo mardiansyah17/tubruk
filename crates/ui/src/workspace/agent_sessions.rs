@@ -1971,7 +1971,8 @@ mod tests {
         let same = |cwd: &str, dir: &str, trees: &[PathBuf]| same_project(Path::new(cwd), Path::new(dir), trees);
         assert!(same("C:/repo", "C:/repo-wt/src", &trees) && !same("C:/repo", "C:/other", &trees));
         let folders = |cwd: &str| same_folder_in(&trees, Path::new(cwd));
-        assert_eq!(folders("c:\\Repo\\src"), ["C:/repo/src", "C:/repo-wt/src"].map(PathBuf::from));
+        let cwd = "c:/Repo/src".replace('/', std::path::MAIN_SEPARATOR_STR);
+        assert_eq!(folders(&cwd), ["C:/repo/src", "C:/repo-wt/src"].map(PathBuf::from));
         assert!(folders("C:/other").is_empty());
         assert!(same("C:/plain", "c:/Plain", &[]) && !same("C:/plain", "C:/plain/sub", &[]) && !same("C:/plain/sub", "C:/plain", &[]));
     }
